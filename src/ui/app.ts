@@ -3854,6 +3854,15 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       snap?.activeTasks ?? []
     )
     const zoomedBoard = findBoardBySlug(state.scope)
+    const fullScope = zoomedBoard
+      ? zoomedBoard.slug
+      : state.scope === 'search'
+        ? 'all'
+        : state.sidebarTab === 'asks'
+          ? 'asks'
+          : state.sidebarTab === 'fleet'
+            ? 'fleet'
+            : 'all'
 
     const header = el(
       'div',
@@ -3879,7 +3888,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
             type: 'button',
             onClick: () =>
               void runAction('open-full', () =>
-                orca.plugin.request('fleet.openDashboard', { scope: state.scope }) as Promise<ActionResult>
+                orca.plugin.request('fleet.openDashboard', { scope: fullScope }) as Promise<ActionResult>
               )
           },
           '⤢ Full'
@@ -4260,7 +4269,10 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   })
 
   orca.plugin.on('fleet.focusScope', (payload) => {
-    const next = (payload as { scope?: string })?.scope
+    const msg = payload as { scope?: string; surface?: 'dashboard' | 'sidebar' | 'all' } | undefined
+    const target = msg?.surface
+    if (target && target !== 'all' && target !== surface) return
+    const next = msg?.scope
     if (next) {
       if (surface === 'dashboard') {
         void orca.storage.delete('requestedScope').catch(() => undefined)
@@ -4293,14 +4305,16 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         // Ignore empty or non-JSON .fleet files
       }
     }
-    try {
-      const requested = await orca.storage.get('requestedScope')
-      if (typeof requested === 'string' && requested) {
-        state.scope = requested
-        await orca.storage.delete('requestedScope')
+    if (surface === 'dashboard') {
+      try {
+        const requested = await orca.storage.get('requestedScope')
+        if (typeof requested === 'string' && requested) {
+          state.scope = requested
+          await orca.storage.delete('requestedScope')
+        }
+      } catch {
+        // Ignore storage read errors
       }
-    } catch {
-      // Ignore storage read errors
     }
 
     render()

@@ -1286,7 +1286,8 @@ function mountUiHarness(
     method: string,
     input: Record<string, unknown>,
     options?: { timeoutMs?: number }
-  ) => Promise<unknown> | unknown
+  ) => Promise<unknown> | unknown,
+  options: { storage?: Record<string, unknown> } = {}
 ) {
   const doc = new MockDocument()
   const pluginListeners = new Map<string, ((payload: unknown) => void)[]>()
@@ -1295,6 +1296,9 @@ function mountUiHarness(
     input: Record<string, unknown>
     options?: { timeoutMs?: number }
   }[] = []
+  const storage = options.storage ?? {}
+  const storageReads: string[] = []
+  const storageDeletes: string[] = []
 
   const g = globalThis as Record<string, unknown>
   const prevDoc = g.document
@@ -1319,8 +1323,14 @@ function mountUiHarness(
     },
     on: () => {},
     storage: {
-      get: async () => undefined,
-      delete: async () => undefined
+      get: async (key: string) => {
+        storageReads.push(key)
+        return storage[key]
+      },
+      delete: async (key: string) => {
+        storageDeletes.push(key)
+        delete storage[key]
+      }
     },
     document:
       surface === 'dashboard'
@@ -1333,6 +1343,8 @@ function mountUiHarness(
   return {
     doc,
     requests,
+    storageReads,
+    storageDeletes,
     emit(event: string, payload: unknown): void {
       for (const fn of pluginListeners.get(event) ?? []) {
         fn(payload)
@@ -3864,5 +3876,429 @@ test('fleet.steer and fleet.cancel fall back from approver-only boardUserHome, r
     await worker3.deactivate()
   } finally {
     rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('agent-fleet.openQuota and fleet.openDashboard target fleet.focusScope to dashboard while autoFollowWorkspace stays broadcast', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-focus-scope-'))
+  mkdirSync(join(tmp, 'orca', 'projects', 'Home'), { recursive: true })
+
+  try {
+    const { runner } = makeMockCli()
+    const host = mockHost({
+      settings: {
+        boardBin: '/usr/local/bin/board',
+        autoFollowWorkspace: true
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-ab',
+          branch: 'main',
+          displayName: 'agent-board',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-home',
+              kind: 'folder',
+              name: 'Home',
+              project: 'Home',
+              path: join(tmp, 'orca', 'projects', 'Home'),
+              branch: null,
+              hostId: 'local'
+            },
+            {
+              id: 'ws-ab',
+              kind: 'worktree',
+              name: 'main',
+              project: 'agent-board',
+              path: '/Users/demo/Developer/agent-board',
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'workspace.open': { opened: true },
+        'editor.open': { opened: true },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const worker = await mountWorker(
+      { default: createWorker({ runner, home: tmp, disableTimer: true }) },
+      { host }
+    )
+
+    // Clicking Quota status-bar pill writes requestedScope='fleet' and targets fleet.focusScope to dashboard
+    const beforeQuota = worker.posts.length
+    const quotaMsg = await worker.command('agent-fleet.openQuota')
+    assert.equal(quotaMsg, 'Opened Agent Fleet Dashboard')
+    assert.equal(host.data().storage.requestedScope, 'fleet')
+    const quotaFocus = worker.posts
+      .slice(beforeQuota)
+      .filter((p) => p.event === 'fleet.focusScope')
+    assert.deepEqual(
+      quotaFocus.map((p) => p.payload),
+      [{ scope: 'fleet', surface: 'dashboard' }]
+    )
+
+    // fleet.openDashboard with a scope also targets dashboard only
+    const beforeDash = worker.posts.length
+    const dashRes = (await worker.request('fleet.openDashboard', { scope: 'asks' })) as ActionResult
+    assert.equal(dashRes.ok, true)
+    assert.equal(host.data().storage.requestedScope, 'asks')
+    const dashFocus = worker.posts
+      .slice(beforeDash)
+      .filter((p) => p.event === 'fleet.focusScope')
+    assert.deepEqual(
+      dashFocus.map((p) => p.payload),
+      [{ scope: 'asks', surface: 'dashboard' }]
+    )
+
+    // fleet.openDashboard without scope clears requestedScope and posts no focusScope
+    const beforeUnscoped = worker.posts.length
+    const unscopedRes = (await worker.request('fleet.openDashboard', {})) as ActionResult
+    assert.equal(unscopedRes.ok, true)
+    assert.equal('requestedScope' in host.data().storage, false)
+    assert.deepEqual(
+      worker.posts.slice(beforeUnscoped).filter((p) => p.event === 'fleet.focusScope'),
+      []
+    )
+
+    // autoFollowWorkspace workspace.changed leaves surface unset so both dashboard and sidebar can follow
+    const beforeFollow = worker.posts.length
+    await worker.emit('workspace.changed', {
+      context: {
+        workspaceId: 'ws-ab',
+        branch: 'main',
+        displayName: 'agent-board',
+        terminals: []
+      }
+    })
+    const followFocus = worker.posts
+      .slice(beforeFollow)
+      .filter((p) => p.event === 'fleet.focusScope')
+    assert.deepEqual(
+      followFocus.map((p) => p.payload),
+      [{ scope: 'agent-board' }]
+    )
+
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('sidebar boot leaves requestedScope for dashboard and dashboard-targeted fleet.focusScope preserves sidebar tab and drawers', async () => {
+  const sharedStorage: Record<string, unknown> = { requestedScope: 'fleet' }
+  const snapshot = makeUiSnapshot({
+    snapshot: {
+      ...makeUiSnapshot().snapshot,
+      devices: [
+        {
+          name: 'yizhemacbook-pro',
+          role: 'runner',
+          status: 'online',
+          preference: 10,
+          runners: ['acp'],
+          capabilities: ['orca'],
+          repos: [],
+          freeUnits: 8,
+          totalUnits: 12,
+          telemetryAt: null,
+          taints: []
+        }
+      ]
+    }
+  })
+
+  const sidebar = mountUiHarness(
+    'sidebar',
+    (method, input) => {
+      if (method === 'fleet.snapshot') return snapshot
+      if (method === 'fleet.taskDetail') {
+        return {
+          taskId: String(input.taskId),
+          detail: {
+            id: String(input.taskId),
+            board: 'agent-board',
+            title: 'Pinned Sidebar Task',
+            body: 'Sidebar drawer body',
+            acceptance: null,
+            summary: null,
+            status: 'doing',
+            priority: 'p2',
+            size: 's',
+            auto: true,
+            ready: false,
+            isProposal: false,
+            expedited: false,
+            rank: 1,
+            reportCount: 0,
+            notBefore: null,
+            cooledAt: null,
+            origin: null,
+            ownerHandle: null,
+            parent: null,
+            blockers: [],
+            blocks: [],
+            children: [],
+            blockedReason: null,
+            prUrl: null,
+            createdAt: '2026-12-26T10:00:00Z',
+            updatedAt: '2026-12-26T12:00:00Z',
+            notes: [],
+            evidence: []
+          },
+          error: null
+        } satisfies TaskDetailPayload
+      }
+      if (method === 'fleet.runs') {
+        return { runs: [], error: null } satisfies RunsListPayload
+      }
+      if (method === 'fleet.runLogs') {
+        return {
+          runId: String(input.runId),
+          events: [
+            {
+              seq: 1,
+              runId: String(input.runId),
+              kind: 'phase',
+              at: '2026-12-26T12:00:01Z',
+              summary: 'Sidebar log event',
+              meta: {}
+            }
+          ],
+          error: null
+        } satisfies RunLogsPayload
+      }
+      if (method === 'fleet.boardDetail') {
+        return {
+          board: String(input.board),
+          tasks: [makeUiTask('agent-board-9', 'Broadcast Followed Task')],
+          iceboxTasks: [],
+          recentDone: [],
+          recentDropped: [],
+          error: null
+        } satisfies BoardDetailPayload
+      }
+      return {}
+    },
+    { storage: sharedStorage }
+  )
+
+  try {
+    await flushMicrotasks()
+    // Sidebar must never read or delete requestedScope during boot
+    assert.deepEqual(sidebar.storageReads, [])
+    assert.deepEqual(sidebar.storageDeletes, [])
+    assert.equal(sharedStorage.requestedScope, 'fleet')
+    assert.ok(sidebar.doc.root.textContent.includes('Running Now'))
+    assert.ok(!sidebar.doc.root.textContent.includes('Fleet Devices'))
+
+    // Dashboard-targeted focusScope (from Quota pill / openHomeDashboard) does not hijack sidebar tab
+    sidebar.emit('fleet.focusScope', { scope: 'fleet', surface: 'dashboard' })
+    await flushMicrotasks()
+    assert.ok(sidebar.doc.root.textContent.includes('Running Now'))
+    assert.ok(!sidebar.doc.root.textContent.includes('Fleet Devices'))
+    assert.equal(sharedStorage.requestedScope, 'fleet')
+
+    // Open the run-log drawer in sidebar, then emit dashboard-targeted focusScope — drawer stays open
+    const logsBtn = sidebar.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Logs')
+    assert.ok(logsBtn)
+    logsBtn.click()
+    await flushMicrotasks()
+    assert.ok(sidebar.doc.root.textContent.includes('Sidebar log event'))
+
+    sidebar.emit('fleet.focusScope', { scope: 'fleet', surface: 'dashboard' })
+    await flushMicrotasks()
+    assert.ok(sidebar.doc.root.textContent.includes('Sidebar log event'))
+    assert.equal(sharedStorage.requestedScope, 'fleet')
+
+    // Close run logs, open task detail drawer, emit dashboard-targeted focusScope — task drawer stays open
+    const backFromLogs = sidebar.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('Back'))
+    assert.ok(backFromLogs)
+    backFromLogs.click()
+    await flushMicrotasks()
+
+    const liveCard = sidebar.doc.root.querySelector('.card-clickable')
+    assert.ok(liveCard)
+    liveCard.click()
+    await flushMicrotasks()
+    assert.ok(sidebar.doc.root.textContent.includes('Sidebar drawer body'))
+
+    sidebar.emit('fleet.focusScope', { scope: 'fleet', surface: 'dashboard' })
+    await flushMicrotasks()
+    assert.ok(sidebar.doc.root.textContent.includes('Sidebar drawer body'))
+
+    // Broadcast focusScope (autoFollowWorkspace, no surface) still navigates sidebar
+    sidebar.emit('fleet.focusScope', { scope: 'agent-board' })
+    await flushMicrotasks()
+    assert.ok(sidebar.doc.root.textContent.includes('Broadcast Followed Task'))
+  } finally {
+    sidebar.cleanup()
+  }
+
+  // Dashboard booting after sidebar still finds and consumes requestedScope='fleet'
+  const dashboard = mountUiHarness(
+    'dashboard',
+    (method) => {
+      if (method === 'fleet.snapshot') return snapshot
+      return {}
+    },
+    { storage: sharedStorage }
+  )
+
+  try {
+    await flushMicrotasks()
+    assert.deepEqual(dashboard.storageReads, ['requestedScope'])
+    assert.deepEqual(dashboard.storageDeletes, ['requestedScope'])
+    assert.equal('requestedScope' in sharedStorage, false)
+    assert.ok(dashboard.doc.root.textContent.includes('Fleet Devices'))
+
+    // Sidebar-targeted focusScope does not mutate dashboard
+    dashboard.emit('fleet.focusScope', { scope: 'asks', surface: 'sidebar' })
+    await flushMicrotasks()
+    assert.ok(dashboard.doc.root.textContent.includes('Fleet Devices'))
+
+    // Dashboard-targeted focusScope updates dashboard and clears any pending requestedScope
+    sharedStorage.requestedScope = 'asks'
+    dashboard.emit('fleet.focusScope', { scope: 'asks', surface: 'dashboard' })
+    await flushMicrotasks()
+    assert.equal('requestedScope' in sharedStorage, false)
+    assert.ok(!dashboard.doc.root.textContent.includes('Fleet Devices'))
+  } finally {
+    dashboard.cleanup()
+  }
+})
+
+test('sidebar Full button passes active tab, zoomed board, or all from Now/Boards/Search', async () => {
+  const openCalls: Record<string, unknown>[] = []
+  const snapshot = makeUiSnapshot({
+    focusedBoard: 'agent-board',
+    snapshot: {
+      ...makeUiSnapshot().snapshot,
+      asks: [
+        {
+          id: 501,
+          board: 'agent-board',
+          task: 'agent-board-1',
+          kind: 'decision',
+          status: 'open',
+          question: 'Approve rollout?',
+          options: ['Yes'],
+          agent: 'orca:1',
+          createdAt: '2026-12-26T10:00:00Z',
+          answer: null,
+          answeredAt: null,
+          answeredVia: null
+        }
+      ]
+    }
+  })
+
+  const ui = mountUiHarness('sidebar', (method, input) => {
+    if (method === 'fleet.snapshot') return snapshot
+    if (method === 'fleet.openDashboard') {
+      openCalls.push(input)
+      return { ok: true, message: 'Opened Agent Fleet Dashboard' } satisfies ActionResult
+    }
+    if (method === 'fleet.boardDetail') {
+      return {
+        board: String(input.board),
+        tasks: [makeUiTask('agent-board-2', 'Zoomed Task')],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    if (method === 'fleet.search') {
+      return {
+        query: String(input.query),
+        board: null,
+        tasks: [makeUiTask('agent-board-3', 'Search Match')],
+        error: null
+      } satisfies SearchResultPayload
+    }
+    return {}
+  })
+
+  const findButton = (label: string): MockElement => {
+    const btn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === label || el.textContent.includes(label))
+    assert.ok(btn, `Expected button "${label}"`)
+    return btn
+  }
+
+  try {
+    await flushMicrotasks()
+
+    // 1. Now tab -> 'all'
+    findButton('⤢ Full').click()
+    await flushMicrotasks()
+    assert.deepEqual(openCalls.at(-1), { scope: 'all' })
+
+    // 2. Asks tab -> 'asks'
+    findButton('Asks').click()
+    await flushMicrotasks()
+    findButton('⤢ Full').click()
+    await flushMicrotasks()
+    assert.deepEqual(openCalls.at(-1), { scope: 'asks' })
+
+    // 3. Fleet tab -> 'fleet'
+    findButton('Fleet').click()
+    await flushMicrotasks()
+    findButton('⤢ Full').click()
+    await flushMicrotasks()
+    assert.deepEqual(openCalls.at(-1), { scope: 'fleet' })
+
+    // 4. Boards tab -> 'all'
+    findButton('Boards').click()
+    await flushMicrotasks()
+    findButton('⤢ Full').click()
+    await flushMicrotasks()
+    assert.deepEqual(openCalls.at(-1), { scope: 'all' })
+
+    // 5. Search view -> 'all'
+    const searchInput = ui.doc.getElementById('af-global-search')
+    assert.ok(searchInput)
+    searchInput.value = 'Match'
+    searchInput.dispatchEvent('input')
+    searchInput.dispatchEvent('keydown', { key: 'Enter' })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Search Match'))
+    findButton('⤢ Full').click()
+    await flushMicrotasks()
+    assert.deepEqual(openCalls.at(-1), { scope: 'all' })
+
+    // 6. Zoomed board -> zoomed board slug
+    findButton('← All').click()
+    await flushMicrotasks()
+    findButton('This repo').click()
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Zoomed Task'))
+    findButton('⤢ Full').click()
+    await flushMicrotasks()
+    assert.deepEqual(openCalls.at(-1), { scope: 'agent-board' })
+
+    assert.deepEqual(openCalls, [
+      { scope: 'all' },
+      { scope: 'asks' },
+      { scope: 'fleet' },
+      { scope: 'all' },
+      { scope: 'all' },
+      { scope: 'agent-board' }
+    ])
+  } finally {
+    ui.cleanup()
   }
 })

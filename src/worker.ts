@@ -566,7 +566,7 @@ export function createWorker(
           path: 'Agent Fleet.fleet'
         })
         if (scope) {
-          orca.panels.post('fleet.focusScope', { scope })
+          orca.panels.post('fleet.focusScope', { scope, surface: 'dashboard' })
         }
         return { ok: true, message: 'Opened Agent Fleet Dashboard' }
       } catch (err) {
