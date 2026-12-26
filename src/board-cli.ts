@@ -7,7 +7,9 @@ import type {
   FleetAsk,
   FleetBoard,
   FleetDevice,
+  FleetLease,
   FleetRun,
+  FleetRunLogEvent,
   FleetSnapshot,
   FleetTask,
   FleetTaskDetail,
@@ -32,7 +34,7 @@ export const defaultCliRunner: CliRunner = async (bin, args, options) => {
   const { stdout, stderr } = await execFileAsync(bin, args, {
     env: options.env,
     timeout: options.timeoutMs,
-    maxBuffer: 8 * 1024 * 1024,
+    maxBuffer: 12 * 1024 * 1024,
     signal: options.signal
   })
   return { stdout, stderr }
@@ -138,37 +140,49 @@ export function parseAsks(raw: unknown): FleetAsk[] {
         question: asStr(o.question),
         options: asStrArr(o.options),
         agent: asStr(o.agent),
-        createdAt: asStr(o.created_at)
+        createdAt: asStr(o.created_at),
+        answer: asOptStr(o.answer),
+        answeredAt: asOptStr(o.answered_at),
+        answeredVia: asOptStr(o.answered_via)
       }
     })
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
 }
 
+function parseSingleBoard(item: unknown): FleetBoard {
+  const o = asObj(item)
+  const c = asObj(o.counts)
+  return {
+    slug: asStr(o.slug),
+    title: asStr(o.title, asStr(o.slug)),
+    goal: asStr(o.goal),
+    kind: asStr(o.kind, 'project'),
+    status: asStr(o.status, 'active'),
+    autopilot: Boolean(o.autopilot),
+    parallelTasks: asNum(o.parallel_tasks, 1),
+    usageStopAt: asNum(o.usage_stop_at, 90),
+    deployMode: asStr(o.deploy_mode, 'auto'),
+    goalReviewEverySecs: asOptNum(o.goal_review_every_secs),
+    homeDevices: asStrArr(o.home_devices),
+    openAsks: asNum(o.open_asks, 0),
+    repos: asStrArr(o.repos),
+    counts: {
+      open: asNum(c.open),
+      doing: asNum(c.doing),
+      review: asNum(c.review),
+      blocked: asNum(c.blocked),
+      done: asNum(c.done),
+      dropped: asNum(c.dropped),
+      ready: asNum(c.ready),
+      readyAuto: asNum(c.ready_auto)
+    }
+  }
+}
+
 export function parseBoards(raw: unknown): FleetBoard[] {
   if (!Array.isArray(raw)) return []
   return raw
-    .map((item) => {
-      const o = asObj(item)
-      const c = asObj(o.counts)
-      return {
-        slug: asStr(o.slug),
-        title: asStr(o.title, asStr(o.slug)),
-        status: asStr(o.status, 'active'),
-        autopilot: Boolean(o.autopilot),
-        parallelTasks: asNum(o.parallel_tasks, 1),
-        openAsks: asNum(o.open_asks, 0),
-        repos: asStrArr(o.repos),
-        counts: {
-          open: asNum(c.open),
-          doing: asNum(c.doing),
-          review: asNum(c.review),
-          blocked: asNum(c.blocked),
-          done: asNum(c.done),
-          ready: asNum(c.ready),
-          readyAuto: asNum(c.ready_auto)
-        }
-      }
-    })
+    .map(parseSingleBoard)
     .filter((b) => b.slug.length > 0 && b.slug !== 'board-feedback')
     .sort((a, b) => {
       const aActive = a.status === 'active' ? 0 : 1
@@ -181,10 +195,21 @@ export function parseBoards(raw: unknown): FleetBoard[] {
     })
 }
 
+export function parseFeedbackBoard(raw: unknown): FleetBoard | null {
+  if (!Array.isArray(raw)) return null
+  for (const item of raw) {
+    const b = parseSingleBoard(item)
+    if (b.slug === 'board-feedback') return b
+  }
+  return null
+}
+
 export function parseTasks(raw: unknown): FleetTask[] {
   if (!Array.isArray(raw)) return []
   return raw.map((item) => {
     const o = asObj(item)
+    const fb = asObj(o.feedback)
+    const reportCount = Math.max(asNum(o.report_count, 0), asNum(fb.reports, 0))
     return {
       id: asStr(o.id),
       board: asStr(o.board),
@@ -194,13 +219,58 @@ export function parseTasks(raw: unknown): FleetTask[] {
       size: asOptStr(o.size),
       auto: Boolean(o.auto),
       ready: Boolean(o.ready),
+      isProposal: Boolean(o.is_proposal ?? o.proposal),
+      expedited: Boolean(o.expedited),
+      rank: asOptNum(o.rank),
+      reportCount,
+      notBefore: asOptStr(o.not_before),
+      cooledAt: asOptStr(o.cooled_at),
+      parent: asOptStr(o.parent),
       ownerHandle: asOptStr(o.owner_handle) ?? asOptStr(o.owner),
       blockers: asStrArr(o.blockers),
       blockedReason: asOptStr(o.blocked_reason),
       prUrl: asOptStr(o.pr_url),
+      snippet: asOptStr(o.snippet),
+      createdAt: asStr(o.created_at),
       updatedAt: asStr(o.updated_at)
     }
   })
+}
+
+export function parseLeases(raw: unknown): FleetLease[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((item) => {
+      const o = asObj(item)
+      return {
+        id: asNum(o.id),
+        agent: asStr(o.agent),
+        task: asOptStr(o.task),
+        repo: asStr(o.repo),
+        glob: asStr(o.glob),
+        createdAt: asStr(o.created_at),
+        expiresAt: asStr(o.expires_at)
+      }
+    })
+    .filter((l) => l.glob.length > 0)
+    .sort((a, b) => a.repo.localeCompare(b.repo) || a.glob.localeCompare(b.glob))
+}
+
+export function parseRunLogs(raw: unknown): FleetRunLogEvent[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((item) => {
+      const o = asObj(item)
+      return {
+        seq: asNum(o.seq),
+        runId: asStr(o.run_id),
+        kind: asStr(o.kind, 'event'),
+        at: asStr(o.at),
+        summary: asStr(o.summary),
+        meta: asObj(o.meta)
+      }
+    })
+    .sort((a, b) => a.seq - b.seq)
 }
 
 export function parseTaskDetail(raw: unknown): FleetTaskDetail | null {
@@ -242,6 +312,8 @@ export function parseTaskDetail(raw: unknown): FleetTaskDetail | null {
     .sort((a, b) => b.at.localeCompare(a.at))
 
   const prEvidence = evidence.find((e) => e.kind === 'pr' && /^https?:\/\//i.test(e.value))
+  const fb = asObj(t.feedback)
+  const reportCount = Math.max(asNum(t.report_count, 0), asNum(fb.reports, 0))
 
   return {
     id,
@@ -256,6 +328,12 @@ export function parseTaskDetail(raw: unknown): FleetTaskDetail | null {
     auto: Boolean(t.auto),
     ready: Boolean(t.ready),
     isProposal: Boolean(t.is_proposal ?? t.proposal),
+    expedited: Boolean(t.expedited),
+    rank: asOptNum(t.rank),
+    reportCount,
+    notBefore: asOptStr(t.not_before),
+    cooledAt: asOptStr(t.cooled_at),
+    origin: asOptStr(t.origin),
     ownerHandle:
       asOptStr(t.owner_handle) ?? (asOptStr(t.owner) ? resolveHandle(asStr(t.owner)) : null),
     parent: asOptStr(t.parent),
@@ -310,6 +388,7 @@ export function parseDevices(raw: unknown): FleetDevice[] {
         preference: asNum(o.preference, 0),
         runners: asStrArr(o.runners),
         capabilities: asStrArr(o.capabilities),
+        repos: asStrArr(o.repos),
         freeUnits: asOptNum(o.free_units) ?? asOptNum(cap.free_units),
         totalUnits:
           asOptNum(o.total_units) ?? asOptNum(cap.weight_units) ?? asOptNum(cap.total_units),
@@ -432,8 +511,12 @@ export function computeStatusBar(
 
   const quotaText = `${primaryPct}% ${primaryLabel}${primaryReset ? ` · ${primaryReset}` : ''}`
   const quotaTooltip = [
-    u.fiveHour ? `5h: ${Math.round(u.fiveHour.percent)}% (resets ${formatCountdown(u.fiveHour.resetsAt, nowMs)})` : null,
-    u.sevenDay ? `7d: ${Math.round(u.sevenDay.percent)}% (resets ${formatCountdown(u.sevenDay.resetsAt, nowMs)})` : null
+    u.fiveHour
+      ? `5h: ${Math.round(u.fiveHour.percent)}% (resets ${formatCountdown(u.fiveHour.resetsAt, nowMs)})`
+      : null,
+    u.sevenDay
+      ? `7d: ${Math.round(u.sevenDay.percent)}% (resets ${formatCountdown(u.sevenDay.resetsAt, nowMs)})`
+      : null
   ]
     .filter(Boolean)
     .join(' · ')
@@ -471,19 +554,25 @@ export class BoardClient {
   }
 
   async fetchSnapshot(binPath: string, signal?: AbortSignal): Promise<FleetSnapshot> {
-    const [runsRaw, asksRaw, boardsRaw, activeTasksRaw, usageRaw, devicesRaw] = await Promise.all([
-      this.runJson(binPath, ['runs', '--limit', '30'], { signal }),
-      this.runJson(binPath, ['asks', '--status', 'open', '--limit', '40'], { signal }),
-      this.runJson(binPath, ['boards'], { signal }),
-      this.runJson(binPath, ['ls', '--status', 'doing,review', '--limit', '40'], { signal }).catch(() => []),
-      this.runJson(binPath, ['usage'], { signal }).catch(() => null),
-      this.runJson(binPath, ['devices'], { signal }).catch(() => [])
-    ])
+    const [runsRaw, asksRaw, boardsRaw, activeTasksRaw, leasesRaw, usageRaw, devicesRaw] =
+      await Promise.all([
+        this.runJson(binPath, ['runs', '--limit', '40'], { signal }),
+        this.runJson(binPath, ['asks', '--status', 'open', '--limit', '40'], { signal }),
+        this.runJson(binPath, ['boards'], { signal }),
+        this.runJson(binPath, ['ls', '--status', 'doing,review', '--limit', '40'], { signal }).catch(
+          () => []
+        ),
+        this.runJson(binPath, ['leases'], { signal }).catch(() => []),
+        this.runJson(binPath, ['usage'], { signal }).catch(() => null),
+        this.runJson(binPath, ['devices'], { signal }).catch(() => [])
+      ])
     return {
       runs: parseRuns(runsRaw),
       asks: parseAsks(asksRaw),
       boards: parseBoards(boardsRaw),
+      feedbackBoard: parseFeedbackBoard(boardsRaw),
       activeTasks: parseTasks(activeTasksRaw),
+      leases: parseLeases(leasesRaw),
       usage: parseUsage(usageRaw),
       devices: parseDevices(devicesRaw)
     }
@@ -493,29 +582,92 @@ export class BoardClient {
     binPath: string,
     board: string,
     signal?: AbortSignal
-  ): Promise<{ tasks: FleetTask[]; recentDone: FleetTask[] }> {
-    const [activeBlockedRaw, readyRaw, doneRaw] = await Promise.all([
-      this.runJson(binPath, ['ls', '--board', board, '--status', 'doing,review,blocked', '--limit', '40'], {
-        signal
-      }),
-      this.runJson(binPath, ['ls', '--board', board, '--ready', '--limit', '40'], {
+  ): Promise<{
+    tasks: FleetTask[]
+    iceboxTasks: FleetTask[]
+    recentDone: FleetTask[]
+    recentDropped: FleetTask[]
+  }> {
+    const [openRaw, iceboxRaw, doneRaw, droppedRaw] = await Promise.all([
+      this.runJson(binPath, ['ls', '--board', board, '--open', '--limit', '500'], { signal }),
+      this.runJson(binPath, ['ls', '--board', board, '--icebox', '--limit', '500'], {
         signal
       }).catch(() => []),
-      this.runJson(binPath, ['ls', '--board', board, '--status', 'done', '--limit', '8'], {
+      this.runJson(binPath, ['ls', '--board', board, '--status', 'done', '--limit', '50'], {
+        signal
+      }).catch(() => []),
+      this.runJson(binPath, ['ls', '--board', board, '--status', 'dropped', '--limit', '30'], {
         signal
       }).catch(() => [])
     ])
+    return {
+      tasks: parseTasks(openRaw),
+      iceboxTasks: parseTasks(iceboxRaw),
+      recentDone: parseTasks(doneRaw),
+      recentDropped: parseTasks(droppedRaw)
+    }
+  }
+
+  async searchTasks(
+    binPath: string,
+    opts: { query: string; board?: string; includeIcebox?: boolean; limit?: number },
+    signal?: AbortSignal
+  ): Promise<FleetTask[]> {
+    const query = opts.query.trim()
+    if (!query) return []
+    const limit = String(opts.limit ?? 60)
+    const baseArgs = ['ls', '--search', query, '--limit', limit]
+    if (opts.board) baseArgs.push('--board', opts.board)
+
+    const iceboxArgs = [...baseArgs, '--icebox']
+    const [mainRaw, iceboxRaw] = await Promise.all([
+      this.runJson(binPath, baseArgs, { signal }),
+      opts.includeIcebox !== false
+        ? this.runJson(binPath, iceboxArgs, { signal }).catch(() => [])
+        : Promise.resolve([])
+    ])
+
     const seen = new Set<string>()
     const merged: FleetTask[] = []
-    for (const task of [...parseTasks(activeBlockedRaw), ...parseTasks(readyRaw)]) {
-      if (seen.has(task.id)) continue
+    for (const task of [...parseTasks(mainRaw), ...parseTasks(iceboxRaw)]) {
+      if (!task.id || seen.has(task.id)) continue
       seen.add(task.id)
       merged.push(task)
     }
-    return {
-      tasks: merged,
-      recentDone: parseTasks(doneRaw)
-    }
+    return merged
+  }
+
+  async fetchAsks(
+    binPath: string,
+    opts: { status?: string; board?: string; limit?: number } = {},
+    signal?: AbortSignal
+  ): Promise<FleetAsk[]> {
+    const args = ['asks', '--status', opts.status ?? 'open', '--limit', String(opts.limit ?? 60)]
+    if (opts.board) args.push('--board', opts.board)
+    const raw = await this.runJson(binPath, args, { signal })
+    return parseAsks(raw)
+  }
+
+  async fetchRuns(
+    binPath: string,
+    opts: { board?: string; taskId?: string; limit?: number } = {},
+    signal?: AbortSignal
+  ): Promise<FleetRun[]> {
+    const args = ['runs', '--limit', String(opts.limit ?? 100)]
+    if (opts.board) args.push('--board', opts.board)
+    if (opts.taskId) args.push('--task', opts.taskId)
+    const raw = await this.runJson(binPath, args, { signal })
+    return parseRuns(raw)
+  }
+
+  async fetchRunLogs(
+    binPath: string,
+    runId: string,
+    limit = 120,
+    signal?: AbortSignal
+  ): Promise<FleetRunLogEvent[]> {
+    const raw = await this.runJson(binPath, ['logs', runId, '--limit', String(limit)], { signal })
+    return parseRunLogs(raw)
   }
 
   async fetchTaskDetail(

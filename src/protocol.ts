@@ -25,6 +25,9 @@ export interface FleetAsk {
   options: string[]
   agent: string
   createdAt: string
+  answer: string | null
+  answeredAt: string | null
+  answeredVia: string | null
 }
 
 export interface FleetBoardCounts {
@@ -33,6 +36,7 @@ export interface FleetBoardCounts {
   review: number
   blocked: number
   done: number
+  dropped: number
   ready: number
   readyAuto: number
 }
@@ -40,9 +44,15 @@ export interface FleetBoardCounts {
 export interface FleetBoard {
   slug: string
   title: string
+  goal: string
+  kind: string
   status: string
   autopilot: boolean
   parallelTasks: number
+  usageStopAt: number
+  deployMode: string
+  goalReviewEverySecs: number | null
+  homeDevices: string[]
   openAsks: number
   repos: string[]
   counts: FleetBoardCounts
@@ -57,11 +67,39 @@ export interface FleetTask {
   size: string | null
   auto: boolean
   ready: boolean
+  isProposal: boolean
+  expedited: boolean
+  rank: number | null
+  reportCount: number
+  notBefore: string | null
+  cooledAt: string | null
+  parent: string | null
   ownerHandle: string | null
   blockers: string[]
   blockedReason: string | null
   prUrl: string | null
+  snippet: string | null
+  createdAt: string
   updatedAt: string
+}
+
+export interface FleetLease {
+  id: number
+  agent: string
+  task: string | null
+  repo: string
+  glob: string
+  createdAt: string
+  expiresAt: string
+}
+
+export interface FleetRunLogEvent {
+  seq: number
+  runId: string
+  kind: string
+  at: string
+  summary: string
+  meta: Record<string, unknown>
 }
 
 export interface FleetUsageWindow {
@@ -83,6 +121,7 @@ export interface FleetDevice {
   preference: number
   runners: string[]
   capabilities: string[]
+  repos: string[]
   freeUnits: number | null
   totalUnits: number | null
   telemetryAt: string | null
@@ -93,7 +132,9 @@ export interface FleetSnapshot {
   runs: FleetRun[]
   asks: FleetAsk[]
   boards: FleetBoard[]
+  feedbackBoard: FleetBoard | null
   activeTasks: FleetTask[]
+  leases: FleetLease[]
   usage: FleetUsage | null
   devices: FleetDevice[]
 }
@@ -111,7 +152,34 @@ export interface FleetStatePayload {
 export interface BoardDetailPayload {
   board: string
   tasks: FleetTask[]
+  iceboxTasks: FleetTask[]
   recentDone: FleetTask[]
+  recentDropped: FleetTask[]
+  error: string | null
+}
+
+export interface SearchResultPayload {
+  query: string
+  board: string | null
+  tasks: FleetTask[]
+  error: string | null
+}
+
+export interface AsksListPayload {
+  status: string
+  board: string | null
+  asks: FleetAsk[]
+  error: string | null
+}
+
+export interface RunsListPayload {
+  runs: FleetRun[]
+  error: string | null
+}
+
+export interface RunLogsPayload {
+  runId: string
+  events: FleetRunLogEvent[]
   error: string | null
 }
 
@@ -144,6 +212,12 @@ export interface FleetTaskDetail {
   auto: boolean
   ready: boolean
   isProposal: boolean
+  expedited: boolean
+  rank: number | null
+  reportCount: number
+  notBefore: string | null
+  cooledAt: string | null
+  origin: string | null
   ownerHandle: string | null
   parent: string | null
   blockers: string[]
@@ -174,6 +248,22 @@ declare module 'orca/host' {
     'fleet.snapshot': { input: { force?: boolean }; output: FleetStatePayload }
     'fleet.boardDetail': { input: { board: string }; output: BoardDetailPayload }
     'fleet.taskDetail': { input: { taskId: string }; output: TaskDetailPayload }
+    'fleet.search': {
+      input: { query: string; board?: string; includeIcebox?: boolean }
+      output: SearchResultPayload
+    }
+    'fleet.asks': {
+      input: { status?: 'open' | 'answered' | 'withdrawn' | 'all'; board?: string; limit?: number }
+      output: AsksListPayload
+    }
+    'fleet.runs': {
+      input: { board?: string; taskId?: string; limit?: number }
+      output: RunsListPayload
+    }
+    'fleet.runLogs': {
+      input: { runId: string; limit?: number }
+      output: RunLogsPayload
+    }
     'fleet.addNote': { input: { taskId: string; text: string }; output: ActionResult }
     'fleet.refresh': { input: Record<string, never>; output: FleetStatePayload }
     'fleet.surface': {

@@ -17,7 +17,9 @@ const EMPTY_SNAPSHOT: FleetSnapshot = {
   runs: [],
   asks: [],
   boards: [],
+  feedbackBoard: null,
   activeTasks: [],
+  leases: [],
   usage: null,
   devices: []
 }
@@ -77,12 +79,17 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
       try {
         const raw = await orca.settings.get()
         settings = {
-          boardBin: typeof raw.boardBin === 'string' && raw.boardBin.trim() ? raw.boardBin : DEFAULT_SETTINGS.boardBin,
+          boardBin:
+            typeof raw.boardBin === 'string' && raw.boardBin.trim()
+              ? raw.boardBin
+              : DEFAULT_SETTINGS.boardBin,
           boardUserHome:
             typeof raw.boardUserHome === 'string' ? raw.boardUserHome : DEFAULT_SETTINGS.boardUserHome,
           boardWebUrl: typeof raw.boardWebUrl === 'string' ? raw.boardWebUrl : DEFAULT_SETTINGS.boardWebUrl,
           pollIntervalSec:
-            typeof raw.pollIntervalSec === 'number' && raw.pollIntervalSec >= 3 && raw.pollIntervalSec <= 60
+            typeof raw.pollIntervalSec === 'number' &&
+            raw.pollIntervalSec >= 3 &&
+            raw.pollIntervalSec <= 60
               ? Math.floor(raw.pollIntervalSec)
               : DEFAULT_SETTINGS.pollIntervalSec,
           notifyOnNewAsk: Boolean(raw.notifyOnNewAsk),
@@ -100,7 +107,9 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
           focusedBoard = null
           return
         }
-        const wsList = await orca.host.call('workspace.list').catch(() => ({ workspaces: [], truncated: false }))
+        const wsList = await orca.host
+          .call('workspace.list')
+          .catch(() => ({ workspaces: [], truncated: false }))
         const matchedWs = ctx.workspaceId
           ? wsList.workspaces.find((w) => w.id === ctx.workspaceId)
           : undefined
@@ -236,16 +245,104 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
 
     orca.panels.handle('fleet.boardDetail', async ({ board }, { signal }) => {
       if (!board || !/^[a-zA-Z0-9_-]+$/.test(board)) {
-        return { board: board ?? '', tasks: [], recentDone: [], error: 'Invalid board slug' }
+        return {
+          board: board ?? '',
+          tasks: [],
+          iceboxTasks: [],
+          recentDone: [],
+          recentDropped: [],
+          error: 'Invalid board slug'
+        }
       }
       try {
-        const { tasks, recentDone } = await client.fetchBoardDetail(settings.boardBin, board, signal)
-        return { board, tasks, recentDone, error: null }
+        const detail = await client.fetchBoardDetail(settings.boardBin, board, signal)
+        return { board, ...detail, error: null }
       } catch (err) {
         return {
           board,
           tasks: [],
+          iceboxTasks: [],
           recentDone: [],
+          recentDropped: [],
+          error: err instanceof Error ? err.message : String(err)
+        }
+      }
+    })
+
+    orca.panels.handle('fleet.search', async ({ query, board, includeIcebox }, { signal }) => {
+      const trimmed = query?.trim() ?? ''
+      if (!trimmed) {
+        return { query: '', board: board ?? null, tasks: [], error: null }
+      }
+      if (board && !/^[a-zA-Z0-9_-]+$/.test(board)) {
+        return { query: trimmed, board, tasks: [], error: 'Invalid board slug' }
+      }
+      try {
+        const tasks = await client.searchTasks(
+          settings.boardBin,
+          { query: trimmed, board, includeIcebox },
+          signal
+        )
+        return { query: trimmed, board: board ?? null, tasks, error: null }
+      } catch (err) {
+        return {
+          query: trimmed,
+          board: board ?? null,
+          tasks: [],
+          error: err instanceof Error ? err.message : String(err)
+        }
+      }
+    })
+
+    orca.panels.handle('fleet.asks', async ({ status, board, limit }, { signal }) => {
+      const safeStatus =
+        status === 'answered' || status === 'withdrawn' || status === 'all' ? status : 'open'
+      if (board && !/^[a-zA-Z0-9_-]+$/.test(board)) {
+        return { status: safeStatus, board, asks: [], error: 'Invalid board slug' }
+      }
+      try {
+        const asks = await client.fetchAsks(
+          settings.boardBin,
+          { status: safeStatus, board, limit },
+          signal
+        )
+        return { status: safeStatus, board: board ?? null, asks, error: null }
+      } catch (err) {
+        return {
+          status: safeStatus,
+          board: board ?? null,
+          asks: [],
+          error: err instanceof Error ? err.message : String(err)
+        }
+      }
+    })
+
+    orca.panels.handle('fleet.runs', async ({ board, taskId, limit }, { signal }) => {
+      if (board && !/^[a-zA-Z0-9_-]+$/.test(board)) {
+        return { runs: [], error: 'Invalid board slug' }
+      }
+      if (taskId && !/^[a-zA-Z0-9_-]+$/.test(taskId)) {
+        return { runs: [], error: 'Invalid task ID' }
+      }
+      try {
+        const runs = await client.fetchRuns(settings.boardBin, { board, taskId, limit }, signal)
+        return { runs, error: null }
+      } catch (err) {
+        return { runs: [], error: err instanceof Error ? err.message : String(err) }
+      }
+    })
+
+    orca.panels.handle('fleet.runLogs', async ({ runId, limit }, { signal }) => {
+      if (!runId || !/^[a-zA-Z0-9:._-]+$/.test(runId)) {
+        return { runId: runId ?? '', events: [], error: 'Invalid run ID' }
+      }
+      try {
+        const events = await client.fetchRunLogs(settings.boardBin, runId, limit ?? 120, signal)
+        return { runId, events, error: null }
+      } catch (err) {
+        return {
+          runId,
+          events: [],
           error: err instanceof Error ? err.message : String(err)
         }
       }
@@ -372,7 +469,9 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
     })
 
     orca.panels.handle('fleet.openWorkspace', async ({ board }) => {
-      const targetBoard = snapshot.boards.find((b) => b.slug === board)
+      const targetBoard =
+        snapshot.boards.find((b) => b.slug === board) ??
+        (snapshot.feedbackBoard?.slug === board ? snapshot.feedbackBoard : undefined)
       if (!targetBoard) return { ok: false, message: `Board ${board} not found` }
       const { workspaces } = await orca.host.call('workspace.list')
       const repoNames = new Set(

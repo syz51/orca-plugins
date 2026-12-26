@@ -10,13 +10,33 @@ import {
   parseAsks,
   parseBoards,
   parseDevices,
+  parseFeedbackBoard,
+  parseLeases,
+  parseRunLogs,
   parseRuns,
   parseTaskDetail,
+  parseTasks,
   parseUsage,
   type CliRunner
 } from './board-cli'
-import type { ActionResult, BoardDetailPayload, FleetStatePayload, TaskDetailPayload } from './protocol'
-import { cleanAskQuestion, cleanRunTitle, humanRunRole, partitionFleetWork } from './ui/present'
+import type {
+  ActionResult,
+  AsksListPayload,
+  BoardDetailPayload,
+  FleetStatePayload,
+  RunLogsPayload,
+  RunsListPayload,
+  SearchResultPayload,
+  TaskDetailPayload
+} from './protocol'
+import {
+  cleanAskQuestion,
+  cleanRunTitle,
+  humanRunRole,
+  partitionBoardTiers,
+  partitionFleetWork,
+  taskTierBadge
+} from './ui/present'
 import { createWorker } from './worker'
 
 function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
@@ -122,6 +142,27 @@ function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
         status: 'offline',
         preference: 0,
         runners: []
+      }
+    ],
+    leases: [
+      {
+        id: 1,
+        agent: 'orca:1234',
+        task: 'agent-board-1078',
+        repo: 'github.com/syz51/agent-board',
+        glob: 'src/worker.ts',
+        created_at: '2026-12-26T12:00:00Z',
+        expires_at: '2026-12-26T13:00:00Z'
+      }
+    ],
+    logs: [
+      {
+        seq: 1,
+        run_id: 'run-abc123',
+        kind: 'phase',
+        at: '2026-12-26T12:00:01Z',
+        summary: 'started work agent-board-1078',
+        meta: { run_id: 'run-abc123' }
       }
     ],
     task: { task: 'agent-board-1078', host_kind: 'orca', session_id: 'orca_session_id:123' },
@@ -230,7 +271,9 @@ test('computeStatusBar formats active runs, asks warning, and quota countdown', 
       runs: parseRuns([{ id: 'r1', state: 'running', kind: 'worker', device: 'pro' }]),
       asks: parseAsks([{ id: 1, board: 'dotfiles', kind: 'action', question: 'Check', created_at: '2026-12-26T11:00:00Z' }]),
       boards: parseBoards([{ slug: 'dotfiles', status: 'active', counts: { doing: 1, review: 0 } }]),
+      feedbackBoard: null,
       activeTasks: [],
+      leases: [],
       usage: parseUsage({
         five_hour: { percent: 15, resets_at: '2026-12-26T14:00:00Z' },
         seven_day: { percent: 78, resets_at: '2026-12-27T00:00:00Z' }
@@ -496,38 +539,38 @@ test('present helpers deduplicate live runs from waiting tasks and clean titles/
       updated_at: '2026-12-26T13:35:00Z'
     }
   ])
-  const tasks = [
+  const tasks = parseTasks([
     {
       id: 'agent-board-1086',
       board: 'agent-board',
       title: 'Reconcile all locally installed interactive hosts',
       status: 'doing',
-      priority: 'p2',
+      effective_priority: 'p2',
       size: 's',
       auto: true,
       ready: false,
-      ownerHandle: 'antigravity:ed41',
+      owner_handle: 'antigravity:ed41',
       blockers: [],
-      blockedReason: null,
-      prUrl: null,
-      updatedAt: '2026-12-26T13:40:13Z'
+      blocked_reason: null,
+      pr_url: null,
+      updated_at: '2026-12-26T13:40:13Z'
     },
     {
       id: 'agent-desktop-146',
       board: 'agent-desktop',
       title: 'Proposal: Fix OmniVoice cold-start latency',
       status: 'review',
-      priority: 'p1',
+      effective_priority: 'p1',
       size: 'm',
       auto: true,
       ready: false,
-      ownerHandle: 'antigravity:0b47',
+      owner_handle: 'antigravity:0b47',
       blockers: [],
-      blockedReason: null,
-      prUrl: 'https://github.com/syz51/agent-desktop/pull/122',
-      updatedAt: '2026-12-26T13:47:13Z'
+      blocked_reason: null,
+      pr_url: 'https://github.com/syz51/agent-desktop/pull/122',
+      updated_at: '2026-12-26T13:47:13Z'
     }
-  ]
+  ])
 
   const part = partitionFleetWork(runs, tasks)
   assert.equal(part.liveItems.length, 1)
@@ -546,4 +589,300 @@ test('present helpers deduplicate live runs from waiting tasks and clean titles/
   assert.equal(q.truncated, false)
   const qExp = cleanAskQuestion('What it is: Rotate EMAIL_DB_PASSWORD.\n\n  Indented line.\n\nSecond paragraph.', true)
   assert.equal(qExp.detail, '  Indented line.\n\nSecond paragraph.')
+})
+
+test('partitionBoardTiers separates Up Next Top-20, Proposals, Backlog, Icebox, and Closed in dispatch order', () => {
+  const readyTasks = Array.from({ length: 23 }, (_, idx) => ({
+    id: `ab-${idx + 1}`,
+    board: 'ab',
+    title: `Ready task ${idx + 1}`,
+    status: 'open',
+    effective_priority: idx === 22 ? 'p1' : 'p2',
+    expedited: idx === 21,
+    size: 's',
+    auto: true,
+    ready: true,
+    updated_at: '2026-12-26T12:00:00Z',
+    created_at: '2026-12-26T10:00:00Z'
+  }))
+
+  const mixed = parseTasks([
+    ...readyTasks,
+    {
+      id: 'ab-100',
+      board: 'ab',
+      title: 'Proposal: Add search',
+      status: 'open',
+      effective_priority: 'p2',
+      auto: false,
+      proposal: true,
+      report_count: 4,
+      created_at: '2026-12-25T10:00:00Z',
+      updated_at: '2026-12-26T10:00:00Z'
+    },
+    {
+      id: 'ab-101',
+      board: 'ab',
+      title: 'Manual design task',
+      status: 'open',
+      effective_priority: 'p1',
+      auto: false,
+      ready: true,
+      created_at: '2026-12-26T10:00:00Z',
+      updated_at: '2026-12-26T11:00:00Z'
+    },
+    {
+      id: 'ab-102',
+      board: 'ab',
+      title: 'Revisit: deferred metric',
+      status: 'open',
+      effective_priority: 'p2',
+      auto: true,
+      ready: false,
+      not_before: '2027-01-05T00:00:00Z',
+      updated_at: '2026-12-26T10:00:00Z'
+    },
+    {
+      id: 'ab-103',
+      board: 'ab',
+      title: 'Blocked item',
+      status: 'blocked',
+      effective_priority: 'p1',
+      blocked_reason: 'Waiting on owner',
+      updated_at: '2026-12-26T10:00:00Z'
+    }
+  ])
+
+  const icebox = parseTasks([
+    {
+      id: 'ab-200',
+      board: 'ab',
+      title: 'Cooled task older',
+      status: 'open',
+      cooled_at: '2026-12-20T00:00:00Z',
+      updated_at: '2026-12-20T00:00:00Z'
+    },
+    {
+      id: 'ab-201',
+      board: 'ab',
+      title: 'Cooled task newer',
+      status: 'open',
+      cooled_at: '2026-12-25T00:00:00Z',
+      updated_at: '2026-12-25T00:00:00Z'
+    }
+  ])
+
+  const done = parseTasks([
+    { id: 'ab-300', board: 'ab', title: 'Shipped', status: 'done', updated_at: '2026-12-26T12:00:00Z' }
+  ])
+  const dropped = parseTasks([
+    { id: 'ab-301', board: 'ab', title: 'Dropped', status: 'dropped', updated_at: '2026-12-26T11:00:00Z' }
+  ])
+
+  const tiers = partitionBoardTiers(mixed, icebox, done, dropped)
+  assert.equal(tiers.upNext.length, 20)
+  assert.equal(tiers.backlogReady.length, 3)
+  assert.equal(tiers.totalReadyAuto, 23)
+  // Expedited task ab-22 beats non-expedited p1 ab-23
+  assert.equal(tiers.upNext[0].id, 'ab-22')
+  assert.equal(tiers.upNext[1].id, 'ab-23')
+  // Proposals sorted by priority first (p1 ab-101 before p2 ab-100)
+  assert.deepEqual(
+    tiers.proposals.map((t) => t.id),
+    ['ab-101', 'ab-100']
+  )
+  assert.deepEqual(
+    tiers.waiting.map((t) => t.id),
+    ['ab-102']
+  )
+  assert.deepEqual(
+    tiers.blocked.map((t) => t.id),
+    ['ab-103']
+  )
+  // Icebox sorted newest cooled first
+  assert.deepEqual(
+    tiers.icebox.map((t) => t.id),
+    ['ab-201', 'ab-200']
+  )
+  assert.equal(tiers.done.length, 1)
+  assert.equal(tiers.dropped.length, 1)
+
+  assert.equal(taskTierBadge(tiers.icebox[0]).label, 'Icebox')
+  assert.equal(taskTierBadge(tiers.proposals[0]).label, 'Manual')
+  assert.equal(taskTierBadge(tiers.proposals[1]).label, 'Proposal')
+  assert.equal(taskTierBadge(tiers.waiting[0]).label, 'Scheduled')
+  assert.equal(taskTierBadge(tiers.dropped[0]).label, 'Dropped')
+})
+
+test('worker supports global search (merging icebox), ask history, runs, run logs, leases, and feedback board', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-v040-'))
+  try {
+    const calls: string[][] = []
+    const runner: CliRunner = async (_bin, args) => {
+      calls.push(args)
+      const cmd = args[0]
+      if (cmd === 'boards') {
+        return {
+          stdout: JSON.stringify([
+            {
+              slug: 'agent-board',
+              title: 'agent-board',
+              status: 'active',
+              autopilot: true,
+              parallel_tasks: 3,
+              deploy_mode: 'manual',
+              goal_review_every_secs: 21600,
+              counts: { open: 10, doing: 0, review: 0, blocked: 0, done: 10, dropped: 2, ready: 3, ready_auto: 2 }
+            },
+            {
+              slug: 'board-feedback',
+              title: 'Board feedback',
+              kind: 'inbox',
+              status: 'active',
+              counts: { open: 1, doing: 0, review: 0, blocked: 0, done: 50, dropped: 0, ready: 1, ready_auto: 1 }
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      if (cmd === 'leases') {
+        return {
+          stdout: JSON.stringify([
+            {
+              id: 7,
+              agent: 'orca:abc',
+              task: 'agent-board-1098',
+              repo: 'github.com/syz51/agent-board',
+              glob: 'crates/board/src/lib.rs',
+              created_at: '2026-12-26T12:00:00Z',
+              expires_at: '2026-12-26T13:00:00Z'
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      if (cmd === 'ls' && args.includes('--search')) {
+        if (args.includes('--icebox')) {
+          return {
+            stdout: JSON.stringify([
+              { id: 'agent-board-154', board: 'agent-board', title: 'Cooled match', status: 'open', cooled_at: '2026-12-20T00:00:00Z', updated_at: '2026-12-20T00:00:00Z' },
+              { id: 'agent-board-1094', board: 'agent-board', title: 'Dup match', status: 'done', updated_at: '2026-12-26T12:00:00Z' }
+            ]),
+            stderr: ''
+          }
+        }
+        return {
+          stdout: JSON.stringify([
+            { id: 'agent-board-1094', board: 'agent-board', title: 'Create board', status: 'done', snippet: 'Matched [orca-plugins] here', updated_at: '2026-12-26T12:00:00Z' }
+          ]),
+          stderr: ''
+        }
+      }
+      if (cmd === 'asks') {
+        return {
+          stdout: JSON.stringify([
+            {
+              id: 300,
+              board: 'agent-board',
+              task: 'agent-board-1000',
+              kind: 'decision',
+              status: 'answered',
+              question: 'Approve?',
+              options: ['Yes', 'No'],
+              agent: 'orca:1',
+              created_at: '2026-12-25T10:00:00Z',
+              answer: 'Yes',
+              answered_at: '2026-12-25T11:00:00Z',
+              answered_via: 'web'
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      if (cmd === 'runs') {
+        return {
+          stdout: JSON.stringify([
+            {
+              id: 'run-xyz',
+              board: 'agent-board',
+              task_id: 'agent-board-1094',
+              title: 'work agent-board-1094',
+              kind: 'worker',
+              device: 'yizhemacbook-pro',
+              state: 'succeeded',
+              started_at: '2026-12-26T12:00:00Z',
+              updated_at: '2026-12-26T12:05:00Z'
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      if (cmd === 'logs') {
+        return {
+          stdout: JSON.stringify([
+            { seq: 2, run_id: 'run-xyz', kind: 'phase', at: '2026-12-26T12:05:00Z', summary: 'completed' },
+            { seq: 1, run_id: 'run-xyz', kind: 'phase', at: '2026-12-26T12:00:00Z', summary: 'started' }
+          ]),
+          stderr: ''
+        }
+      }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    const host = mockHost({
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const worker = await mountWorker(
+      { default: createWorker({ runner, home: tmp, disableTimer: true }) },
+      { host }
+    )
+
+    const snap = (await worker.request('fleet.snapshot', { force: true })) as FleetStatePayload
+    assert.equal(snap.snapshot.boards.length, 1)
+    assert.equal(snap.snapshot.feedbackBoard?.slug, 'board-feedback')
+    assert.equal(snap.snapshot.leases.length, 1)
+    assert.equal(snap.snapshot.leases[0].glob, 'crates/board/src/lib.rs')
+
+    const search = (await worker.request('fleet.search', {
+      query: 'orca-plugins',
+      includeIcebox: true
+    })) as SearchResultPayload
+    assert.equal(search.error, null)
+    assert.deepEqual(
+      search.tasks.map((t) => t.id),
+      ['agent-board-1094', 'agent-board-154']
+    )
+    assert.equal(search.tasks[0].snippet, 'Matched [orca-plugins] here')
+
+    const asks = (await worker.request('fleet.asks', { status: 'answered' })) as AsksListPayload
+    assert.equal(asks.error, null)
+    assert.equal(asks.asks.length, 1)
+    assert.equal(asks.asks[0].answer, 'Yes')
+    assert.equal(asks.asks[0].answeredVia, 'web')
+
+    const runs = (await worker.request('fleet.runs', { taskId: 'agent-board-1094' })) as RunsListPayload
+    assert.equal(runs.error, null)
+    assert.equal(runs.runs.length, 1)
+
+    const logs = (await worker.request('fleet.runLogs', { runId: 'run-xyz' })) as RunLogsPayload
+    assert.equal(logs.error, null)
+    assert.deepEqual(
+      logs.events.map((e) => e.seq),
+      [1, 2]
+    )
+
+    assert.equal(parseFeedbackBoard([{ slug: 'board-feedback', status: 'active' }])?.slug, 'board-feedback')
+    assert.equal(parseLeases([{ id: 1, glob: 'a.rs', repo: 'r', agent: 'a' }]).length, 1)
+    assert.equal(parseRunLogs([{ seq: 1, run_id: 'r', kind: 'phase', summary: 'ok' }]).length, 1)
+    assert.ok(calls.some((c) => c.includes('--icebox') && c.includes('--search')))
+
+    await worker.deactivate()
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
 })

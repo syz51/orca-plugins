@@ -1,13 +1,18 @@
 import type {
   ActionResult,
+  AsksListPayload,
   BoardDetailPayload,
   FleetAsk,
   FleetBoard,
   FleetDevice,
+  FleetLease,
   FleetRun,
   FleetStatePayload,
   FleetTask,
   FleetTaskDetail,
+  RunLogsPayload,
+  RunsListPayload,
+  SearchResultPayload,
   TaskDetailPayload
 } from '../protocol'
 import {
@@ -15,32 +20,66 @@ import {
   cleanRunTitle,
   humanRunRole,
   isLiveRunState,
+  partitionBoardTiers,
   partitionFleetWork,
   stripStaleProposalPrefix,
+  taskTierBadge,
   type LiveWorkItem,
   type WaitingTaskItem
 } from './present'
 
 type SurfaceMode = 'dashboard' | 'sidebar'
 type SidebarTab = 'now' | 'asks' | 'boards' | 'fleet'
+type BoardTierTab = 'up-next' | 'proposals' | 'backlog' | 'icebox' | 'closed'
+type AskFilterStatus = 'open' | 'answered' | 'all'
+type RunStateFilter = 'all' | 'live' | 'failed' | 'succeeded'
+type SearchTierFilter = 'all' | 'open' | 'proposals' | 'icebox' | 'active' | 'closed'
 type LiveTimeKind = 'run' | 'ago' | 'countdown'
+
+const STATIC_SCOPES = new Set(['all', 'asks', 'runs', 'fleet', 'search'])
 
 interface UiState {
   surface: SurfaceMode
-  scope: string // 'all' | 'asks' | 'fleet' | <board-slug>
+  scope: string // 'all' | 'asks' | 'runs' | 'fleet' | 'search' | <board-slug>
+  prevScopeBeforeSearch: string
   sidebarTab: SidebarTab
   data: FleetStatePayload | null
   pendingData: FleetStatePayload | null
   boardDetail: Record<string, BoardDetailPayload>
   loadingBoard: string | null
+  boardTab: Record<string, BoardTierTab>
   boardFilter: string
   queueFilter: string
+  queuePriority: string // '' | 'p1' | 'p2' | 'p3'
   queueAutoOnly: boolean
+  // Global search
+  searchQuery: string
+  searchBoard: string // '' = all boards
+  searchIncludeIcebox: boolean
+  searchTierFilter: SearchTierFilter
+  searchResult: SearchResultPayload | null
+  searching: boolean
+  // Asks history
+  asksFilter: AskFilterStatus
+  asksCache: Record<string, AsksListPayload>
+  loadingAsks: boolean
+  // Runs explorer & logs
+  runsList: RunsListPayload | null
+  loadingRuns: boolean
+  runStateFilter: RunStateFilter
+  runKindFilter: string
+  runFilterText: string
+  activeRunLogId: string | null
+  runLogsCache: Record<string, RunLogsPayload>
+  loadingRunLogId: string | null
+  // Task detail
   activeTaskId: string | null
   taskHistory: string[]
   taskDetails: Record<string, TaskDetailPayload>
+  taskRunsCache: Record<string, FleetRun[]>
   loadingTaskId: string | null
   noteDrafts: Record<string, string>
+  // Actions & interactive UI state
   busyAction: string | null
   toast: { kind: 'ok' | 'err'; text: string } | null
   openSteerRunId: string | null
@@ -80,7 +119,11 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node
 }
 
-function formatLiveTime(kind: LiveTimeKind, iso: string | null | undefined, nowMs = Date.now()): string {
+function formatLiveTime(
+  kind: LiveTimeKind,
+  iso: string | null | undefined,
+  nowMs = Date.now()
+): string {
   if (!iso) return ''
   const target = Date.parse(iso)
   if (!Number.isFinite(target)) return ''
@@ -136,6 +179,19 @@ function shortDevice(name: string): string {
   return name
 }
 
+function shortDate(iso: string | null | undefined): string {
+  if (!iso) return ''
+  return iso.slice(0, 10)
+}
+
+function formatCadence(secs: number | null): string | null {
+  if (!secs || secs <= 0) return null
+  if (secs % 86400 === 0) return `${secs / 86400}d`
+  if (secs % 3600 === 0) return `${secs / 3600}h`
+  if (secs % 60 === 0) return `${secs / 60}m`
+  return `${secs}s`
+}
+
 function barFillClass(pct: number): string {
   if (pct >= 80) return 'fill-warn'
   if (pct >= 45) return 'fill-mid'
@@ -159,13 +215,37 @@ function isTypingInField(): boolean {
   const active = document.activeElement
   if (!active) return false
   const tag = active.tagName.toLowerCase()
-  return tag === 'input' || tag === 'textarea'
+  return tag === 'input' || tag === 'textarea' || tag === 'select'
 }
 
-function askKindPresentation(kind: string): { label: string; tagClass: string; accentClass: string } {
-  if (kind === 'action') return { label: 'Action needed', tagClass: 'tag-warn', accentClass: 'card-accent-warn' }
-  if (kind === 'secret') return { label: 'Secret needed', tagClass: 'tag-danger', accentClass: 'card-accent-danger' }
+function looksLikeTaskId(value: string): boolean {
+  return /^[a-z0-9][a-z0-9_-]*-\d+$/i.test(value.trim())
+}
+
+function askKindPresentation(kind: string): {
+  label: string
+  tagClass: string
+  accentClass: string
+} {
+  if (kind === 'action')
+    return { label: 'Action needed', tagClass: 'tag-warn', accentClass: 'card-accent-warn' }
+  if (kind === 'secret')
+    return { label: 'Secret needed', tagClass: 'tag-danger', accentClass: 'card-accent-danger' }
   return { label: 'Decision needed', tagClass: 'tag-review', accentClass: 'card-accent-review' }
+}
+
+/** Render `board ls --search` snippet highlighting `[matched]` tokens safely without innerHTML. */
+function renderSnippetNode(snippet: string): HTMLElement {
+  const box = el('div', { className: 'search-snippet' })
+  const parts = snippet.split(/(\[[^\]\n]{1,60}\])/)
+  for (const part of parts) {
+    if (part.startsWith('[') && part.endsWith(']') && part.length > 2) {
+      box.appendChild(el('mark', {}, part.slice(1, -1)))
+    } else if (part) {
+      box.appendChild(document.createTextNode(part))
+    }
+  }
+  return box
 }
 
 export function bootFleetApp(surface: SurfaceMode): void {
@@ -176,17 +256,38 @@ export function bootFleetApp(surface: SurfaceMode): void {
   const state: UiState = {
     surface,
     scope: 'all',
+    prevScopeBeforeSearch: 'all',
     sidebarTab: 'now',
     data: null,
     pendingData: null,
     boardDetail: {},
     loadingBoard: null,
+    boardTab: {},
     boardFilter: '',
     queueFilter: '',
+    queuePriority: '',
     queueAutoOnly: false,
+    searchQuery: '',
+    searchBoard: '',
+    searchIncludeIcebox: true,
+    searchTierFilter: 'all',
+    searchResult: null,
+    searching: false,
+    asksFilter: 'open',
+    asksCache: {},
+    loadingAsks: false,
+    runsList: null,
+    loadingRuns: false,
+    runStateFilter: 'all',
+    runKindFilter: '',
+    runFilterText: '',
+    activeRunLogId: null,
+    runLogsCache: {},
+    loadingRunLogId: null,
     activeTaskId: null,
     taskHistory: [],
     taskDetails: {},
+    taskRunsCache: {},
     loadingTaskId: null,
     noteDrafts: {},
     busyAction: null,
@@ -204,6 +305,17 @@ export function bootFleetApp(surface: SurfaceMode): void {
   let toastTimer: ReturnType<typeof setTimeout> | null = null
   let cancelConfirmTimer: ReturnType<typeof setTimeout> | null = null
   let clockTimer: ReturnType<typeof setInterval> | null = null
+  let searchSeq = 0
+
+  function allKnownBoards(): FleetBoard[] {
+    const snap = state.data?.snapshot
+    if (!snap) return []
+    return snap.feedbackBoard ? [...snap.boards, snap.feedbackBoard] : snap.boards
+  }
+
+  function findBoardBySlug(slug: string): FleetBoard | null {
+    return allKnownBoards().find((b) => b.slug === slug) ?? null
+  }
 
   function tickLiveTimes(): void {
     if (document.hidden) return
@@ -239,8 +351,27 @@ export function bootFleetApp(surface: SurfaceMode): void {
   })
 
   document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && state.activeTaskId) {
-      closeTaskDetail()
+    if (ev.key === 'Escape') {
+      if (state.activeRunLogId) {
+        closeRunLogs()
+        return
+      }
+      if (state.activeTaskId) {
+        closeTaskDetail()
+        return
+      }
+      if (state.scope === 'search' && !isTypingInField()) {
+        selectScope(state.prevScopeBeforeSearch || 'all')
+        return
+      }
+    }
+    if (ev.key === '/' && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !isTypingInField()) {
+      const input = document.getElementById('af-global-search') as HTMLInputElement | null
+      if (input) {
+        ev.preventDefault()
+        input.focus()
+        input.select()
+      }
     }
   })
 
@@ -270,11 +401,14 @@ export function bootFleetApp(surface: SurfaceMode): void {
     try {
       const res = await fn()
       showToast(res.ok ? 'ok' : 'err', res.message)
-      if (res.ok && state.scope !== 'all' && state.scope !== 'asks' && state.scope !== 'fleet') {
+      if (res.ok && !STATIC_SCOPES.has(state.scope)) {
         void loadBoardDetail(state.scope)
       }
       if (res.ok && state.activeTaskId) {
         void fetchTaskDetail(state.activeTaskId)
+      }
+      if (res.ok && state.scope === 'asks' && state.asksFilter !== 'open') {
+        void loadAsks(state.asksFilter)
       }
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : String(err))
@@ -296,7 +430,9 @@ export function bootFleetApp(surface: SurfaceMode): void {
       state.boardDetail[board] = {
         board,
         tasks: [],
+        iceboxTasks: [],
         recentDone: [],
+        recentDropped: [],
         error: err instanceof Error ? err.message : String(err)
       }
     } finally {
@@ -305,14 +441,140 @@ export function bootFleetApp(surface: SurfaceMode): void {
     }
   }
 
+  async function runGlobalSearch(
+    query: string,
+    opts: { board?: string; switchScope?: boolean } = {}
+  ): Promise<void> {
+    const trimmed = query.trim()
+    state.searchQuery = query
+    if (opts.board !== undefined) state.searchBoard = opts.board
+    if (opts.switchScope !== false && state.scope !== 'search') {
+      state.prevScopeBeforeSearch = state.scope
+      state.scope = 'search'
+    }
+    if (!trimmed) {
+      state.searchResult = null
+      state.searching = false
+      render()
+      return
+    }
+    const reqId = ++searchSeq
+    state.searching = true
+    render()
+    try {
+      const res = (await orca.plugin.request('fleet.search', {
+        query: trimmed,
+        board: state.searchBoard || undefined,
+        includeIcebox: state.searchIncludeIcebox
+      })) as SearchResultPayload
+      if (reqId !== searchSeq) return
+      state.searchResult = res
+    } catch (err) {
+      if (reqId !== searchSeq) return
+      state.searchResult = {
+        query: trimmed,
+        board: state.searchBoard || null,
+        tasks: [],
+        error: err instanceof Error ? err.message : String(err)
+      }
+    } finally {
+      if (reqId === searchSeq) {
+        state.searching = false
+        render()
+      }
+    }
+  }
+
+  async function loadAsks(status: AskFilterStatus): Promise<void> {
+    state.asksFilter = status
+    if (status === 'open') {
+      render()
+      return
+    }
+    state.loadingAsks = true
+    render()
+    try {
+      const res = (await orca.plugin.request('fleet.asks', {
+        status,
+        limit: 80
+      })) as AsksListPayload
+      state.asksCache[status] = res
+    } catch (err) {
+      state.asksCache[status] = {
+        status,
+        board: null,
+        asks: [],
+        error: err instanceof Error ? err.message : String(err)
+      }
+    } finally {
+      state.loadingAsks = false
+      render()
+    }
+  }
+
+  async function loadRuns(): Promise<void> {
+    state.loadingRuns = true
+    render()
+    try {
+      const res = (await orca.plugin.request('fleet.runs', {
+        limit: 120
+      })) as RunsListPayload
+      state.runsList = res
+    } catch (err) {
+      state.runsList = {
+        runs: [],
+        error: err instanceof Error ? err.message : String(err)
+      }
+    } finally {
+      state.loadingRuns = false
+      render()
+    }
+  }
+
+  async function fetchRunLogs(runId: string): Promise<void> {
+    state.loadingRunLogId = runId
+    render()
+    try {
+      const res = (await orca.plugin.request('fleet.runLogs', {
+        runId,
+        limit: 150
+      })) as RunLogsPayload
+      state.runLogsCache[runId] = res
+    } catch (err) {
+      state.runLogsCache[runId] = {
+        runId,
+        events: [],
+        error: err instanceof Error ? err.message : String(err)
+      }
+    } finally {
+      if (state.loadingRunLogId === runId) state.loadingRunLogId = null
+      render()
+    }
+  }
+
+  function openRunLogs(runId: string): void {
+    state.activeRunLogId = runId
+    void fetchRunLogs(runId)
+    render()
+  }
+
+  function closeRunLogs(): void {
+    state.activeRunLogId = null
+    render()
+  }
+
   async function fetchTaskDetail(taskId: string): Promise<void> {
     state.loadingTaskId = taskId
     render()
     try {
-      const res = (await orca.plugin.request('fleet.taskDetail', {
-        taskId
-      })) as TaskDetailPayload
+      const [res, runsRes] = await Promise.all([
+        orca.plugin.request('fleet.taskDetail', { taskId }) as Promise<TaskDetailPayload>,
+        (orca.plugin.request('fleet.runs', { taskId, limit: 15 }) as Promise<RunsListPayload>).catch(
+          () => ({ runs: [], error: null })
+        )
+      ])
       state.taskDetails[taskId] = res
+      state.taskRunsCache[taskId] = runsRes.runs
     } catch (err) {
       state.taskDetails[taskId] = {
         taskId,
@@ -354,14 +616,20 @@ export function bootFleetApp(surface: SurfaceMode): void {
   function selectScope(nextScope: string): void {
     state.scope = nextScope
     state.queueFilter = ''
+    state.queuePriority = ''
     if (state.surface === 'sidebar') {
       state.activeTaskId = null
+      state.activeRunLogId = null
       state.taskHistory = []
       if (nextScope === 'asks') state.sidebarTab = 'asks'
       else if (nextScope === 'fleet') state.sidebarTab = 'fleet'
       else if (nextScope === 'all') state.sidebarTab = 'now'
     }
-    if (nextScope !== 'all' && nextScope !== 'asks' && nextScope !== 'fleet') {
+    if (nextScope === 'runs') {
+      void loadRuns()
+    } else if (nextScope === 'asks' && state.asksFilter !== 'open') {
+      void loadAsks(state.asksFilter)
+    } else if (!STATIC_SCOPES.has(nextScope)) {
       void loadBoardDetail(nextScope)
     }
     render()
@@ -532,6 +800,20 @@ export function bootFleetApp(surface: SurfaceMode): void {
         isSteerOpen ? 'Close steer' : 'Steer'
       )
     )
+    leftActions.appendChild(
+      el(
+        'button',
+        {
+          className: 'btn btn-ghost',
+          type: 'button',
+          onClick: (ev) => {
+            ev.stopPropagation()
+            openRunLogs(run.id)
+          }
+        },
+        'Logs'
+      )
+    )
     if (task?.prUrl) {
       leftActions.appendChild(
         el(
@@ -555,7 +837,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
       'div',
       {
         className: `card ${accentClass}${run.taskId ? ' card-clickable' : ''}`,
-        onClick: run.taskId ? () => openTaskDetail(run.taskId!) : undefined
+        onClick: run.taskId ? () => openTaskDetail(run.taskId!) : () => openRunLogs(run.id)
       },
       el(
         'div',
@@ -631,7 +913,11 @@ export function bootFleetApp(surface: SurfaceMode): void {
           'div',
           { className: 'badges' },
           el('span', { className: `tag ${tagClass}` }, reasonLabel),
-          el('span', { className: 'tag tag-muted mono' }, `${task.priority}${task.size ? ` · ${task.size}` : ''}`)
+          el(
+            'span',
+            { className: 'tag tag-muted mono' },
+            `${task.priority}${task.size ? ` · ${task.size}` : ''}`
+          )
         ),
         liveTimeEl('ago', task.updatedAt)
       ),
@@ -641,10 +927,58 @@ export function bootFleetApp(surface: SurfaceMode): void {
     )
   }
 
-  function renderCompactTaskRow(task: FleetTask, showBoard = false): HTMLElement {
-    const isAcceptedWork = task.status === 'doing' || task.status === 'review' || task.status === 'done'
+  function renderCompactTaskRow(
+    task: FleetTask,
+    opts: { showBoard?: boolean; showTierBadge?: boolean; subtitle?: string | null; showSnippet?: boolean } = {}
+  ): HTMLElement {
+    const isAcceptedWork =
+      task.status === 'doing' || task.status === 'review' || task.status === 'done'
     const title = stripStaleProposalPrefix(task.title, isAcceptedWork)
     const pr = prLabel(task.prUrl)
+    const tier = opts.showTierBadge ? taskTierBadge(task) : null
+
+    const dotClass =
+      task.status === 'blocked'
+        ? 'dot-red'
+        : task.status === 'done'
+          ? 'dot-green'
+          : task.status === 'dropped' || task.cooledAt
+            ? 'dot-muted'
+            : priorityDotClass(task.priority)
+
+    const leftCol = el(
+      'div',
+      { className: 'compact-row-col' },
+      el(
+        'div',
+        { className: 'compact-row-main' },
+        el('span', { className: `dot ${dotClass}` }),
+        el('span', { className: 'compact-row-title' }, title)
+      ),
+      opts.subtitle ? el('div', { className: 'compact-row-sub mono' }, opts.subtitle) : null,
+      opts.showSnippet && task.snippet ? renderSnippetNode(task.snippet) : null
+    )
+
+    const rightCol = el(
+      'div',
+      { className: 'compact-row-right mono' },
+      task.expedited ? el('span', { className: 'tag tag-danger' }, 'expedited') : null,
+      tier ? el('span', { className: `tag ${tier.tagClass}` }, tier.label) : null,
+      !tier && task.auto && task.status === 'open' && !task.cooledAt
+        ? el('span', { className: 'tag tag-ok' }, 'auto')
+        : null,
+      !tier && task.isProposal && task.status === 'open'
+        ? el('span', { className: 'tag tag-warn' }, 'proposal')
+        : null,
+      task.reportCount > 0
+        ? el('span', { className: 'tag tag-muted' }, `${task.reportCount}r`)
+        : null,
+      el('span', { className: 'tag tag-muted' }, `${task.priority}${task.size ? `·${task.size}` : ''}`),
+      pr ? el('span', { className: 'tag tag-review' }, pr) : null,
+      el('span', {}, opts.showBoard ? `${task.board} · ${task.id}` : task.id),
+      liveTimeEl('ago', task.cooledAt ?? task.updatedAt, 'meta-time mono')
+    )
+
     return el(
       'button',
       {
@@ -652,77 +986,98 @@ export function bootFleetApp(surface: SurfaceMode): void {
         type: 'button',
         onClick: () => openTaskDetail(task.id)
       },
-      el(
-        'div',
-        { className: 'compact-row-main' },
-        el('span', { className: `dot ${task.status === 'blocked' ? 'dot-red' : task.status === 'done' ? 'dot-green' : priorityDotClass(task.priority)}` }),
-        el('span', { className: 'compact-row-title' }, title)
-      ),
-      el(
-        'div',
-        { className: 'compact-row-right mono' },
-        task.auto && task.status === 'open' ? el('span', { className: 'tag tag-ok' }, 'auto') : null,
-        pr ? el('span', { className: 'tag tag-review' }, pr) : null,
-        el('span', {}, showBoard ? `${task.board} · ${task.id}` : task.id),
-        liveTimeEl('ago', task.updatedAt, 'meta-time mono')
-      )
+      leftCol,
+      rightCol
     )
   }
 
-  function renderRecentRunsList(runs: FleetRun[]): HTMLElement {
+  function renderRecentRunsList(runs: FleetRun[], showBoard = false): HTMLElement {
     return el(
       'div',
       { className: 'compact-list' },
       ...runs.map((run) => {
+        const live = isLiveRunState(run.state)
         const succeeded = run.state === 'succeeded' || run.state === 'completed'
         const failed = run.state === 'failed' || run.state === 'timed_out' || run.state === 'orphaned'
-        const statusDot = succeeded ? 'dot-green' : failed ? 'dot-red' : 'dot-muted'
+        const statusDot = live
+          ? 'dot-live dot-blue'
+          : succeeded
+            ? 'dot-green'
+            : failed
+              ? 'dot-red'
+              : 'dot-muted'
         const role = humanRunRole(run.kind).label
         const title = cleanRunTitle(run, null)
-        const stateTag =
-          run.state === 'orphaned'
-            ? el('span', { className: 'tag tag-danger' }, 'orphaned')
-            : failed
-              ? el('span', { className: 'tag tag-danger' }, run.state)
+        const stateTag = live
+          ? el('span', { className: 'tag tag-worker' }, run.state)
+          : failed
+            ? el('span', { className: 'tag tag-danger' }, run.state)
+            : run.state === 'cancelled'
+              ? el('span', { className: 'tag tag-muted' }, 'cancelled')
               : null
+
         const innerMain = el(
           'div',
-          { className: 'compact-row-main' },
-          el('span', { className: `dot ${statusDot}` }),
-          el('span', { className: 'compact-row-title' }, title)
+          { className: 'compact-row-col' },
+          el(
+            'div',
+            { className: 'compact-row-main' },
+            el('span', { className: `dot ${statusDot}` }),
+            el('span', { className: 'compact-row-title' }, title)
+          ),
+          showBoard || run.taskId
+            ? el(
+                'div',
+                { className: 'compact-row-sub mono' },
+                [run.board, run.taskId, run.id.slice(0, 14)].filter(Boolean).join(' · ')
+              )
+            : null
         )
+
         const innerRight = el(
           'div',
           { className: 'compact-row-right mono' },
           stateTag,
           el('span', {}, `${role} · ${shortDevice(run.device)}`),
-          liveTimeEl('ago', run.updatedAt ?? run.startedAt, 'meta-time mono')
-        )
-        if (run.taskId) {
-          return el(
+          liveTimeEl('ago', run.updatedAt ?? run.startedAt, 'meta-time mono'),
+          el(
             'button',
             {
-              className: 'compact-row',
+              className: 'link-chip',
               type: 'button',
-              onClick: () => openTaskDetail(run.taskId!)
+              onClick: (ev) => {
+                ev.stopPropagation()
+                openRunLogs(run.id)
+              }
             },
-            innerMain,
-            innerRight
+            'Logs'
           )
-        }
-        return el('div', { className: 'compact-row compact-row-static' }, innerMain, innerRight)
+        )
+
+        return el(
+          'div',
+          {
+            className: 'compact-row',
+            style: 'cursor:pointer;',
+            onClick: () => (run.taskId ? openTaskDetail(run.taskId) : openRunLogs(run.id))
+          },
+          innerMain,
+          innerRight
+        )
       })
     )
   }
 
   function renderAskCard(ask: FleetAsk): HTMLElement {
+    const isOpen = ask.status === 'open'
     const kindUi = askKindPresentation(ask.kind)
     const expanded = Boolean(state.expandedAsks[ask.id])
     const { headline, detail, truncated } = cleanAskQuestion(ask.question, expanded)
-    const selectedOpt = state.askSelectedOption[ask.id] ?? (ask.options.length === 1 ? ask.options[0] : '')
+    const selectedOpt =
+      state.askSelectedOption[ask.id] ?? (ask.options.length === 1 ? ask.options[0] : '')
 
     const optList =
-      ask.options.length > 0
+      isOpen && ask.options.length > 0
         ? el(
             'div',
             { className: 'opt-list' },
@@ -744,64 +1099,109 @@ export function bootFleetApp(surface: SurfaceMode): void {
           )
         : null
 
-    const replyInput = el('input', {
-      className: 'text-input',
-      type: 'text',
-      placeholder: selectedOpt ? 'Optional note (⌘↵ sends)…' : 'Write a reply (⌘↵ sends)…'
-    })
-    replyInput.value = state.askDrafts[ask.id] ?? ''
-    replyInput.addEventListener('input', () => {
-      state.askDrafts[ask.id] = replyInput.value
-    })
-
-    const submitAnswer = () => {
-      const note = (state.askDrafts[ask.id] ?? '').trim()
-      const finalAnswer = selectedOpt && note ? `${selectedOpt} — ${note}` : note || selectedOpt
-      if (!finalAnswer) {
-        showToast('err', 'Pick an option or write a reply first')
-        return
-      }
-      void runAction(`answer:${ask.id}`, async () => {
-        const res = (await orca.plugin.request('fleet.answerAsk', {
-          askId: ask.id,
-          answer: finalAnswer
-        })) as ActionResult
-        if (res.ok) {
-          delete state.askDrafts[ask.id]
-          delete state.askSelectedOption[ask.id]
-        }
-        return res
+    let replyRow: HTMLElement | null = null
+    if (isOpen) {
+      const replyInput = el('input', {
+        className: 'text-input',
+        type: 'text',
+        placeholder: selectedOpt ? 'Optional note (⌘↵ sends)…' : 'Write a reply (⌘↵ sends)…'
       })
-    }
+      replyInput.value = state.askDrafts[ask.id] ?? ''
+      replyInput.addEventListener('input', () => {
+        state.askDrafts[ask.id] = replyInput.value
+      })
 
-    replyInput.addEventListener('keydown', (ev) => {
-      const ke = ev as KeyboardEvent
-      if (ke.key === 'Enter' && (ke.metaKey || ke.ctrlKey)) {
-        ke.preventDefault()
-        submitAnswer()
+      const submitAnswer = () => {
+        const note = (state.askDrafts[ask.id] ?? '').trim()
+        const finalAnswer = selectedOpt && note ? `${selectedOpt} — ${note}` : note || selectedOpt
+        if (!finalAnswer) {
+          showToast('err', 'Pick an option or write a reply first')
+          return
+        }
+        void runAction(`answer:${ask.id}`, async () => {
+          const res = (await orca.plugin.request('fleet.answerAsk', {
+            askId: ask.id,
+            answer: finalAnswer
+          })) as ActionResult
+          if (res.ok) {
+            delete state.askDrafts[ask.id]
+            delete state.askSelectedOption[ask.id]
+          }
+          return res
+        })
       }
-    })
 
-    const leftFooter = el('div', { className: 'actions-left' })
-    if (ask.task) {
-      leftFooter.appendChild(
+      replyInput.addEventListener('keydown', (ev) => {
+        const ke = ev as KeyboardEvent
+        if (ke.key === 'Enter' && (ke.metaKey || ke.ctrlKey)) {
+          ke.preventDefault()
+          submitAnswer()
+        }
+      })
+
+      replyRow = el(
+        'div',
+        { className: 'input-row' },
+        replyInput,
         el(
           'button',
           {
-            className: 'btn btn-ghost',
+            className: 'btn btn-primary',
             type: 'button',
             disabled: Boolean(state.busyAction),
-            onClick: () =>
-              void runAction(`surface-ask:${ask.id}`, () =>
-                orca.plugin.request('fleet.surface', {
-                  taskId: ask.task!,
-                  askId: ask.id
-                }) as Promise<ActionResult>
-              )
+            onClick: submitAnswer
           },
-          'Open Chat'
+          selectedOpt && !(state.askDrafts[ask.id] ?? '').trim() ? 'Send Option' : 'Answer'
         )
       )
+    }
+
+    const answeredBox =
+      !isOpen && ask.answer
+        ? el(
+            'div',
+            { className: 'ask-answered-box' },
+            el(
+              'div',
+              { className: 'row-top' },
+              el('span', { className: 'tag tag-ok' }, ask.status),
+              ask.answeredAt
+                ? liveTimeEl(
+                    'ago',
+                    ask.answeredAt,
+                    'meta-time mono',
+                    ask.answeredVia ? `${ask.answeredVia} · ` : ''
+                  )
+                : null
+            ),
+            el('div', { className: 'note-text' }, ask.answer)
+          )
+        : !isOpen
+          ? el('div', { className: 'card-meta mono' }, `Status: ${ask.status}`)
+          : null
+
+    const leftFooter = el('div', { className: 'actions-left' })
+    if (ask.task) {
+      if (isOpen) {
+        leftFooter.appendChild(
+          el(
+            'button',
+            {
+              className: 'btn btn-ghost',
+              type: 'button',
+              disabled: Boolean(state.busyAction),
+              onClick: () =>
+                void runAction(`surface-ask:${ask.id}`, () =>
+                  orca.plugin.request('fleet.surface', {
+                    taskId: ask.task!,
+                    askId: ask.id
+                  }) as Promise<ActionResult>
+                )
+            },
+            'Open Chat'
+          )
+        )
+      }
       leftFooter.appendChild(
         el(
           'button',
@@ -848,14 +1248,14 @@ export function bootFleetApp(surface: SurfaceMode): void {
 
     return el(
       'div',
-      { className: `card ${kindUi.accentClass}` },
+      { className: `card ${isOpen ? kindUi.accentClass : ''}` },
       el(
         'div',
         { className: 'row-top' },
         el(
           'div',
           { className: 'badges' },
-          el('span', { className: `tag ${kindUi.tagClass}` }, kindUi.label),
+          el('span', { className: `tag ${isOpen ? kindUi.tagClass : 'tag-muted'}` }, isOpen ? kindUi.label : ask.status),
           ask.task
             ? el(
                 'button',
@@ -874,21 +1274,8 @@ export function bootFleetApp(surface: SurfaceMode): void {
       el('div', { className: 'ask-headline' }, headline),
       detail ? el('div', { className: 'ask-detail' }, detail) : null,
       optList,
-      el(
-        'div',
-        { className: 'input-row' },
-        replyInput,
-        el(
-          'button',
-          {
-            className: 'btn btn-primary',
-            type: 'button',
-            disabled: Boolean(state.busyAction),
-            onClick: submitAnswer
-          },
-          selectedOpt && !(state.askDrafts[ask.id] ?? '').trim() ? 'Send Option' : 'Answer'
-        )
-      ),
+      replyRow,
+      answeredBox,
       el('div', { className: 'actions' }, leftFooter, rightFooter)
     )
   }
@@ -914,7 +1301,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
       {
         className: 'tele-strip',
         type: 'button',
-        title: 'Click to inspect Quota & Fleet Devices',
+        title: 'Click to inspect Quota, Devices & Leases',
         onClick: () => selectScope('fleet')
       },
       el(
@@ -1036,7 +1423,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
             ? el(
                 'div',
                 { className: 'card-meta mono' },
-                `${d.freeUnits}/${d.totalUnits} units free · priority ${d.preference}`
+                `${d.freeUnits}/${d.totalUnits} units free · priority ${d.preference}${d.repos.length > 0 ? ` · ${d.repos.length} repos` : ''}`
               )
             : el('div', { className: 'card-meta mono' }, d.role),
           usedPct !== null
@@ -1049,9 +1436,179 @@ export function bootFleetApp(surface: SurfaceMode): void {
                 })
               )
             : null,
-          d.runners.length > 0 ? el('div', { className: 'card-sub mono' }, d.runners.join(' · ')) : null
+          d.runners.length > 0 ? el('div', { className: 'card-sub mono' }, d.runners.join(' · ')) : null,
+          d.taints.length > 0 ? el('div', { className: 'card-sub mono' }, `taints: ${d.taints.join(', ')}`) : null
         )
       })
+    )
+  }
+
+  function renderLeasesSection(leases: FleetLease[]): HTMLElement {
+    const sec = el('div', { className: 'section-block' })
+    sec.appendChild(
+      el(
+        'div',
+        { className: 'sec-hdr' },
+        el('span', {}, 'Active File Leases'),
+        el('span', { className: 'mono' }, String(leases.length))
+      )
+    )
+    if (leases.length === 0) {
+      sec.appendChild(
+        el('div', { className: 'calm-empty' }, el('span', { className: 'dot dot-green' }), 'No active file leases held.')
+      )
+      return sec
+    }
+    const list = el('div', { className: 'lease-list' })
+    for (const l of leases) {
+      const repoShort = l.repo.split('/').slice(-1)[0] || l.repo
+      list.appendChild(
+        el(
+          'div',
+          { className: 'lease-row' },
+          el(
+            'div',
+            { className: 'badges', style: 'flex:1;min-width:0;' },
+            el('span', { className: 'tag tag-muted mono' }, repoShort),
+            el('span', { className: 'lease-glob mono' }, l.glob)
+          ),
+          el(
+            'div',
+            { className: 'badges mono' },
+            l.task
+              ? el(
+                  'button',
+                  { className: 'link-chip', type: 'button', onClick: () => openTaskDetail(l.task!) },
+                  l.task
+                )
+              : null,
+            el('span', { className: 'card-sub' }, l.agent.slice(0, 18)),
+            liveTimeEl('countdown', l.expiresAt, 'meta-time mono', 'exp ')
+          )
+        )
+      )
+    }
+    sec.appendChild(list)
+    return sec
+  }
+
+  function renderRunLogDrawer(runId: string): HTMLElement {
+    const cached = state.runLogsCache[runId]
+    const isLoading = state.loadingRunLogId === runId && !cached
+    const run =
+      (state.runsList?.runs ?? []).find((r) => r.id === runId) ??
+      (state.data?.snapshot.runs ?? []).find((r) => r.id === runId) ??
+      null
+
+    const header = el(
+      'div',
+      { className: 'detail-header' },
+      el(
+        'div',
+        { className: 'badges' },
+        el('span', { className: 'mono', style: 'font-weight:650;' }, `Run Logs · ${runId.slice(0, 18)}`)
+      ),
+      el(
+        'div',
+        { className: 'btn-group' },
+        el('button', { className: 'btn', type: 'button', onClick: () => void copyText(runId, 'run ID') }, 'Copy ID'),
+        el('button', { className: 'btn mono', type: 'button', onClick: () => void fetchRunLogs(runId) }, '↻'),
+        el('button', { className: 'btn', type: 'button', onClick: closeRunLogs }, '✕')
+      )
+    )
+
+    const body = el('div', { className: 'detail-body' })
+    if (run) {
+      const role = humanRunRole(run.kind)
+      body.appendChild(
+        el(
+          'div',
+          { className: 'badges' },
+          el('span', { className: `tag tag-${role.tone}` }, role.label),
+          el('span', { className: `tag ${isLiveRunState(run.state) ? 'tag-worker' : run.state === 'succeeded' ? 'tag-ok' : 'tag-muted'}` }, run.state),
+          el('span', { className: 'tag tag-muted mono' }, `${shortDevice(run.device)} · ${run.runner}`),
+          run.taskId
+            ? el(
+                'button',
+                {
+                  className: 'link-chip',
+                  type: 'button',
+                  onClick: () => {
+                    closeRunLogs()
+                    openTaskDetail(run.taskId!)
+                  }
+                },
+                run.taskId
+              )
+            : null
+        )
+      )
+      body.appendChild(el('div', { className: 'detail-title' }, cleanRunTitle(run, null)))
+      if (state.data?.webUrl) {
+        body.appendChild(
+          el(
+            'div',
+            { className: 'btn-group' },
+            el('button', { className: 'btn', type: 'button', onClick: () => openWebUrl(`/runs/${runId}`) }, 'Open Run in Web ↗')
+          )
+        )
+      }
+    }
+
+    if (isLoading) {
+      body.appendChild(el('div', { className: 'calm-empty' }, 'Loading structured run events…'))
+    } else if (cached?.error) {
+      body.appendChild(el('div', { className: 'banner banner-err' }, cached.error))
+    } else if (!cached || cached.events.length === 0) {
+      body.appendChild(
+        el('div', { className: 'calm-empty' }, 'No structured log events recorded for this run yet.')
+      )
+    } else {
+      body.appendChild(
+        el(
+          'div',
+          { className: 'sec-hdr' },
+          el('span', {}, 'Structured Events'),
+          el('span', { className: 'mono' }, `${cached.events.length} events`)
+        )
+      )
+      const list = el('div', { className: 'log-list' })
+      for (const ev of cached.events) {
+        const kindTone =
+          ev.kind.includes('err') || ev.kind.includes('fail')
+            ? 'tag-danger'
+            : ev.kind === 'phase'
+              ? 'tag-worker'
+              : ev.kind.includes('tool')
+                ? 'tag-review'
+                : 'tag-muted'
+        list.appendChild(
+          el(
+            'div',
+            { className: 'log-row' },
+            el(
+              'div',
+              { className: 'row-top' },
+              el(
+                'div',
+                { className: 'badges' },
+                el('span', { className: 'mono card-sub' }, `#${ev.seq}`),
+                el('span', { className: `tag ${kindTone}` }, ev.kind)
+              ),
+              liveTimeEl('ago', ev.at)
+            ),
+            el('div', { className: 'log-summary' }, ev.summary || JSON.stringify(ev.meta))
+          )
+        )
+      }
+      body.appendChild(list)
+    }
+
+    return el(
+      'div',
+      { className: 'detail-drawer', onClick: (ev) => ev.stopPropagation() },
+      header,
+      body
     )
   }
 
@@ -1061,6 +1618,9 @@ export function bootFleetApp(surface: SurfaceMode): void {
     const liveRun = (state.data?.snapshot.runs ?? []).find(
       (r) => r.taskId === taskId && isLiveRunState(r.state)
     )
+    const taskRuns =
+      state.taskRunsCache[taskId] ??
+      (state.data?.snapshot.runs ?? []).filter((r) => r.taskId === taskId)
 
     const headerLeft = el(
       'div',
@@ -1128,6 +1688,15 @@ export function bootFleetApp(surface: SurfaceMode): void {
                   }
                 },
                 isSteerOpen ? 'Close steer' : 'Steer worker'
+              ),
+              el(
+                'button',
+                {
+                  className: 'btn btn-ghost',
+                  type: 'button',
+                  onClick: () => openRunLogs(liveRun.id)
+                },
+                'View Logs'
               )
             ),
             el('div', { className: 'actions-right' }, renderCancelButton(liveRun))
@@ -1152,7 +1721,9 @@ export function bootFleetApp(surface: SurfaceMode): void {
               ? 'tag-danger'
               : d.status === 'done'
                 ? 'tag-ok'
-                : 'tag-info'
+                : d.status === 'dropped'
+                  ? 'tag-muted'
+                  : 'tag-info'
 
       body.appendChild(
         el(
@@ -1160,9 +1731,13 @@ export function bootFleetApp(surface: SurfaceMode): void {
           { className: 'badges' },
           el('span', { className: `tag ${statusClass}` }, d.status),
           el('span', { className: 'tag tag-muted mono' }, `${d.priority}${d.size ? ` · ${d.size}` : ''}`),
-          d.auto ? el('span', { className: 'tag tag-ok' }, 'autopilot') : null,
+          d.expedited ? el('span', { className: 'tag tag-danger' }, 'expedited') : null,
+          d.rank !== null ? el('span', { className: 'tag tag-muted mono' }, `rank #${d.rank}`) : null,
+          d.auto ? el('span', { className: 'tag tag-ok' }, 'autopilot') : el('span', { className: 'tag tag-warn' }, 'manual'),
           d.ready ? el('span', { className: 'tag tag-info' }, 'ready') : null,
-          d.isProposal ? el('span', { className: 'tag tag-warn' }, 'proposal') : null
+          d.isProposal ? el('span', { className: 'tag tag-warn' }, 'proposal') : null,
+          d.cooledAt ? el('span', { className: 'tag tag-info' }, 'icebox') : null,
+          d.reportCount > 0 ? el('span', { className: 'tag tag-muted mono' }, `${d.reportCount} reports`) : null
         )
       )
 
@@ -1174,13 +1749,16 @@ export function bootFleetApp(surface: SurfaceMode): void {
           { className: 'detail-meta-grid' },
           el('span', {}, `Board: ${d.board}`),
           d.ownerHandle ? el('span', { className: 'mono' }, `Owner: ${d.ownerHandle}`) : null,
+          d.origin ? el('span', { className: 'mono' }, `Origin: ${d.origin}`) : null,
+          d.notBefore ? el('span', { className: 'mono' }, `Waiting until: ${shortDate(d.notBefore)}`) : null,
+          d.cooledAt ? liveTimeEl('ago', d.cooledAt, 'mono', 'Cooled ') : null,
           d.createdAt ? liveTimeEl('ago', d.createdAt, 'mono', 'Created ') : null,
           d.updatedAt ? liveTimeEl('ago', d.updatedAt, 'mono', 'Updated ') : null
         )
       )
 
       const actionBar = el('div', { className: 'btn-group' })
-      if (d.status !== 'done') {
+      if (d.status !== 'done' && d.status !== 'dropped') {
         actionBar.appendChild(
           el(
             'button',
@@ -1210,7 +1788,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
         actionBar.appendChild(
           el(
             'button',
-            { className: 'btn', type: 'button', onClick: () => openWebUrl(`/boards/${d.board}/tasks/${d.id}`) },
+            { className: 'btn', type: 'button', onClick: () => openWebUrl(`/tasks/${d.id}`) },
             'Open in Web ↗'
           )
         )
@@ -1259,7 +1837,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
               'div',
               { className: 'detail-rel-row' },
               el('span', {}, `Sub-tasks (${d.children.length}):`),
-              ...d.children.slice(0, 14).map((c) =>
+              ...d.children.slice(0, 16).map((c) =>
                 el('button', { className: 'link-chip', type: 'button', onClick: () => openTaskDetail(c) }, c)
               )
             )
@@ -1287,6 +1865,18 @@ export function bootFleetApp(surface: SurfaceMode): void {
         body.appendChild(el('div', { className: 'detail-prose' }, d.acceptance))
       }
 
+      if (taskRuns.length > 0) {
+        body.appendChild(
+          el(
+            'div',
+            { className: 'sec-hdr' },
+            el('span', {}, 'Runs'),
+            el('span', { className: 'mono' }, String(taskRuns.length))
+          )
+        )
+        body.appendChild(renderRecentRunsList(taskRuns.slice(0, 8)))
+      }
+
       if (d.evidence.length > 0) {
         body.appendChild(
           el('div', { className: 'sec-hdr' }, el('span', {}, 'Evidence'), el('span', { className: 'mono' }, String(d.evidence.length)))
@@ -1305,8 +1895,16 @@ export function bootFleetApp(surface: SurfaceMode): void {
           const badgeText =
             ev.kind === 'check' && ev.exitCode !== null ? `check · ${ev.exitCode}` : ev.kind
           const valNode = isPr
-            ? el('button', { className: 'link-chip', type: 'button', onClick: () => openExternal(ev.value) }, `${prLabel(ev.value) ?? ev.value} ↗`)
-            : el('span', { className: 'mono', style: 'word-break:break-all;flex:1;' }, ev.kind === 'commit' ? ev.value.slice(0, 12) : ev.value)
+            ? el(
+                'button',
+                { className: 'link-chip', type: 'button', onClick: () => openExternal(ev.value) },
+                `${prLabel(ev.value) ?? ev.value} ↗`
+              )
+            : el(
+                'span',
+                { className: 'mono', style: 'word-break:break-all;flex:1;' },
+                ev.kind === 'commit' ? ev.value.slice(0, 12) : ev.value
+              )
           evList.appendChild(
             el(
               'div',
@@ -1401,7 +1999,10 @@ export function bootFleetApp(surface: SurfaceMode): void {
 
     return el(
       'div',
-      { className: state.surface === 'dashboard' ? 'detail-drawer' : 'app-root', onClick: (ev) => ev.stopPropagation() },
+      {
+        className: state.surface === 'dashboard' ? 'detail-drawer' : 'app-root',
+        onClick: (ev) => ev.stopPropagation()
+      },
       el('div', { className: 'detail-header' }, headerLeft, headerRight),
       body
     )
@@ -1413,61 +2014,129 @@ export function bootFleetApp(surface: SurfaceMode): void {
     const isLoading = state.loadingBoard === board.slug && !detail
     const boardAsks = snap.asks.filter((a) => a.board === board.slug)
     const snapBoardActive = snap.activeTasks.filter((t) => t.board === board.slug)
-    const detailActive = (detail?.tasks ?? []).filter((t) => t.status === 'doing' || t.status === 'review')
-    const mergedActive = snapBoardActive.length > 0 ? snapBoardActive : detail && !detail.error ? detailActive : []
+    const detailActive = (detail?.tasks ?? []).filter(
+      (t) => t.status === 'doing' || t.status === 'review'
+    )
+    const mergedActive =
+      snapBoardActive.length > 0 ? snapBoardActive : detail && !detail.error ? detailActive : []
     const { liveItems, waitingTasks } = partitionFleetWork(snap.runs, mergedActive, board.slug)
 
-    const blockedTasks = (detail?.tasks ?? []).filter((t) => t.status === 'blocked')
-    const readyAll = (detail?.tasks ?? []).filter((t) => t.status === 'open' && t.ready)
+    const tiers = partitionBoardTiers(
+      detail?.tasks ?? [],
+      detail?.iceboxTasks ?? [],
+      detail?.recentDone ?? [],
+      detail?.recentDropped ?? []
+    )
+
+    const activeTab: BoardTierTab = state.boardTab[board.slug] ?? 'up-next'
     const query = state.queueFilter.trim().toLowerCase()
-    const readyFiltered = readyAll.filter((t) => {
-      if (state.queueAutoOnly && !t.auto) return false
-      if (query && !t.title.toLowerCase().includes(query) && !t.id.toLowerCase().includes(query)) return false
+    const matchesLocalFilter = (t: FleetTask, applyAuto = false): boolean => {
+      if (state.queuePriority && t.priority !== state.queuePriority) return false
+      if (applyAuto && state.queueAutoOnly && !t.auto) return false
+      if (query && !t.title.toLowerCase().includes(query) && !t.id.toLowerCase().includes(query)) {
+        return false
+      }
       return true
-    })
-    const recentDone = detail?.recentDone ?? []
+    }
+
+    const upNextFiltered = tiers.upNext.filter((t) => matchesLocalFilter(t))
+    const proposalsFiltered = tiers.proposals.filter((t) => matchesLocalFilter(t))
+    const backlogReadyFiltered = tiers.backlogReady.filter((t) => matchesLocalFilter(t, true))
+    const waitingFiltered = tiers.waiting.filter((t) => matchesLocalFilter(t, true))
+    const iceboxFiltered = tiers.icebox.filter((t) => matchesLocalFilter(t))
+    const doneFiltered = tiers.done.filter((t) => matchesLocalFilter(t))
+    const droppedFiltered = tiers.dropped.filter((t) => matchesLocalFilter(t))
+
+    const backlogCount = tiers.backlogReady.length + tiers.waiting.length
+    const closedCount = tiers.done.length + tiers.dropped.length
 
     const healthStrip = el(
       'div',
       { className: 'board-health' },
       el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-blue' }), el('strong', {}, String(liveItems.length)), ' running'),
-      el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-mauve' }), el('strong', {}, String(board.counts.review)), ' in review'),
+      el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-mauve' }), el('strong', {}, String(board.counts.review)), ' review'),
       el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-green' }), el('strong', {}, String(board.counts.ready)), ' ready'),
+      detail
+        ? el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-peach' }), el('strong', {}, String(tiers.proposals.length)), ' proposals')
+        : null,
+      detail
+        ? el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-muted' }), el('strong', {}, String(backlogCount)), ' backlog')
+        : null,
+      detail
+        ? el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-muted' }), el('strong', {}, String(tiers.icebox.length)), ' icebox')
+        : null,
       board.counts.blocked > 0
         ? el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-red' }), el('strong', {}, String(board.counts.blocked)), ' blocked')
         : null,
       board.openAsks > 0
-        ? el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-peach' }), el('strong', {}, String(board.openAsks)), ' open asks')
+        ? el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-peach' }), el('strong', {}, String(board.openAsks)), ' asks')
         : null
     )
 
-    const leftCol = el('div', { className: 'col-stack' })
+    const cadence = formatCadence(board.goalReviewEverySecs)
+    const configBits = [
+      board.autopilot ? `autopilot · ${board.parallelTasks}x` : `manual · ${board.parallelTasks}x`,
+      `stop ${board.usageStopAt}%`,
+      `${board.deployMode} deploy`,
+      cadence ? `goal every ${cadence}` : null,
+      board.homeDevices.length > 0 ? `home ${board.homeDevices.map(shortDevice).join(', ')}` : null
+    ].filter(Boolean)
 
-    const activeSection = el('div', { className: 'section-block' })
-    activeSection.appendChild(
-      el(
-        'div',
-        { className: 'sec-hdr' },
-        el('span', {}, 'Active Now'),
-        el('span', { className: 'mono' }, `${liveItems.length} running · ${waitingTasks.length} waiting`)
+    const goalBox = board.goal
+      ? el(
+          'details',
+          {
+            className: 'collapsible board-goal-box',
+            open: Boolean(state.openDetails[`goal:${board.slug}`]),
+            onToggle: (ev) => {
+              state.openDetails[`goal:${board.slug}`] = (ev.currentTarget as HTMLDetailsElement).open
+            }
+          },
+          el(
+            'summary',
+            {},
+            el('span', {}, 'Board Goal & Settings'),
+            el('span', { className: 'mono' }, `${configBits.join(' · ')} ▾`)
+          ),
+          el('div', { className: 'board-goal-text' }, board.goal)
+        )
+      : null
+
+    const tierTabs = el(
+      'div',
+      { className: 'tier-tabs' },
+      ...(
+        [
+          { id: 'up-next' as BoardTierTab, label: 'Up Next', count: tiers.upNext.length },
+          { id: 'proposals' as BoardTierTab, label: 'Proposals', count: tiers.proposals.length },
+          { id: 'backlog' as BoardTierTab, label: 'Backlog', count: backlogCount },
+          { id: 'icebox' as BoardTierTab, label: 'Icebox', count: tiers.icebox.length },
+          { id: 'closed' as BoardTierTab, label: 'Closed', count: closedCount }
+        ] as const
+      ).map((tab) =>
+        el(
+          'button',
+          {
+            className: `tier-tab${activeTab === tab.id ? ' active' : ''}`,
+            type: 'button',
+            onClick: () => {
+              state.boardTab[board.slug] = tab.id
+              render()
+            }
+          },
+          tab.label,
+          detail
+            ? el('span', { className: 'pill pill-muted mono' }, String(tab.count))
+            : null
+        )
       )
     )
-    if (liveItems.length === 0 && waitingTasks.length === 0) {
-      activeSection.appendChild(
-        el('div', { className: 'calm-empty' }, el('span', { className: 'dot dot-green' }), `No active runs on ${board.slug}.`)
-      )
-    } else {
-      for (const item of liveItems) activeSection.appendChild(renderLiveWorkCard(item))
-      for (const item of waitingTasks) activeSection.appendChild(renderWaitingCard(item))
-    }
-    leftCol.appendChild(activeSection)
 
-    const queueSection = el('div', { className: 'section-block' })
     const queueSearch = el('input', {
       className: 'text-input',
       id: 'af-queue-filter',
       type: 'text',
-      placeholder: 'Filter ready tasks…'
+      placeholder: `Filter ${board.slug} tasks by ID or title… (Enter for deep search)`
     })
     queueSearch.value = state.queueFilter
     queueSearch.addEventListener('input', (ev) => {
@@ -1478,86 +2147,681 @@ export function bootFleetApp(surface: SurfaceMode): void {
       state.queueFilter = queueSearch.value
       render()
     })
-    queueSection.appendChild(
+    queueSearch.addEventListener('keydown', (ev) => {
+      if ((ev as KeyboardEvent).key === 'Enter' && queueSearch.value.trim()) {
+        void runGlobalSearch(queueSearch.value.trim(), { board: board.slug, switchScope: true })
+      }
+    })
+
+    const filterBar = el(
+      'div',
+      { className: 'filter-bar' },
+      queueSearch,
       el(
         'div',
-        { className: 'sec-hdr' },
-        el('span', {}, `Ready Queue (${readyFiltered.length})`),
+        { className: 'filter-pills' },
+        ...(['', 'p1', 'p2', 'p3'] as const).map((p) =>
+          el(
+            'button',
+            {
+              className: `filter-pill mono${state.queuePriority === p ? ' active' : ''}`,
+              type: 'button',
+              onClick: () => {
+                state.queuePriority = p
+                render()
+              }
+            },
+            p ? p.toUpperCase() : 'All'
+          )
+        ),
+        activeTab === 'backlog'
+          ? el(
+              'button',
+              {
+                className: `filter-pill${state.queueAutoOnly ? ' active' : ''}`,
+                type: 'button',
+                onClick: () => {
+                  state.queueAutoOnly = !state.queueAutoOnly
+                  render()
+                }
+              },
+              'Auto'
+            )
+          : null,
+        state.queueFilter.trim()
+          ? el(
+              'button',
+              {
+                className: 'btn',
+                type: 'button',
+                onClick: () =>
+                  void runGlobalSearch(state.queueFilter.trim(), {
+                    board: board.slug,
+                    switchScope: true
+                  })
+              },
+              'Search bodies & notes'
+            )
+          : null
+      )
+    )
+
+    const bodyStack = el('div', { className: 'col-stack' }, healthStrip, goalBox, tierTabs, filterBar)
+
+    if (isLoading) {
+      bodyStack.appendChild(el('div', { className: 'calm-empty' }, `Loading ${board.slug} tasks (Up Next, Proposals, Backlog, Icebox, Closed)…`))
+      return bodyStack
+    }
+    if (detail?.error) {
+      bodyStack.appendChild(el('div', { className: 'banner banner-err' }, detail.error))
+      return bodyStack
+    }
+
+    if (activeTab === 'up-next') {
+      const leftCol = el('div', { className: 'col-stack' })
+
+      const activeSection = el('div', { className: 'section-block' })
+      activeSection.appendChild(
+        el(
+          'div',
+          { className: 'sec-hdr' },
+          el('span', {}, 'Active Now'),
+          el('span', { className: 'mono' }, `${liveItems.length} running · ${waitingTasks.length} waiting`)
+        )
+      )
+      if (liveItems.length === 0 && waitingTasks.length === 0) {
+        activeSection.appendChild(
+          el('div', { className: 'calm-empty' }, el('span', { className: 'dot dot-green' }), `No active runs on ${board.slug}.`)
+        )
+      } else {
+        for (const item of liveItems) activeSection.appendChild(renderLiveWorkCard(item))
+        for (const item of waitingTasks) activeSection.appendChild(renderWaitingCard(item))
+      }
+      leftCol.appendChild(activeSection)
+
+      const queueSection = el('div', { className: 'section-block' })
+      queueSection.appendChild(
+        el(
+          'div',
+          { className: 'sec-hdr' },
+          el('span', {}, `Up Next Frontier (${upNextFiltered.length})`),
+          el(
+            'span',
+            { className: 'mono' },
+            tiers.totalReadyAuto > tiers.upNext.length
+              ? `top ${tiers.upNext.length} of ${tiers.totalReadyAuto} ready auto`
+              : 'dispatch order'
+          )
+        )
+      )
+      if (upNextFiltered.length === 0) {
+        queueSection.appendChild(
+          el(
+            'div',
+            { className: 'calm-empty' },
+            tiers.proposals.length > 0
+              ? `No ready autopilot tasks — ${tiers.proposals.length} pending in Proposals tab.`
+              : 'No ready autopilot tasks match filter.'
+          )
+        )
+      } else {
+        queueSection.appendChild(
+          el('div', { className: 'compact-list' }, ...upNextFiltered.map((t) => renderCompactTaskRow(t)))
+        )
+      }
+      leftCol.appendChild(queueSection)
+
+      const rightCol = el('div', { className: 'col-stack' })
+      if (boardAsks.length > 0) {
+        const asksSec = el('div', { className: 'section-block' })
+        asksSec.appendChild(
+          el('div', { className: 'sec-hdr' }, el('span', {}, 'Needs You'), el('span', { className: 'mono' }, String(boardAsks.length)))
+        )
+        for (const a of boardAsks) asksSec.appendChild(renderAskCard(a))
+        rightCol.appendChild(asksSec)
+      }
+
+      if (tiers.blocked.length > 0) {
+        const blkSec = el('div', { className: 'section-block' })
+        blkSec.appendChild(
+          el('div', { className: 'sec-hdr' }, el('span', {}, 'Blocked'), el('span', { className: 'mono' }, String(tiers.blocked.length)))
+        )
+        blkSec.appendChild(
+          el(
+            'div',
+            { className: 'compact-list' },
+            ...tiers.blocked.slice(0, 15).map((t) =>
+              renderCompactTaskRow(t, { subtitle: t.blockedReason ?? undefined })
+            )
+          )
+        )
+        rightCol.appendChild(blkSec)
+      }
+
+      const doneKey = `shipped:${board.slug}`
+      const doneOpen = state.openDetails[doneKey] ?? (boardAsks.length === 0 && tiers.blocked.length === 0)
+      rightCol.appendChild(
+        el(
+          'details',
+          {
+            className: 'collapsible',
+            open: doneOpen,
+            onToggle: (ev) => {
+              state.openDetails[doneKey] = (ev.currentTarget as HTMLDetailsElement).open
+            }
+          },
+          el('summary', {}, el('span', {}, `Recent Shipped (${Math.min(10, tiers.done.length)})`), el('span', { className: 'mono' }, '▾')),
+          tiers.done.length > 0
+            ? el('div', { className: 'compact-list', style: 'margin-top:6px;' }, ...tiers.done.slice(0, 10).map((t) => renderCompactTaskRow(t)))
+            : el('div', { className: 'calm-empty', style: 'margin-top:6px;' }, 'No recently completed tasks.')
+        )
+      )
+
+      const grid =
+        state.surface === 'dashboard'
+          ? el('div', { className: 'cols-2' }, leftCol, rightCol)
+          : el('div', { className: 'col-stack' }, leftCol, rightCol)
+      bodyStack.appendChild(grid)
+    } else if (activeTab === 'proposals') {
+      const sec = el('div', { className: 'section-block' })
+      sec.appendChild(
+        el(
+          'div',
+          { className: 'sec-hdr' },
+          el('span', {}, `Proposals & Manual Queue (${proposalsFiltered.length})`),
+          el('span', { className: 'mono' }, 'awaiting verdict or owner')
+        )
+      )
+      if (proposalsFiltered.length === 0) {
+        sec.appendChild(
+          el('div', { className: 'calm-empty' }, el('span', { className: 'dot dot-green' }), 'No pending proposals or manual tasks match filter.')
+        )
+      } else {
+        sec.appendChild(
+          el(
+            'div',
+            { className: 'compact-list' },
+            ...proposalsFiltered.map((t) => {
+              const subParts: string[] = []
+              if (t.blockers.length > 0) subParts.push(`Blocked by ${t.blockers.join(', ')}`)
+              if (t.notBefore) subParts.push(`Until ${shortDate(t.notBefore)}`)
+              return renderCompactTaskRow(t, {
+                showTierBadge: true,
+                subtitle: subParts.length > 0 ? subParts.join(' · ') : null
+              })
+            })
+          )
+        )
+      }
+      bodyStack.appendChild(sec)
+    } else if (activeTab === 'backlog') {
+      const readySec = el('div', { className: 'section-block' })
+      readySec.appendChild(
+        el(
+          'div',
+          { className: 'sec-hdr' },
+          el('span', {}, `Ready Beyond Top 20 (${backlogReadyFiltered.length})`),
+          el('span', { className: 'mono' }, 'dispatch order')
+        )
+      )
+      if (backlogReadyFiltered.length === 0) {
+        readySec.appendChild(el('div', { className: 'calm-empty' }, 'No additional ready tasks beyond Top 20.'))
+      } else {
+        readySec.appendChild(
+          el('div', { className: 'compact-list' }, ...backlogReadyFiltered.map((t) => renderCompactTaskRow(t)))
+        )
+      }
+
+      const waitSec = el('div', { className: 'section-block' })
+      waitSec.appendChild(
+        el(
+          'div',
+          { className: 'sec-hdr' },
+          el('span', {}, `Waiting on Blockers or Scheduled (${waitingFiltered.length})`),
+          el('span', { className: 'mono' }, 'not yet ready')
+        )
+      )
+      if (waitingFiltered.length === 0) {
+        waitSec.appendChild(el('div', { className: 'calm-empty' }, 'No waiting or scheduled tasks match filter.'))
+      } else {
+        waitSec.appendChild(
+          el(
+            'div',
+            { className: 'compact-list' },
+            ...waitingFiltered.map((t) => {
+              const reasons: string[] = []
+              if (t.notBefore) reasons.push(`Until ${shortDate(t.notBefore)}`)
+              if (t.blockers.length > 0) reasons.push(`Waiting on ${t.blockers.slice(0, 3).join(', ')}`)
+              if (t.parent) reasons.push(`Parent ${t.parent}`)
+              return renderCompactTaskRow(t, {
+                showTierBadge: true,
+                subtitle: reasons.join(' · ') || null
+              })
+            })
+          )
+        )
+      }
+
+      bodyStack.appendChild(readySec)
+      bodyStack.appendChild(waitSec)
+    } else if (activeTab === 'icebox') {
+      const sec = el('div', { className: 'section-block' })
+      sec.appendChild(
+        el(
+          'div',
+          { className: 'sec-hdr' },
+          el('span', {}, `Icebox (${iceboxFiltered.length})`),
+          el('span', { className: 'mono' }, 'cooled open tasks · newest cooled first')
+        )
+      )
+      if (iceboxFiltered.length === 0) {
+        sec.appendChild(el('div', { className: 'calm-empty' }, 'No cooled Icebox tasks match filter.'))
+      } else {
+        sec.appendChild(
+          el(
+            'div',
+            { className: 'compact-list' },
+            ...iceboxFiltered.slice(0, 120).map((t) =>
+              renderCompactTaskRow(t, {
+                showTierBadge: true,
+                subtitle: t.cooledAt ? `Cooled ${shortDate(t.cooledAt)}` : null
+              })
+            )
+          )
+        )
+        if (iceboxFiltered.length > 120) {
+          sec.appendChild(
+            el(
+              'div',
+              { className: 'card-meta mono' },
+              `Showing first 120 of ${iceboxFiltered.length} Icebox tasks — type in the filter bar to narrow down.`
+            )
+          )
+        }
+      }
+      bodyStack.appendChild(sec)
+    } else {
+      // Closed (Shipped + Dropped)
+      const shippedSec = el('div', { className: 'section-block' })
+      shippedSec.appendChild(
+        el('div', { className: 'sec-hdr' }, el('span', {}, `Shipped (${doneFiltered.length})`), el('span', { className: 'mono' }, 'recent done'))
+      )
+      if (doneFiltered.length === 0) {
+        shippedSec.appendChild(el('div', { className: 'calm-empty' }, 'No recent shipped tasks match filter.'))
+      } else {
+        shippedSec.appendChild(
+          el('div', { className: 'compact-list' }, ...doneFiltered.map((t) => renderCompactTaskRow(t, { showTierBadge: true })))
+        )
+      }
+
+      const droppedSec = el('div', { className: 'section-block' })
+      droppedSec.appendChild(
+        el('div', { className: 'sec-hdr' }, el('span', {}, `Dropped (${droppedFiltered.length})`), el('span', { className: 'mono' }, 'recent dropped'))
+      )
+      if (droppedFiltered.length === 0) {
+        droppedSec.appendChild(el('div', { className: 'calm-empty' }, 'No recent dropped tasks match filter.'))
+      } else {
+        droppedSec.appendChild(
+          el('div', { className: 'compact-list' }, ...droppedFiltered.map((t) => renderCompactTaskRow(t, { showTierBadge: true })))
+        )
+      }
+
+      bodyStack.appendChild(shippedSec)
+      bodyStack.appendChild(droppedSec)
+    }
+
+    return bodyStack
+  }
+
+  function renderSearchView(): HTMLElement {
+    const stack = el('div', { className: 'col-stack' })
+    const queryTrimmed = state.searchQuery.trim()
+
+    const searchInput = el('input', {
+      className: 'text-input',
+      id: 'af-search-page-input',
+      type: 'text',
+      placeholder: 'Search IDs, titles, bodies, acceptance checks, and notes across boards…'
+    })
+    searchInput.value = state.searchQuery
+    searchInput.addEventListener('input', () => {
+      state.searchQuery = searchInput.value
+    })
+    searchInput.addEventListener('keydown', (ev) => {
+      if ((ev as KeyboardEvent).key === 'Enter') {
+        void runGlobalSearch(searchInput.value, { switchScope: true })
+      }
+    })
+
+    const boards = allKnownBoards()
+    const boardSelect = el('select', { className: 'btn', style: 'font-family:inherit;' })
+    boardSelect.appendChild(el('option', { value: '' }, 'All boards'))
+    for (const b of boards) {
+      const opt = el('option', { value: b.slug }, b.slug) as HTMLOptionElement
+      if (state.searchBoard === b.slug) opt.selected = true
+      boardSelect.appendChild(opt)
+    }
+    boardSelect.addEventListener('change', () => {
+      state.searchBoard = (boardSelect as HTMLSelectElement).value
+      if (state.searchQuery.trim()) {
+        void runGlobalSearch(state.searchQuery, { board: state.searchBoard, switchScope: true })
+      } else {
+        render()
+      }
+    })
+
+    stack.appendChild(
+      el(
+        'div',
+        { className: 'filter-bar' },
+        searchInput,
+        boardSelect,
         el(
           'button',
           {
-            className: 'btn',
+            className: `filter-pill${state.searchIncludeIcebox ? ' active' : ''}`,
             type: 'button',
             onClick: () => {
-              state.queueAutoOnly = !state.queueAutoOnly
+              state.searchIncludeIcebox = !state.searchIncludeIcebox
+              if (state.searchQuery.trim()) {
+                void runGlobalSearch(state.searchQuery, { switchScope: true })
+              } else {
+                render()
+              }
+            }
+          },
+          'Include Icebox'
+        ),
+        el(
+          'button',
+          {
+            className: 'btn btn-primary',
+            type: 'button',
+            onClick: () => void runGlobalSearch(state.searchQuery, { switchScope: true })
+          },
+          'Search'
+        ),
+        looksLikeTaskId(queryTrimmed)
+          ? el(
+              'button',
+              {
+                className: 'btn',
+                type: 'button',
+                onClick: () => openTaskDetail(queryTrimmed)
+              },
+              `Open ${queryTrimmed}`
+            )
+          : null
+      )
+    )
+
+    const tierFilterPills = el(
+      'div',
+      { className: 'filter-pills' },
+      ...(
+        [
+          { id: 'all' as SearchTierFilter, label: 'All results' },
+          { id: 'active' as SearchTierFilter, label: 'Doing / Review / Blocked' },
+          { id: 'open' as SearchTierFilter, label: 'Open / Ready / Waiting' },
+          { id: 'proposals' as SearchTierFilter, label: 'Proposals / Manual' },
+          { id: 'icebox' as SearchTierFilter, label: 'Icebox' },
+          { id: 'closed' as SearchTierFilter, label: 'Done / Dropped' }
+        ] as const
+      ).map((p) =>
+        el(
+          'button',
+          {
+            className: `filter-pill${state.searchTierFilter === p.id ? ' active' : ''}`,
+            type: 'button',
+            onClick: () => {
+              state.searchTierFilter = p.id
               render()
             }
           },
-          state.queueAutoOnly ? 'Autopilot only' : 'All ready'
+          p.label
         )
       )
     )
-    if (readyAll.length > 6 || state.queueFilter.length > 0) {
-      queueSection.appendChild(queueSearch)
-    }
-    if (isLoading) {
-      queueSection.appendChild(el('div', { className: 'calm-empty' }, `Loading ${board.slug} queue…`))
-    } else if (detail?.error) {
-      queueSection.appendChild(el('div', { className: 'banner banner-err' }, detail.error))
-    } else if (readyFiltered.length === 0) {
-      queueSection.appendChild(el('div', { className: 'calm-empty' }, 'No ready tasks match filter.'))
-    } else {
-      queueSection.appendChild(
-        el('div', { className: 'compact-list' }, ...readyFiltered.slice(0, 20).map((t) => renderCompactTaskRow(t)))
-      )
-    }
-    leftCol.appendChild(queueSection)
+    stack.appendChild(tierFilterPills)
 
-    const rightCol = el('div', { className: 'col-stack' })
-    if (boardAsks.length > 0) {
-      const asksSec = el('div', { className: 'section-block' })
-      asksSec.appendChild(
-        el('div', { className: 'sec-hdr' }, el('span', {}, 'Needs You'), el('span', { className: 'mono' }, String(boardAsks.length)))
+    if (state.searching) {
+      stack.appendChild(el('div', { className: 'calm-empty' }, `Searching for "${queryTrimmed}"…`))
+      return stack
+    }
+    if (state.searchResult?.error) {
+      stack.appendChild(el('div', { className: 'banner banner-err' }, state.searchResult.error))
+      return stack
+    }
+    if (!state.searchResult) {
+      stack.appendChild(
+        el(
+          'div',
+          { className: 'calm-empty' },
+          'Type any task ID, keyword, or phrase and press Enter to search across every board, including Icebox, Done, Dropped, bodies, and notes.'
+        )
       )
-      for (const a of boardAsks) asksSec.appendChild(renderAskCard(a))
-      rightCol.appendChild(asksSec)
+      return stack
     }
 
-    if (blockedTasks.length > 0) {
-      const blkSec = el('div', { className: 'section-block' })
-      blkSec.appendChild(
-        el('div', { className: 'sec-hdr' }, el('span', {}, 'Blocked'), el('span', { className: 'mono' }, String(blockedTasks.length)))
-      )
-      blkSec.appendChild(
-        el('div', { className: 'compact-list' }, ...blockedTasks.slice(0, 12).map((t) => renderCompactTaskRow(t)))
-      )
-      rightCol.appendChild(blkSec)
-    }
+    const filtered = state.searchResult.tasks.filter((t) => {
+      switch (state.searchTierFilter) {
+        case 'active':
+          return t.status === 'doing' || t.status === 'review' || t.status === 'blocked'
+        case 'open':
+          return t.status === 'open' && !t.cooledAt && !t.isProposal && t.auto
+        case 'proposals':
+          return t.status === 'open' && !t.cooledAt && (t.isProposal || !t.auto)
+        case 'icebox':
+          return Boolean(t.cooledAt)
+        case 'closed':
+          return t.status === 'done' || t.status === 'dropped'
+        default:
+          return true
+      }
+    })
 
-    const doneKey = `shipped:${board.slug}`
-    const doneOpen = state.openDetails[doneKey] ?? (boardAsks.length === 0 && blockedTasks.length === 0)
-    const doneDetails = el(
-      'details',
-      {
-        className: 'collapsible',
-        open: doneOpen,
-        onToggle: (ev) => {
-          state.openDetails[doneKey] = (ev.currentTarget as HTMLDetailsElement).open
-        }
-      },
-      el('summary', {}, el('span', {}, `Recent Shipped (${recentDone.length})`), el('span', { className: 'mono' }, '▾')),
-      recentDone.length > 0
-        ? el('div', { className: 'compact-list', style: 'margin-top:6px;' }, ...recentDone.map((t) => renderCompactTaskRow(t)))
-        : el('div', { className: 'calm-empty', style: 'margin-top:6px;' }, 'No recently completed tasks.')
+    stack.appendChild(
+      el(
+        'div',
+        { className: 'sec-hdr' },
+        el('span', {}, `Matches for "${state.searchResult.query}"`),
+        el('span', { className: 'mono' }, `${filtered.length} of ${state.searchResult.tasks.length}`)
+      )
     )
-    rightCol.appendChild(doneDetails)
 
-    const grid =
-      state.surface === 'dashboard'
-        ? el('div', { className: 'cols-2' }, leftCol, rightCol)
-        : el('div', { className: 'col-stack' }, leftCol, rightCol)
+    if (filtered.length === 0) {
+      stack.appendChild(el('div', { className: 'calm-empty' }, 'No matching tasks found.'))
+    } else {
+      stack.appendChild(
+        el(
+          'div',
+          { className: 'compact-list' },
+          ...filtered.map((t) =>
+            renderCompactTaskRow(t, {
+              showBoard: !state.searchBoard,
+              showTierBadge: true,
+              showSnippet: true
+            })
+          )
+        )
+      )
+    }
+    return stack
+  }
 
-    return el('div', { className: 'col-stack' }, healthStrip, grid)
+  function renderRunsView(): HTMLElement {
+    const stack = el('div', { className: 'col-stack' })
+    const runs = state.runsList?.runs ?? state.data?.snapshot.runs ?? []
+
+    const textInput = el('input', {
+      className: 'text-input',
+      id: 'af-runs-filter',
+      type: 'text',
+      placeholder: 'Filter runs by board, task ID, title, or device…'
+    })
+    textInput.value = state.runFilterText
+    textInput.addEventListener('input', (ev) => {
+      state.runFilterText = textInput.value
+      if (!(ev as InputEvent).isComposing) render()
+    })
+
+    stack.appendChild(
+      el(
+        'div',
+        { className: 'filter-bar' },
+        textInput,
+        el(
+          'div',
+          { className: 'filter-pills' },
+          ...(
+            [
+              { id: 'all' as RunStateFilter, label: 'All' },
+              { id: 'live' as RunStateFilter, label: 'Live' },
+              { id: 'failed' as RunStateFilter, label: 'Failed' },
+              { id: 'succeeded' as RunStateFilter, label: 'Succeeded' }
+            ] as const
+          ).map((s) =>
+            el(
+              'button',
+              {
+                className: `filter-pill${state.runStateFilter === s.id ? ' active' : ''}`,
+                type: 'button',
+                onClick: () => {
+                  state.runStateFilter = s.id
+                  render()
+                }
+              },
+              s.label
+            )
+          )
+        ),
+        el(
+          'div',
+          { className: 'filter-pills' },
+          ...(['', 'worker', 'review', 'verdict', 'goal', 'curate', 'interactive'] as const).map((k) =>
+            el(
+              'button',
+              {
+                className: `filter-pill${state.runKindFilter === k ? ' active' : ''}`,
+                type: 'button',
+                onClick: () => {
+                  state.runKindFilter = k
+                  render()
+                }
+              },
+              k || 'Any role'
+            )
+          )
+        ),
+        el('button', { className: 'btn mono', type: 'button', onClick: () => void loadRuns() }, '↻ Refresh')
+      )
+    )
+
+    if (state.loadingRuns && !state.runsList) {
+      stack.appendChild(el('div', { className: 'calm-empty' }, 'Loading fleet run history…'))
+      return stack
+    }
+    if (state.runsList?.error) {
+      stack.appendChild(el('div', { className: 'banner banner-err' }, state.runsList.error))
+    }
+
+    const q = state.runFilterText.trim().toLowerCase()
+    const filtered = runs.filter((r) => {
+      if (state.runStateFilter === 'live' && !isLiveRunState(r.state)) return false
+      if (
+        state.runStateFilter === 'failed' &&
+        r.state !== 'failed' &&
+        r.state !== 'timed_out' &&
+        r.state !== 'orphaned'
+      ) {
+        return false
+      }
+      if (
+        state.runStateFilter === 'succeeded' &&
+        r.state !== 'succeeded' &&
+        r.state !== 'completed'
+      ) {
+        return false
+      }
+      if (state.runKindFilter && r.kind !== state.runKindFilter) return false
+      if (q) {
+        const hay = `${r.board ?? ''} ${r.taskId ?? ''} ${r.title} ${r.device} ${r.id}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+
+    stack.appendChild(
+      el(
+        'div',
+        { className: 'sec-hdr' },
+        el('span', {}, 'Unified Fleet Runs'),
+        el('span', { className: 'mono' }, `${filtered.length} of ${runs.length} · click Logs to inspect events`)
+      )
+    )
+
+    if (filtered.length === 0) {
+      stack.appendChild(el('div', { className: 'calm-empty' }, 'No runs match filter.'))
+    } else {
+      stack.appendChild(renderRecentRunsList(filtered, true))
+    }
+    return stack
+  }
+
+  function renderAsksView(openAsks: FleetAsk[]): HTMLElement {
+    const stack = el('div', { className: 'col-stack' })
+
+    stack.appendChild(
+      el(
+        'div',
+        { className: 'tier-tabs' },
+        ...(
+          [
+            { id: 'open' as AskFilterStatus, label: `Open (${openAsks.length})` },
+            { id: 'answered' as AskFilterStatus, label: 'Answered' },
+            { id: 'all' as AskFilterStatus, label: 'All History' }
+          ] as const
+        ).map((tab) =>
+          el(
+            'button',
+            {
+              className: `tier-tab${state.asksFilter === tab.id ? ' active' : ''}`,
+              type: 'button',
+              onClick: () => void loadAsks(tab.id)
+            },
+            tab.label
+          )
+        )
+      )
+    )
+
+    if (state.asksFilter === 'open') {
+      if (openAsks.length === 0) {
+        stack.appendChild(
+          el('div', { className: 'calm-empty' }, el('span', { className: 'dot dot-green' }), 'All caught up — nothing waiting on you.')
+        )
+      } else {
+        for (const a of openAsks) stack.appendChild(renderAskCard(a))
+      }
+      return stack
+    }
+
+    if (state.loadingAsks && !state.asksCache[state.asksFilter]) {
+      stack.appendChild(el('div', { className: 'calm-empty' }, 'Loading ask history…'))
+      return stack
+    }
+    const cached = state.asksCache[state.asksFilter]
+    if (cached?.error) {
+      stack.appendChild(el('div', { className: 'banner banner-err' }, cached.error))
+      return stack
+    }
+    const list = cached?.asks ?? []
+    if (list.length === 0) {
+      stack.appendChild(el('div', { className: 'calm-empty' }, `No ${state.asksFilter} asks found.`))
+    } else {
+      for (const a of list) stack.appendChild(renderAskCard(a))
+    }
+    return stack
   }
 
   function renderDashboard(): void {
@@ -1566,8 +2830,11 @@ export function bootFleetApp(surface: SurfaceMode): void {
     const boards = snap?.boards ?? []
     const activeBoards = boards.filter((b) => b.status === 'active')
     const pausedBoards = boards.filter((b) => b.status !== 'active')
-    const { liveItems, waitingTasks, recentRuns } = partitionFleetWork(snap?.runs ?? [], snap?.activeTasks ?? [])
-    const zoomedBoard = boards.find((b) => b.slug === state.scope) ?? null
+    const { liveItems, waitingTasks, recentRuns } = partitionFleetWork(
+      snap?.runs ?? [],
+      snap?.activeTasks ?? []
+    )
+    const zoomedBoard = findBoardBySlug(state.scope)
 
     // Left Rail
     const rail = el('aside', { className: 'rail' })
@@ -1603,7 +2870,12 @@ export function bootFleetApp(surface: SurfaceMode): void {
           type: 'button',
           onClick: () => selectScope('all')
         },
-        el('span', { className: 'nav-left' }, el('span', { className: `dot ${liveItems.length > 0 ? 'dot-live dot-blue' : 'dot-green'}` }), el('span', { className: 'nav-name' }, 'All Fleet')),
+        el(
+          'span',
+          { className: 'nav-left' },
+          el('span', { className: `dot ${liveItems.length > 0 ? 'dot-live dot-blue' : 'dot-green'}` }),
+          el('span', { className: 'nav-name' }, 'All Fleet')
+        ),
         liveItems.length > 0 ? el('span', { className: 'pill pill-blue mono' }, String(liveItems.length)) : null
       )
     )
@@ -1615,8 +2887,37 @@ export function bootFleetApp(surface: SurfaceMode): void {
           type: 'button',
           onClick: () => selectScope('asks')
         },
-        el('span', { className: 'nav-left' }, el('span', { className: `dot ${asks.length > 0 ? 'dot-peach' : 'dot-muted'}` }), el('span', { className: 'nav-name' }, 'Needs You')),
+        el(
+          'span',
+          { className: 'nav-left' },
+          el('span', { className: `dot ${asks.length > 0 ? 'dot-peach' : 'dot-muted'}` }),
+          el('span', { className: 'nav-name' }, 'Needs You')
+        ),
         asks.length > 0 ? el('span', { className: 'pill pill-warn mono' }, String(asks.length)) : null
+      )
+    )
+    rail.appendChild(
+      el(
+        'button',
+        {
+          className: `nav-item${state.scope === 'search' ? ' active' : ''}`,
+          type: 'button',
+          onClick: () => selectScope('search')
+        },
+        el('span', { className: 'nav-left' }, el('span', { className: 'dot dot-muted' }), el('span', { className: 'nav-name' }, 'Search All')),
+        state.searchResult ? el('span', { className: 'pill pill-muted mono' }, String(state.searchResult.tasks.length)) : null
+      )
+    )
+    rail.appendChild(
+      el(
+        'button',
+        {
+          className: `nav-item${state.scope === 'runs' ? ' active' : ''}`,
+          type: 'button',
+          onClick: () => selectScope('runs')
+        },
+        el('span', { className: 'nav-left' }, el('span', { className: 'dot dot-muted' }), el('span', { className: 'nav-name' }, 'Runs & Logs')),
+        (snap?.runs.length ?? 0) > 0 ? el('span', { className: 'pill pill-muted mono' }, String(snap!.runs.length)) : null
       )
     )
     const sdPct = snap?.usage?.sevenDay ? Math.round(snap.usage.sevenDay.percent) : null
@@ -1707,6 +3008,11 @@ export function bootFleetApp(surface: SurfaceMode): void {
       )
     }
 
+    if (snap?.feedbackBoard && (!bf || 'board-feedback'.includes(bf) || 'feedback'.includes(bf))) {
+      rail.appendChild(el('div', { className: 'rail-hdr' }, 'System'))
+      rail.appendChild(renderBoardNavItem(snap.feedbackBoard))
+    }
+
     // Top Command Bar
     const summaryParts: string[] = []
     if (liveItems.length > 0) summaryParts.push(`${liveItems.length} running`)
@@ -1724,26 +3030,59 @@ export function bootFleetApp(surface: SurfaceMode): void {
         el(
           'span',
           { className: `tag ${zoomedBoard.status === 'active' ? 'tag-ok' : 'tag-muted'}` },
-          zoomedBoard.status === 'active' ? (zoomedBoard.autopilot ? 'Autopilot' : 'Active') : 'Paused'
+          zoomedBoard.status === 'active' ? (zoomedBoard.autopilot ? `Autopilot ${zoomedBoard.parallelTasks}x` : 'Active') : 'Paused'
         )
       )
     } else if (state.scope === 'asks') {
       topLeft.appendChild(el('span', { className: 'scope-heading' }, 'Needs You'))
       topLeft.appendChild(el('span', { className: 'tag tag-warn mono' }, `${asks.length} open`))
+    } else if (state.scope === 'runs') {
+      topLeft.appendChild(el('span', { className: 'scope-heading' }, 'Runs & Logs'))
+    } else if (state.scope === 'search') {
+      topLeft.appendChild(
+        el('button', { className: 'btn btn-ghost', type: 'button', onClick: () => selectScope(state.prevScopeBeforeSearch || 'all') }, '← Back')
+      )
+      topLeft.appendChild(el('span', { className: 'scope-heading' }, 'Search Fleet'))
     } else if (state.scope === 'fleet') {
-      topLeft.appendChild(el('span', { className: 'scope-heading' }, 'Quota & Fleet'))
+      topLeft.appendChild(el('span', { className: 'scope-heading' }, 'Quota, Devices & Leases'))
     } else {
       topLeft.appendChild(el('span', { className: 'scope-heading' }, 'All Fleet'))
       topLeft.appendChild(
-        el(
-          'span',
-          { className: `tag ${liveItems.length > 0 ? 'tag-worker' : 'tag-ok'} mono` },
-          summaryText
-        )
+        el('span', { className: `tag ${liveItems.length > 0 ? 'tag-worker' : 'tag-ok'} mono` }, summaryText)
       )
     }
 
+    // Quick Search Box in Topbar
+    const quickSearchInput = el('input', {
+      className: 'global-search-input',
+      id: 'af-global-search',
+      type: 'text',
+      placeholder: 'Search tasks, proposals, notes…'
+    })
+    quickSearchInput.value = state.searchQuery
+    quickSearchInput.addEventListener('input', () => {
+      state.searchQuery = quickSearchInput.value
+    })
+    quickSearchInput.addEventListener('keydown', (ev) => {
+      const ke = ev as KeyboardEvent
+      if (ke.key === 'Enter') {
+        const val = quickSearchInput.value.trim()
+        if (!val) return
+        if (looksLikeTaskId(val) && (ke.metaKey || ke.ctrlKey)) {
+          openTaskDetail(val)
+        } else {
+          void runGlobalSearch(val, { board: '', switchScope: true })
+        }
+      }
+    })
+    const quickSearchBox =
+      state.scope !== 'search'
+        ? el('div', { className: 'global-search-wrap' }, quickSearchInput, el('span', { className: 'kbd-hint mono' }, '/'))
+        : null
+
     const topRight = el('div', { className: 'topbar-right' })
+    if (quickSearchBox) topRight.appendChild(quickSearchBox)
+
     if (zoomedBoard) {
       topRight.appendChild(
         el(
@@ -1759,26 +3098,28 @@ export function bootFleetApp(surface: SurfaceMode): void {
           'Open Workspace'
         )
       )
-      const isPaused = zoomedBoard.status !== 'active'
-      topRight.appendChild(
-        el(
-          'button',
-          {
-            className: isPaused ? 'btn btn-primary' : 'btn',
-            type: 'button',
-            disabled: Boolean(state.busyAction),
-            onClick: () =>
-              void runAction(`pause:${zoomedBoard.slug}`, () =>
-                orca.plugin.request('fleet.togglePause', {
-                  board: zoomedBoard.slug,
-                  pause: !isPaused
-                }) as Promise<ActionResult>
-              )
-          },
-          isPaused ? 'Resume' : 'Pause'
+      if (zoomedBoard.slug !== 'board-feedback') {
+        const isPaused = zoomedBoard.status !== 'active'
+        topRight.appendChild(
+          el(
+            'button',
+            {
+              className: isPaused ? 'btn btn-primary' : 'btn',
+              type: 'button',
+              disabled: Boolean(state.busyAction),
+              onClick: () =>
+                void runAction(`pause:${zoomedBoard.slug}`, () =>
+                  orca.plugin.request('fleet.togglePause', {
+                    board: zoomedBoard.slug,
+                    pause: !isPaused
+                  }) as Promise<ActionResult>
+                )
+            },
+            isPaused ? 'Resume' : 'Pause'
+          )
         )
-      )
-    } else if (state.data?.focusedBoard && state.scope !== state.data.focusedBoard) {
+      }
+    } else if (state.data?.focusedBoard && state.scope !== state.data.focusedBoard && state.scope !== 'search') {
       topRight.appendChild(
         el(
           'button',
@@ -1796,9 +3137,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
       topRight.appendChild(renderTelemetryStrip())
     }
     if (state.data?.updatedAt) {
-      topRight.appendChild(
-        liveTimeEl('ago', new Date(state.data.updatedAt).toISOString(), 'meta-time mono', 'Synced ')
-      )
+      topRight.appendChild(liveTimeEl('ago', new Date(state.data.updatedAt).toISOString(), 'meta-time mono', 'Synced '))
     }
     if (state.data?.webUrl) {
       topRight.appendChild(
@@ -1830,22 +3169,19 @@ export function bootFleetApp(surface: SurfaceMode): void {
       canvas.appendChild(el('div', { className: 'calm-empty' }, 'Loading live fleet state from board…'))
     } else if (zoomedBoard) {
       canvas.appendChild(renderBoardZoomView(zoomedBoard))
+    } else if (state.scope === 'search') {
+      canvas.appendChild(renderSearchView())
+    } else if (state.scope === 'runs') {
+      canvas.appendChild(renderRunsView())
     } else if (state.scope === 'asks') {
-      if (asks.length === 0) {
-        canvas.appendChild(
-          el('div', { className: 'calm-empty' }, el('span', { className: 'dot dot-green' }), 'All caught up — nothing waiting on you.')
-        )
-      } else {
-        const list = el('div', { className: 'col-stack' })
-        for (const a of asks) list.appendChild(renderAskCard(a))
-        canvas.appendChild(list)
-      }
+      canvas.appendChild(renderAsksView(asks))
     } else if (state.scope === 'fleet') {
       canvas.appendChild(renderFullQuotaCards())
       canvas.appendChild(
         el('div', { className: 'sec-hdr' }, el('span', {}, 'Fleet Devices'), el('span', { className: 'mono' }, `${snap.devices.length} hosts`))
       )
       canvas.appendChild(renderDeviceGrid(snap.devices))
+      canvas.appendChild(renderLeasesSection(snap.leases))
     } else {
       // Main All Fleet 2-column operator view
       const leftCol = el('div', { className: 'col-stack' })
@@ -1872,12 +3208,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
         const waitLimit = state.showAllWaiting ? waitingTasks.length : 10
         const waitSec = el('div', { className: 'section-block' })
         waitSec.appendChild(
-          el(
-            'div',
-            { className: 'sec-hdr' },
-            el('span', {}, 'Waiting on Review & Idle'),
-            el('span', { className: 'mono' }, String(waitingTasks.length))
-          )
+          el('div', { className: 'sec-hdr' }, el('span', {}, 'Waiting on Review & Idle'), el('span', { className: 'mono' }, String(waitingTasks.length)))
         )
         for (const item of waitingTasks.slice(0, waitLimit)) waitSec.appendChild(renderWaitingCard(item))
         if (waitingTasks.length > 10) {
@@ -1938,13 +3269,19 @@ export function bootFleetApp(surface: SurfaceMode): void {
       canvas.appendChild(el('div', { className: 'cols-2' }, leftCol, rightCol))
     }
 
-    const overlay = state.activeTaskId
+    const overlay = state.activeRunLogId
       ? el(
           'div',
-          { className: 'detail-overlay', onClick: closeTaskDetail },
-          renderTaskDetailContent(state.activeTaskId)
+          { className: 'detail-overlay', onClick: closeRunLogs },
+          renderRunLogDrawer(state.activeRunLogId)
         )
-      : null
+      : state.activeTaskId
+        ? el(
+            'div',
+            { className: 'detail-overlay', onClick: closeTaskDetail },
+            renderTaskDetailContent(state.activeTaskId)
+          )
+        : null
 
     const mainShell = el('div', { className: 'main-shell' }, topbar, canvas)
     root.replaceChildren(
@@ -1953,18 +3290,24 @@ export function bootFleetApp(surface: SurfaceMode): void {
   }
 
   function renderSidebar(): void {
+    if (state.activeRunLogId) {
+      root.replaceChildren(renderRunLogDrawer(state.activeRunLogId))
+      return
+    }
     if (state.activeTaskId) {
       root.replaceChildren(renderTaskDetailContent(state.activeTaskId))
       return
     }
-
     const snap = state.data?.snapshot
     const asks = snap?.asks ?? []
     const boards = snap?.boards ?? []
     const activeBoards = boards.filter((b) => b.status === 'active')
     const pausedBoards = boards.filter((b) => b.status !== 'active')
-    const { liveItems, waitingTasks, recentRuns } = partitionFleetWork(snap?.runs ?? [], snap?.activeTasks ?? [])
-    const zoomedBoard = boards.find((b) => b.slug === state.scope) ?? null
+    const { liveItems, waitingTasks, recentRuns } = partitionFleetWork(
+      snap?.runs ?? [],
+      snap?.activeTasks ?? []
+    )
+    const zoomedBoard = findBoardBySlug(state.scope)
 
     const header = el(
       'div',
@@ -1973,12 +3316,12 @@ export function bootFleetApp(surface: SurfaceMode): void {
         'div',
         { className: 'brand-left' },
         el('span', { className: `dot ${state.data?.error ? 'dot-red' : liveItems.length > 0 ? 'dot-live dot-blue' : 'dot-green'}` }),
-        el('span', { style: 'font-weight:650;' }, zoomedBoard ? zoomedBoard.slug : 'Agent Fleet')
+        el('span', { style: 'font-weight:650;' }, zoomedBoard ? zoomedBoard.slug : state.scope === 'search' ? 'Search' : 'Agent Fleet')
       ),
       el(
         'div',
         { className: 'btn-group' },
-        zoomedBoard
+        zoomedBoard || state.scope === 'search'
           ? el('button', { className: 'btn', type: 'button', onClick: () => selectScope('all') }, '← All')
           : state.data?.focusedBoard
             ? el('button', { className: 'btn', type: 'button', onClick: () => selectScope(state.data!.focusedBoard!) }, 'This repo')
@@ -2007,62 +3350,63 @@ export function bootFleetApp(surface: SurfaceMode): void {
       )
     )
 
-    const tabs = !zoomedBoard
-      ? el(
-          'div',
-          { className: 'sb-tabs' },
-          el(
-            'button',
-            {
-              className: `sb-tab${state.sidebarTab === 'now' ? ' active' : ''}`,
-              type: 'button',
-              onClick: () => {
-                state.sidebarTab = 'now'
-                render()
-              }
-            },
-            'Now',
-            liveItems.length > 0 ? el('span', { className: 'pill pill-blue mono' }, String(liveItems.length)) : null
-          ),
-          el(
-            'button',
-            {
-              className: `sb-tab${state.sidebarTab === 'asks' ? ' active' : ''}`,
-              type: 'button',
-              onClick: () => {
-                state.sidebarTab = 'asks'
-                render()
-              }
-            },
-            'Asks',
-            asks.length > 0 ? el('span', { className: 'pill pill-warn mono' }, String(asks.length)) : null
-          ),
-          el(
-            'button',
-            {
-              className: `sb-tab${state.sidebarTab === 'boards' ? ' active' : ''}`,
-              type: 'button',
-              onClick: () => {
-                state.sidebarTab = 'boards'
-                render()
-              }
-            },
-            'Boards'
-          ),
-          el(
-            'button',
-            {
-              className: `sb-tab${state.sidebarTab === 'fleet' ? ' active' : ''}`,
-              type: 'button',
-              onClick: () => {
-                state.sidebarTab = 'fleet'
-                render()
-              }
-            },
-            'Fleet'
+    const tabs =
+      !zoomedBoard && state.scope !== 'search'
+        ? el(
+            'div',
+            { className: 'sb-tabs' },
+            el(
+              'button',
+              {
+                className: `sb-tab${state.sidebarTab === 'now' ? ' active' : ''}`,
+                type: 'button',
+                onClick: () => {
+                  state.sidebarTab = 'now'
+                  render()
+                }
+              },
+              'Now',
+              liveItems.length > 0 ? el('span', { className: 'pill pill-blue mono' }, String(liveItems.length)) : null
+            ),
+            el(
+              'button',
+              {
+                className: `sb-tab${state.sidebarTab === 'asks' ? ' active' : ''}`,
+                type: 'button',
+                onClick: () => {
+                  state.sidebarTab = 'asks'
+                  render()
+                }
+              },
+              'Asks',
+              asks.length > 0 ? el('span', { className: 'pill pill-warn mono' }, String(asks.length)) : null
+            ),
+            el(
+              'button',
+              {
+                className: `sb-tab${state.sidebarTab === 'boards' ? ' active' : ''}`,
+                type: 'button',
+                onClick: () => {
+                  state.sidebarTab = 'boards'
+                  render()
+                }
+              },
+              'Boards'
+            ),
+            el(
+              'button',
+              {
+                className: `sb-tab${state.sidebarTab === 'fleet' ? ' active' : ''}`,
+                type: 'button',
+                onClick: () => {
+                  state.sidebarTab = 'fleet'
+                  render()
+                }
+              },
+              'Fleet'
+            )
           )
-        )
-      : null
+        : null
 
     const body = el('div', { className: 'sidebar-canvas' })
     if (state.data?.error) {
@@ -2078,6 +3422,8 @@ export function bootFleetApp(surface: SurfaceMode): void {
       body.appendChild(el('div', { className: 'calm-empty' }, 'Loading live fleet state…'))
     } else if (zoomedBoard) {
       body.appendChild(renderBoardZoomView(zoomedBoard))
+    } else if (state.scope === 'search') {
+      body.appendChild(renderSearchView())
     } else if (state.sidebarTab === 'now') {
       const runSec = el('div', { className: 'section-block' })
       runSec.appendChild(
@@ -2136,14 +3482,25 @@ export function bootFleetApp(surface: SurfaceMode): void {
         )
       }
     } else if (state.sidebarTab === 'asks') {
-      if (asks.length === 0) {
-        body.appendChild(
-          el('div', { className: 'calm-empty' }, el('span', { className: 'dot dot-green' }), 'All clear — no open asks.')
-        )
-      } else {
-        for (const a of asks) body.appendChild(renderAskCard(a))
-      }
+      body.appendChild(renderAsksView(asks))
     } else if (state.sidebarTab === 'boards') {
+      const sbSearch = el('input', {
+        className: 'text-input',
+        id: 'af-global-search',
+        type: 'text',
+        placeholder: 'Search tasks across boards (Enter)…'
+      })
+      sbSearch.value = state.searchQuery
+      sbSearch.addEventListener('input', () => {
+        state.searchQuery = sbSearch.value
+      })
+      sbSearch.addEventListener('keydown', (ev) => {
+        if ((ev as KeyboardEvent).key === 'Enter' && sbSearch.value.trim()) {
+          void runGlobalSearch(sbSearch.value.trim(), { board: '', switchScope: true })
+        }
+      })
+      body.appendChild(sbSearch)
+
       const renderBoardCard = (b: FleetBoard) => {
         const paused = b.status !== 'active'
         const counts = el('div', { className: 'board-counts mono' })
@@ -2151,6 +3508,9 @@ export function bootFleetApp(surface: SurfaceMode): void {
         if (b.counts.review > 0) counts.appendChild(el('span', { style: 'color:var(--af-mauve);font-weight:600;' }, `${b.counts.review} review`))
         if (b.openAsks > 0) counts.appendChild(el('span', { style: 'color:var(--af-peach);font-weight:600;' }, `${b.openAsks} ask`))
         counts.appendChild(el('span', {}, `${b.counts.ready} ready`))
+        if (b.counts.open > b.counts.ready) {
+          counts.appendChild(el('span', {}, `${b.counts.open} open`))
+        }
 
         return el(
           'div',
@@ -2164,23 +3524,25 @@ export function bootFleetApp(surface: SurfaceMode): void {
             el('span', { className: `dot ${paused ? 'dot-muted' : b.openAsks > 0 ? 'dot-peach' : 'dot-green'}` }),
             el('div', {}, el('div', { style: 'font-weight:600;' }, b.slug), counts)
           ),
-          el(
-            'button',
-            {
-              className: 'btn',
-              type: 'button',
-              onClick: (ev) => {
-                ev.stopPropagation()
-                void runAction(`pause:${b.slug}`, () =>
-                  orca.plugin.request('fleet.togglePause', {
-                    board: b.slug,
-                    pause: !paused
-                  }) as Promise<ActionResult>
-                )
-              }
-            },
-            paused ? 'Resume' : 'Pause'
-          )
+          b.slug !== 'board-feedback'
+            ? el(
+                'button',
+                {
+                  className: 'btn',
+                  type: 'button',
+                  onClick: (ev) => {
+                    ev.stopPropagation()
+                    void runAction(`pause:${b.slug}`, () =>
+                      orca.plugin.request('fleet.togglePause', {
+                        board: b.slug,
+                        pause: !paused
+                      }) as Promise<ActionResult>
+                    )
+                  }
+                },
+                paused ? 'Resume' : 'Pause'
+              )
+            : null
         )
       }
 
@@ -2201,12 +3563,17 @@ export function bootFleetApp(surface: SurfaceMode): void {
           )
         )
       }
+      if (snap.feedbackBoard) {
+        body.appendChild(el('div', { className: 'sec-hdr' }, el('span', {}, 'System')))
+        body.appendChild(renderBoardCard(snap.feedbackBoard))
+      }
     } else {
       body.appendChild(renderFullQuotaCards())
       body.appendChild(
         el('div', { className: 'sec-hdr' }, el('span', {}, 'Fleet Devices'), el('span', { className: 'mono' }, `${snap.devices.length} hosts`))
       )
       body.appendChild(renderDeviceGrid(snap.devices))
+      body.appendChild(renderLeasesSection(snap.leases))
     }
 
     root.replaceChildren(el('div', { className: 'app-root' }, header, tabs, body))
@@ -2214,7 +3581,14 @@ export function bootFleetApp(surface: SurfaceMode): void {
 
   function render(): void {
     const activeEl = document.activeElement as HTMLInputElement | null
-    const focusId = activeEl?.id && (activeEl.id === 'af-board-filter' || activeEl.id === 'af-queue-filter') ? activeEl.id : null
+    const focusIds = new Set([
+      'af-board-filter',
+      'af-queue-filter',
+      'af-global-search',
+      'af-search-page-input',
+      'af-runs-filter'
+    ])
+    const focusId = activeEl?.id && focusIds.has(activeEl.id) ? activeEl.id : null
     const selStart = focusId ? activeEl?.selectionStart ?? null : null
     const selEnd = focusId ? activeEl?.selectionEnd ?? null : null
 
@@ -2308,7 +3682,9 @@ export function bootFleetApp(surface: SurfaceMode): void {
     try {
       const initial = (await orca.plugin.request('fleet.snapshot', {})) as FleetStatePayload
       applyIncomingData(initial)
-      if (state.scope !== 'all' && state.scope !== 'asks' && state.scope !== 'fleet') {
+      if (state.scope === 'runs') {
+        void loadRuns()
+      } else if (!STATIC_SCOPES.has(state.scope)) {
         void loadBoardDetail(state.scope)
       }
     } catch (err) {

@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "agent-fleet",
   "name": "Agent Fleet",
-  "version": "0.3.0",
-  "description": "Zero-fork Agent Board fleet cockpit for Orca: full-window dashboard tab, compact sidebar, board zoom, inline ask replies, worker steer/cancel/surface, and live status bar.",
+  "version": "0.4.0",
+  "description": "Zero-fork Agent Board fleet cockpit for Orca: full-window dashboard, Up Next/Proposals/Backlog/Icebox/Closed board tiers, fleet-wide search, run logs, file leases, inline ask replies, worker steer/cancel/surface, and live status bar.",
   "license": "MIT",
   "repository": "https://github.com/syz51/orca-plugins",
   "engines": {
