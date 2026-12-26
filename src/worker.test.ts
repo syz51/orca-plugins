@@ -921,7 +921,7 @@ test('dashboard CSS locks viewport shell, fixed left rail width, and stable scro
     return match ? { body: match[1], index: match.index } : null
   }
   const hasDecl = (body: string, prop: string, val: string): boolean => {
-    const re = new RegExp(`${escapeRe(prop)}\\s*:\\s*${escapeRe(val)}\\s*(?:;|$)`)
+    const re = new RegExp(`(?:^|[;\\s])${escapeRe(prop)}\\s*:\\s*${escapeRe(val)}\\s*(?:;|$)`)
     return re.test(body)
   }
 
@@ -978,6 +978,9 @@ test('dashboard CSS locks viewport shell, fixed left rail width, and stable scro
     const childrenRule = findRule(css, `${sel} > *`)
     assert.ok(childrenRule && hasDecl(childrenRule.body, 'flex-shrink', '0'))
   }
+
+  const sbInput = findRule(css, '.sidebar-canvas > .text-input')
+  assert.ok(sbInput && hasDecl(sbInput.body, 'flex', '0 0 auto'))
 
   const cols2 = findRule(css, '.cols-2')
   assert.ok(cols2, '.cols-2 rule should exist')

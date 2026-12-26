@@ -398,6 +398,10 @@ html, body {
   flex-shrink: 0;
 }
 
+.sidebar-canvas > .text-input {
+  flex: 0 0 auto;
+}
+
 /* 2-Column Content Grid */
 .cols-2 {
   display: grid;
