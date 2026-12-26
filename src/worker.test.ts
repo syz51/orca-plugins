@@ -2172,3 +2172,137 @@ test('dashboard left rail and sidebar support drag-and-drop board reordering, po
     sb.cleanup()
   }
 })
+
+test('overlapping failed boardOrder saves revert to last confirmed order, ignore stale reset toast, keep paused after active in Search dropdown, and clear drag on forced render', async () => {
+  const makeBoard = (slug: string, status: 'active' | 'paused' = 'active') => ({
+    slug,
+    title: slug,
+    goal: '',
+    kind: 'project',
+    status,
+    autopilot: true,
+    parallelTasks: 1,
+    usageStopAt: 90,
+    deployMode: 'manual',
+    goalReviewEverySecs: null,
+    homeDevices: [],
+    openAsks: 0,
+    repos: [],
+    counts: { open: 1, doing: 0, review: 0, blocked: 0, done: 0, dropped: 0, ready: 1, readyAuto: 1 }
+  })
+
+  const makePayload = (boardOrder: string[] = [], updatedAt = 1000): FleetStatePayload =>
+    makeUiSnapshot({
+      updatedAt,
+      boardOrder,
+      snapshot: {
+        ...makeUiSnapshot().snapshot,
+        boards: [
+          makeBoard('alpha', 'active'),
+          makeBoard('beta', 'active'),
+          makeBoard('gamma', 'active'),
+          makeBoard('paused-1', 'paused'),
+          makeBoard('paused-2', 'paused')
+        ]
+      }
+    })
+
+  const pendingSaves: { order: string[]; resolve: (res: ActionResult) => void }[] = []
+
+  const ui = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return makePayload(['alpha', 'beta', 'gamma'], 1000)
+    if (method === 'fleet.setBoardOrder') {
+      return new Promise<ActionResult>((resolve) => {
+        pendingSaves.push({ order: [...(input.order as string[])], resolve })
+      })
+    }
+    return {}
+  })
+
+  const activeBoardButtons = () =>
+    ui.doc.root.findAll(
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('data-board-group') === 'active'
+    )
+
+  try {
+    await flushMicrotasks()
+
+    // Two rapid keyboard reorders while both saves are in flight and fail:
+    // must roll back to confirmed ['alpha', 'beta', 'gamma'], not intermediate ['beta', 'alpha', 'gamma']
+    activeBoardButtons()[0].dispatchEvent('keydown', {
+      altKey: true,
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      key: 'ArrowDown',
+      preventDefault: () => {}
+    })
+    activeBoardButtons()[1].dispatchEvent('keydown', {
+      altKey: true,
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      key: 'ArrowDown',
+      preventDefault: () => {}
+    })
+    assert.equal(pendingSaves.length, 2)
+    pendingSaves[0].resolve({ ok: false, message: 'fail 1' })
+    pendingSaves[1].resolve({ ok: false, message: 'fail 2' })
+    await flushMicrotasks()
+    assert.deepEqual(
+      activeBoardButtons().map((el) => el.getAttribute('data-board-slug')),
+      ['alpha', 'beta', 'gamma']
+    )
+
+    // Superseded Reset must NOT show "Reset board order to default" toast after a newer save supersedes it
+    pendingSaves.length = 0
+    const resetBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('rail-reset-btn'))[0]
+    assert.ok(resetBtn)
+    resetBtn.click()
+    activeBoardButtons()[0].dispatchEvent('keydown', {
+      altKey: true,
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      key: 'ArrowDown',
+      preventDefault: () => {}
+    })
+    assert.equal(pendingSaves.length, 2)
+    pendingSaves[0].resolve({ ok: true, message: 'Reset board order to default' })
+    pendingSaves[1].resolve({ ok: true, message: 'Saved board order' })
+    await flushMicrotasks()
+    assert.ok(!ui.doc.root.textContent.includes('Reset board order to default'))
+    assert.deepEqual(
+      activeBoardButtons().map((el) => el.getAttribute('data-board-slug')),
+      ['beta', 'alpha', 'gamma']
+    )
+
+    // Reordering only paused boards keeps active boards ahead of paused boards in Search All dropdown
+    ui.emit('fleet.updated', makePayload(['paused-2', 'paused-1'], 2000))
+    const searchBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('Search All'))
+    assert.ok(searchBtn)
+    searchBtn.click()
+    const optionValues = ui.doc.root
+      .findAll((el) => el.tagName === 'OPTION')
+      .map((el) => el.getAttribute('value'))
+    assert.deepEqual(optionValues, ['', 'alpha', 'beta', 'gamma', 'paused-2', 'paused-1'])
+
+    // Forced re-render mid-drag (e.g. focusScope) clears activeDrag so future fleet.updated polls are never wedged
+    activeBoardButtons()[0].dispatchEvent('dragstart', {
+      clientY: 5,
+      preventDefault: () => {},
+      dataTransfer: { effectAllowed: '', dropEffect: '', setData: () => {} }
+    })
+    ui.emit('fleet.focusScope', { scope: 'all' })
+    ui.emit('fleet.updated', makePayload(['gamma', 'alpha', 'beta'], 3000))
+    assert.deepEqual(
+      activeBoardButtons().map((el) => el.getAttribute('data-board-slug')),
+      ['gamma', 'alpha', 'beta']
+    )
+  } finally {
+    ui.cleanup()
+  }
+})

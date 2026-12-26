@@ -629,23 +629,26 @@ export function createWorker(
       if (!validated) {
         return { ok: false, message: 'Invalid board order' }
       }
-      const prevOrder = boardOrder
       const seq = ++boardOrderSeq
-      boardOrder = validated
 
       const persistPromise = boardOrderWriteChain.then(async () => {
-        if (seq !== boardOrderSeq) return
+        if (seq !== boardOrderSeq) return false
         if (validated.length === 0) {
           await orca.storage.delete(BOARD_ORDER_STORAGE_KEY)
         } else {
           await orca.storage.set(BOARD_ORDER_STORAGE_KEY, validated)
         }
+        boardOrder = validated
+        return true
       })
-      boardOrderWriteChain = persistPromise.catch(() => undefined)
+      boardOrderWriteChain = persistPromise.then(
+        () => undefined,
+        () => undefined
+      )
 
       try {
-        await persistPromise
-        if (seq === boardOrderSeq) {
+        const committed = await persistPromise
+        if (committed && seq === boardOrderSeq) {
           orca.panels.post('fleet.updated', buildState())
         }
         return {
@@ -653,9 +656,6 @@ export function createWorker(
           message: validated.length === 0 ? 'Reset board order to default' : 'Saved board order'
         }
       } catch (err) {
-        if (seq === boardOrderSeq) {
-          boardOrder = prevOrder
-        }
         return { ok: false, message: err instanceof Error ? err.message : String(err) }
       }
     })

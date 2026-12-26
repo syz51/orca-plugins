@@ -322,6 +322,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   let runsLoadSeq = 0
   let boardOrderSaveSeq = 0
   let boardOrderAckedSeq = 0
+  let confirmedBoardOrder: string[] = []
   let activeDrag: {
     slug: string
     group: 'active' | 'paused'
@@ -404,9 +405,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     nextOrder: string[],
     opts: { notifyReset?: boolean; focusSlug?: string } = {}
   ): Promise<void> {
-    const prevOrder = state.boardOrder
     const seq = ++boardOrderSaveSeq
-    state.boardOrder = nextOrder
+    state.boardOrder = [...nextOrder]
     render()
     if (opts.focusSlug) {
       const focusTarget = root.querySelector<HTMLElement>(`[data-board-slug="${opts.focusSlug}"]`)
@@ -418,28 +418,25 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       const res = (await orca.plugin.request('fleet.setBoardOrder', {
         order: nextOrder
       })) as ActionResult
-      if (seq === boardOrderSaveSeq) {
-        boardOrderAckedSeq = seq
-      }
+      if (seq !== boardOrderSaveSeq) return
+      boardOrderAckedSeq = seq
       if (!res.ok) {
-        if (seq === boardOrderSaveSeq) {
-          state.boardOrder = prevOrder
-          showToast('err', res.message || 'Could not save board order')
-        }
+        state.boardOrder = [...confirmedBoardOrder]
+        showToast('err', res.message || 'Could not save board order')
         return
       }
-      if (seq === boardOrderSaveSeq && state.data) {
-        state.data = { ...state.data, boardOrder: nextOrder }
+      confirmedBoardOrder = [...nextOrder]
+      if (state.data) {
+        state.data = { ...state.data, boardOrder: [...nextOrder] }
       }
       if (opts.notifyReset) {
         showToast('ok', res.message || 'Reset board order to default')
       }
     } catch (err) {
-      if (seq === boardOrderSaveSeq) {
-        boardOrderAckedSeq = seq
-        state.boardOrder = prevOrder
-        showToast('err', err instanceof Error ? err.message : String(err))
-      }
+      if (seq !== boardOrderSaveSeq) return
+      boardOrderAckedSeq = seq
+      state.boardOrder = [...confirmedBoardOrder]
+      showToast('err', err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -540,8 +537,15 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   function allKnownBoards(): FleetBoard[] {
     const snap = state.data?.snapshot
     if (!snap) return []
-    const ordered = orderBoards(snap.boards, state.boardOrder)
-    return snap.feedbackBoard ? [...ordered, snap.feedbackBoard] : ordered
+    const active = orderBoards(
+      snap.boards.filter((b) => b.status === 'active'),
+      state.boardOrder
+    )
+    const paused = orderBoards(
+      snap.boards.filter((b) => b.status !== 'active'),
+      state.boardOrder
+    )
+    return snap.feedbackBoard ? [...active, ...paused, snap.feedbackBoard] : [...active, ...paused]
   }
 
   function findBoardBySlug(slug: string): FleetBoard | null {
@@ -631,12 +635,20 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     }, 50)
   })
 
+  document.addEventListener('dragend', () => {
+    if (activeDrag) endBoardDrag()
+  })
+
   function showToast(kind: 'ok' | 'err', text: string): void {
     state.toast = { kind, text }
     if (toastTimer) clearTimeout(toastTimer)
     toastTimer = setTimeout(() => {
       if (disposed) return
       state.toast = null
+      if (activeDrag) {
+        pendingRender = true
+        return
+      }
       render()
     }, 3500)
     render()
@@ -1130,8 +1142,13 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
             state.confirmCancelRunId = run.id
             if (cancelConfirmTimer) clearTimeout(cancelConfirmTimer)
             cancelConfirmTimer = setTimeout(() => {
+              if (disposed) return
               if (state.confirmCancelRunId === run.id) {
                 state.confirmCancelRunId = null
+                if (activeDrag) {
+                  pendingRender = true
+                  return
+                }
                 render()
               }
             }, 4000)
@@ -4074,6 +4091,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   }
 
   function render(): void {
+    if (activeDrag) {
+      endBoardDrag(false)
+    }
     pendingRender = false
     const activeEl = document.activeElement as HTMLInputElement | null
     const focusIds = new Set([
@@ -4118,8 +4138,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     opts: { refreshActiveDetail?: boolean } = {}
   ): void {
     state.data = payload
+    confirmedBoardOrder = Array.isArray(payload.boardOrder) ? [...payload.boardOrder] : []
     if (boardOrderSaveSeq === boardOrderAckedSeq) {
-      state.boardOrder = Array.isArray(payload.boardOrder) ? [...payload.boardOrder] : []
+      state.boardOrder = [...confirmedBoardOrder]
     }
     let autoFollowed = false
     if (
@@ -4172,7 +4193,13 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     }
   })
 
-  orca.on('theme', () => render())
+  orca.on('theme', () => {
+    if (activeDrag) {
+      pendingRender = true
+      return
+    }
+    render()
+  })
 
   startClock()
 
