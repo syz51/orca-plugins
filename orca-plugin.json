@@ -84,7 +84,7 @@
     "keybindings": [
       {
         "command": "agent-fleet.openDashboard",
-        "key": "Mod+Shift+F",
+        "key": "Ctrl+Space",
         "when": "global"
       }
     ],
