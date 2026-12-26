@@ -536,14 +536,29 @@ export class BoardClient {
   async runJson(
     binPath: string,
     args: string[],
-    opts: { boardHome?: string; timeoutMs?: number; signal?: AbortSignal } = {}
+    opts: {
+      boardHome?: string
+      timeoutMs?: number
+      signal?: AbortSignal
+      positionalArgs?: string[]
+    } = {}
   ): Promise<unknown> {
     const bin = expandHome(binPath || '~/.cargo/bin/board', this.home)
     const env: NodeJS.ProcessEnv = { ...process.env }
     if (opts.boardHome) {
       env.BOARD_HOME = expandHome(opts.boardHome, this.home)
     }
-    const { stdout } = await this.runner(bin, [...args, '--json'], {
+    const sepIdx = args.indexOf('--')
+    const optionArgs = sepIdx === -1 ? args : args.slice(0, sepIdx)
+    const trailingPositional = [
+      ...(sepIdx === -1 ? [] : args.slice(sepIdx + 1)),
+      ...(opts.positionalArgs ?? [])
+    ]
+    const cliArgs = optionArgs.includes('--json') ? [...optionArgs] : [...optionArgs, '--json']
+    if (sepIdx !== -1 || trailingPositional.length > 0) {
+      cliArgs.push('--', ...trailingPositional)
+    }
+    const { stdout } = await this.runner(bin, cliArgs, {
       env,
       timeoutMs: opts.timeoutMs ?? 15000,
       signal: opts.signal
