@@ -11,10 +11,11 @@ import {
   parseBoards,
   parseDevices,
   parseRuns,
+  parseTaskDetail,
   parseUsage,
   type CliRunner
 } from './board-cli'
-import type { ActionResult, BoardDetailPayload, FleetStatePayload } from './protocol'
+import type { ActionResult, BoardDetailPayload, FleetStatePayload, TaskDetailPayload } from './protocol'
 import { createWorker } from './worker'
 
 function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
@@ -127,7 +128,57 @@ function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
     cancel: { run_id: 'run-abc123', state: 'cancelled' },
     answer: { id: 274, status: 'answered' },
     pause: [{ slug: 'dotfiles', status: 'paused' }],
-    resume: [{ slug: 'dotfiles', status: 'active' }]
+    resume: [{ slug: 'dotfiles', status: 'active' }],
+    show: {
+      task: {
+        id: 'agent-board-1078',
+        board: 'agent-board',
+        title: 'Orca plugin',
+        body: 'Full task description here.',
+        acceptance: 'Passes validate, check, test.',
+        summary: 'Shipped v0.1.0.',
+        status: 'doing',
+        effective_priority: 'p3',
+        size: 'm',
+        auto: false,
+        ready: false,
+        owner: 't3:full-id',
+        owner_handle: 't3:1b67',
+        parent: 'agent-board-1055',
+        blockers: ['agent-board-1058'],
+        created_at: '2026-12-26T04:00:00Z',
+        updated_at: '2026-12-26T12:05:00Z'
+      },
+      blocks: ['agent-board-1099'],
+      children: [],
+      handles: { 't3:full-id': 't3:1b67' },
+      evidence: [
+        {
+          kind: 'check',
+          value: 'orca plugin test',
+          exit_code: 0,
+          at: '2026-12-26T12:57:00Z',
+          agent: 't3:full-id'
+        },
+        {
+          kind: 'pr',
+          value: 'https://github.com/syz51/agent-board/pull/599',
+          exit_code: null,
+          at: '2026-12-26T12:58:00Z',
+          agent: 't3:full-id'
+        }
+      ],
+      notes: [
+        {
+          id: 1,
+          kind: 'decision',
+          agent: 't3:full-id',
+          at: '2026-12-26T05:00:00Z',
+          text: 'Ship full-window custom editor tab.'
+        }
+      ]
+    },
+    note: { id: 2, text: 'Checked live' }
   }
 
   const runner: CliRunner = async (bin, args, options) => {
@@ -304,6 +355,24 @@ test('worker fetches snapshot, updates status bar, handles zoom and actions clea
 
     const dash = (await worker.request('fleet.openDashboard', { scope: 'asks' })) as ActionResult
     assert.equal(dash.ok, true)
+
+    const td = (await worker.request('fleet.taskDetail', {
+      taskId: 'agent-board-1078'
+    })) as TaskDetailPayload
+    assert.equal(td.error, null)
+    assert.equal(td.detail?.id, 'agent-board-1078')
+    assert.equal(td.detail?.body, 'Full task description here.')
+    assert.equal(td.detail?.parent, 'agent-board-1055')
+    assert.equal(td.detail?.prUrl, 'https://github.com/syz51/agent-board/pull/599')
+    assert.equal(td.detail?.notes[0].agent, 't3:1b67')
+
+    const noteRes = (await worker.request('fleet.addNote', {
+      taskId: 'agent-board-1078',
+      text: 'Checked live'
+    })) as ActionResult
+    assert.equal(noteRes.ok, true)
+
+    assert.equal(parseTaskDetail({}), null)
 
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()

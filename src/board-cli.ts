@@ -10,6 +10,7 @@ import type {
   FleetRun,
   FleetSnapshot,
   FleetTask,
+  FleetTaskDetail,
   FleetUsage
 } from './protocol'
 
@@ -201,6 +202,74 @@ export function parseTasks(raw: unknown): FleetTask[] {
   })
 }
 
+export function parseTaskDetail(raw: unknown): FleetTaskDetail | null {
+  const root = asObj(raw)
+  const t = asObj(root.task)
+  const id = asStr(t.id)
+  if (!id) return null
+
+  const handles = asObj(root.handles)
+  const resolveHandle = (agentId: string): string => {
+    const mapped = handles[agentId]
+    return typeof mapped === 'string' && mapped.length > 0 ? mapped : agentId
+  }
+
+  const rawEvidence = Array.isArray(root.evidence) ? root.evidence : []
+  const evidence = rawEvidence.map((item) => {
+    const e = asObj(item)
+    return {
+      kind: asStr(e.kind, 'note'),
+      value: asStr(e.value),
+      exitCode: asOptNum(e.exit_code),
+      at: asStr(e.at),
+      agent: resolveHandle(asStr(e.agent))
+    }
+  })
+
+  const rawNotes = Array.isArray(root.notes) ? root.notes : []
+  const notes = rawNotes
+    .map((item) => {
+      const n = asObj(item)
+      return {
+        id: asNum(n.id),
+        kind: asStr(n.kind, 'note'),
+        agent: resolveHandle(asStr(n.agent)),
+        at: asStr(n.at),
+        text: asStr(n.text)
+      }
+    })
+    .sort((a, b) => b.at.localeCompare(a.at))
+
+  const prEvidence = evidence.find((e) => e.kind === 'pr' && /^https?:\/\//i.test(e.value))
+
+  return {
+    id,
+    board: asStr(t.board),
+    title: asStr(t.title),
+    body: asOptStr(t.body),
+    acceptance: asOptStr(t.acceptance),
+    summary: asOptStr(t.summary),
+    status: asStr(t.status, 'open'),
+    priority: asStr(t.effective_priority, asStr(t.priority, 'p3')),
+    size: asOptStr(t.size),
+    auto: Boolean(t.auto),
+    ready: Boolean(t.ready),
+    isProposal: Boolean(t.is_proposal ?? t.proposal),
+    ownerHandle:
+      asOptStr(t.owner_handle) ?? (asOptStr(t.owner) ? resolveHandle(asStr(t.owner)) : null),
+    parent: asOptStr(t.parent),
+    blockers: asStrArr(t.blockers),
+    blocks: asStrArr(root.blocks),
+    children: asStrArr(root.children),
+    blockedReason: asOptStr(t.blocked_reason),
+    prUrl: asOptStr(t.pr_url) ?? prEvidence?.value ?? null,
+    createdAt: asStr(t.created_at),
+    updatedAt: asStr(t.updated_at),
+    notes,
+    evidence
+  }
+}
+
 export function parseUsage(raw: unknown): FleetUsage | null {
   const o = asObj(raw)
   if (!o.five_hour && !o.seven_day) return null
@@ -217,6 +286,13 @@ export function parseUsage(raw: unknown): FleetUsage | null {
       typeof sd.percent === 'number' && typeof sd.resets_at === 'string'
         ? { percent: sd.percent, resetsAt: sd.resets_at }
         : null
+  async fetchTaskDetail(
+    binPath: string,
+    taskId: string,
+    signal?: AbortSignal
+  ): Promise<FleetTaskDetail | null> {
+    const raw = await this.runJson(binPath, ['show', taskId], { signal })
+    return parseTaskDetail(raw)
   }
 }
 
@@ -371,6 +447,13 @@ export function computeStatusBar(
   return {
     fleet: { text: fleetText, tone: fleetTone, tooltip: fleetTooltip },
     quota: { text: quotaText, tone: quotaTone, tooltip: quotaTooltip }
+  async fetchTaskDetail(
+    binPath: string,
+    taskId: string,
+    signal?: AbortSignal
+  ): Promise<FleetTaskDetail | null> {
+    const raw = await this.runJson(binPath, ['show', taskId], { signal })
+    return parseTaskDetail(raw)
   }
 }
 
@@ -446,5 +529,12 @@ export class BoardClient {
       tasks: merged,
       recentDone: parseTasks(doneRaw)
     }
+  async fetchTaskDetail(
+    binPath: string,
+    taskId: string,
+    signal?: AbortSignal
+  ): Promise<FleetTaskDetail | null> {
+    const raw = await this.runJson(binPath, ['show', taskId], { signal })
+    return parseTaskDetail(raw)
   }
 }
