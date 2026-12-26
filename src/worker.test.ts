@@ -38,6 +38,7 @@ import {
   partitionFleetWork,
   taskTierBadge
 } from './ui/present'
+import { bootFleetApp } from './ui/app'
 import { createWorker } from './worker'
 
 function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
@@ -986,4 +987,674 @@ test('dashboard CSS locks viewport shell, fixed left rail width, and stable scro
   assert.ok(cols2, '.cols-2 rule should exist')
   assert.ok(hasDecl(cols2.body, 'grid-template-columns', 'minmax(0, 1.25fr) minmax(0, 0.95fr)'))
   assert.ok(hasDecl(cols2.body, 'min-width', '0'))
+})
+
+interface MockNode {
+  textContent: string
+}
+
+class MockElement implements MockNode {
+  tagName: string
+  className = ''
+  id = ''
+  value = ''
+  scrollTop = 0
+  selectionStart: number | null = null
+  selectionEnd: number | null = null
+  children: MockNode[] = []
+  attributes = new Map<string, string>()
+  listeners = new Map<string, ((ev: unknown) => void)[]>()
+  private readonly doc: MockDocument
+
+  constructor(tag: string, doc: MockDocument) {
+    this.tagName = tag.toUpperCase()
+    this.doc = doc
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, value)
+    if (name === 'id') this.id = value
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null
+  }
+
+  addEventListener(type: string, fn: (ev: unknown) => void): void {
+    const list = this.listeners.get(type) ?? []
+    list.push(fn)
+    this.listeners.set(type, list)
+  }
+
+  appendChild(child: MockNode): MockNode {
+    this.children.push(child)
+    return child
+  }
+
+  replaceChildren(...nodes: MockNode[]): void {
+    this.children = [...nodes]
+  }
+
+  focus(): void {
+    this.doc.activeElement = this
+  }
+
+  select(): void {}
+
+  setSelectionRange(start: number, end: number): void {
+    this.selectionStart = start
+    this.selectionEnd = end
+  }
+
+  click(): void {
+    this.dispatchEvent('click', {
+      currentTarget: this,
+      target: this,
+      stopPropagation: () => {},
+      preventDefault: () => {}
+    })
+  }
+
+  dispatchEvent(type: string, ev: unknown = {}): void {
+    for (const fn of this.listeners.get(type) ?? []) {
+      fn(ev)
+    }
+  }
+
+  get textContent(): string {
+    return this.children.map((c) => c.textContent).join('')
+  }
+
+  set textContent(val: string) {
+    this.children = [{ textContent: val }]
+  }
+
+  findAll(pred: (el: MockElement) => boolean): MockElement[] {
+    const out: MockElement[] = []
+    const walk = (node: MockNode): void => {
+      if (node instanceof MockElement) {
+        if (pred(node)) out.push(node)
+        for (const child of node.children) walk(child)
+      }
+    }
+    walk(this)
+    return out
+  }
+
+  querySelector(selector: string): MockElement | null {
+    return this.querySelectorAll(selector)[0] ?? null
+  }
+
+  querySelectorAll(selector: string): MockElement[] {
+    if (selector.startsWith('.')) {
+      const cls = selector.slice(1)
+      return this.findAll((el) => el.className.split(/\s+/).includes(cls))
+    }
+    if (selector === '[data-live-iso]') {
+      return this.findAll((el) => el.attributes.has('data-live-iso'))
+    }
+    return []
+  }
+}
+
+class MockDocument {
+  hidden = true
+  activeElement: MockElement | null = null
+  root: MockElement
+  listeners = new Map<string, ((ev: unknown) => void)[]>()
+
+  constructor() {
+    this.root = new MockElement('div', this)
+    this.root.id = 'app'
+  }
+
+  getElementById(id: string): MockElement | null {
+    if (id === 'app') return this.root
+    return this.root.findAll((el) => el.id === id)[0] ?? null
+  }
+
+  createElement(tag: string): MockElement {
+    return new MockElement(tag, this)
+  }
+
+  createTextNode(text: string): MockNode {
+    return { textContent: text }
+  }
+
+  addEventListener(type: string, fn: (ev: unknown) => void): void {
+    const list = this.listeners.get(type) ?? []
+    list.push(fn)
+    this.listeners.set(type, list)
+  }
+
+  dispatchEvent(type: string, ev: unknown = {}): void {
+    for (const fn of this.listeners.get(type) ?? []) {
+      fn(ev)
+    }
+  }
+
+  querySelectorAll(selector: string): MockElement[] {
+    return this.root.querySelectorAll(selector)
+  }
+}
+
+function makeUiSnapshot(overrides: Partial<FleetStatePayload> = {}): FleetStatePayload {
+  return {
+    snapshot: {
+      runs: [
+        {
+          id: 'run-1',
+          board: 'agent-board',
+          taskId: 'agent-board-1',
+          title: 'work agent-board-1 Initial run',
+          kind: 'worker',
+          origin: 'managed',
+          runner: 'acp',
+          device: 'yizhemacbook-pro',
+          state: 'running',
+          startedAt: '2026-12-26T12:00:00Z',
+          updatedAt: '2026-12-26T12:01:00Z',
+          cwd: null,
+          attachHint: null,
+          locks: []
+        }
+      ],
+      asks: [],
+      boards: [
+        {
+          slug: 'agent-board',
+          title: 'agent-board',
+          goal: 'Keep fleet green',
+          kind: 'project',
+          status: 'active',
+          autopilot: true,
+          parallelTasks: 2,
+          usageStopAt: 90,
+          deployMode: 'manual',
+          goalReviewEverySecs: null,
+          homeDevices: [],
+          openAsks: 0,
+          repos: ['github.com/syz51/agent-board'],
+          counts: { open: 2, doing: 1, review: 0, blocked: 0, done: 1, dropped: 0, ready: 2, readyAuto: 2 }
+        }
+      ],
+      feedbackBoard: null,
+      activeTasks: [],
+      leases: [],
+      usage: null,
+      devices: []
+    },
+    focusedBoard: null,
+    webUrl: null,
+    updatedAt: 1000,
+    error: null,
+    canAnswerAsks: true,
+    autoFollowWorkspace: false,
+    ...overrides
+  }
+}
+
+function makeUiTask(id: string, title: string, board = 'agent-board') {
+  return {
+    id,
+    board,
+    title,
+    status: 'open',
+    priority: 'p2',
+    size: 's',
+    auto: true,
+    ready: true,
+    isProposal: false,
+    expedited: false,
+    rank: 1,
+    reportCount: 0,
+    notBefore: null,
+    cooledAt: null,
+    parent: null,
+    ownerHandle: null,
+    blockers: [],
+    blockedReason: null,
+    prUrl: null,
+    snippet: null,
+    createdAt: '2026-12-26T10:00:00Z',
+    updatedAt: '2026-12-26T12:00:00Z'
+  }
+}
+
+async function flushMicrotasks(ticks = 6): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) {
+    await Promise.resolve()
+  }
+}
+
+function mountUiHarness(
+  surface: 'dashboard' | 'sidebar',
+  onRequest: (method: string, input: Record<string, unknown>) => Promise<unknown> | unknown
+) {
+  const doc = new MockDocument()
+  const pluginListeners = new Map<string, ((payload: unknown) => void)[]>()
+  const requests: { method: string; input: Record<string, unknown> }[] = []
+
+  const g = globalThis as Record<string, unknown>
+  const prevDoc = g.document
+  const prevOrca = g.orca
+
+  g.document = doc
+  g.orca = {
+    plugin: {
+      request: async (method: string, input: Record<string, unknown> = {}) => {
+        requests.push({ method, input })
+        return onRequest(method, input)
+      },
+      on: (event: string, fn: (payload: unknown) => void) => {
+        const list = pluginListeners.get(event) ?? []
+        list.push(fn)
+        pluginListeners.set(event, list)
+      }
+    },
+    on: () => {},
+    storage: {
+      get: async () => undefined,
+      delete: async () => undefined
+    },
+    document:
+      surface === 'dashboard'
+        ? { get: async () => ({ content: { kind: 'text', text: '' } }) }
+        : undefined
+  }
+
+  bootFleetApp(surface)
+
+  return {
+    doc,
+    requests,
+    emit(event: string, payload: unknown): void {
+      for (const fn of pluginListeners.get(event) ?? []) {
+        fn(payload)
+      }
+    },
+    cleanup(): void {
+      if (prevDoc === undefined) delete g.document
+      else g.document = prevDoc
+      if (prevOrca === undefined) delete g.orca
+      else g.orca = prevOrca
+    }
+  }
+}
+
+test('dashboard manual refresh reloads snapshot plus active boardDetail, runsList, and non-open asks', async () => {
+  let detailVersion = 1
+  let runsVersion = 1
+  let asksVersion = 1
+  let snapUpdatedAt = 1000
+  let emitUpdatedOnRefresh = true
+
+  const ui = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({ updatedAt: snapUpdatedAt })
+    }
+    if (method === 'fleet.refresh') {
+      snapUpdatedAt += 1000
+      const payload = makeUiSnapshot({ updatedAt: snapUpdatedAt })
+      if (emitUpdatedOnRefresh) {
+        ui.emit('fleet.updated', payload)
+      }
+      return payload
+    }
+    if (method === 'fleet.boardDetail') {
+      return {
+        board: String(input.board),
+        tasks: [makeUiTask(`agent-board-${detailVersion}`, `Board Task v${detailVersion}`)],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    if (method === 'fleet.runs') {
+      return {
+        runs: [
+          {
+            id: `run-v${runsVersion}`,
+            board: 'agent-board',
+            taskId: 'agent-board-1',
+            title: `work agent-board-1 Run v${runsVersion}`,
+            kind: 'worker',
+            origin: 'managed',
+            runner: 'acp',
+            device: 'yizhemacbook-pro',
+            state: 'succeeded',
+            startedAt: '2026-12-26T12:00:00Z',
+            updatedAt: '2026-12-26T12:05:00Z',
+            cwd: null,
+            attachHint: null,
+            locks: []
+          }
+        ],
+        error: null
+      } satisfies RunsListPayload
+    }
+    if (method === 'fleet.asks') {
+      return {
+        status: String(input.status),
+        board: null,
+        asks: [
+          {
+            id: 500 + asksVersion,
+            board: 'agent-board',
+            task: 'agent-board-1',
+            kind: 'decision',
+            status: 'answered',
+            question: `Answered Ask v${asksVersion}`,
+            options: ['Yes'],
+            agent: 'orca:1',
+            createdAt: '2026-12-26T11:00:00Z',
+            answer: 'Yes',
+            answeredAt: '2026-12-26T11:05:00Z',
+            answeredVia: 'web'
+          }
+        ],
+        error: null
+      } satisfies AsksListPayload
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const findButton = (label: string): MockElement => {
+      const btn = ui.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === label || el.textContent.includes(label))
+      assert.ok(btn, `Expected button containing "${label}"`)
+      return btn
+    }
+
+    // 1. Zoom into agent-board, then click Refresh
+    findButton('agent-board').click()
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Board Task v1'))
+
+    detailVersion = 2
+    ui.requests.length = 0
+    findButton('↻').click()
+    await flushMicrotasks()
+    assert.deepEqual(
+      ui.requests.map((r) => r.method),
+      ['fleet.boardDetail', 'fleet.refresh']
+    )
+    assert.ok(ui.doc.root.textContent.includes('Board Task v2'))
+
+    // 2. Open Runs & Logs, then click Refresh
+    findButton('Runs & Logs').click()
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Run v1'))
+
+    runsVersion = 2
+    ui.requests.length = 0
+    findButton('↻').click()
+    await flushMicrotasks()
+    assert.deepEqual(
+      ui.requests.map((r) => r.method),
+      ['fleet.runs', 'fleet.refresh']
+    )
+    assert.ok(ui.doc.root.textContent.includes('Run v2'))
+
+    // 3. Open Needs You -> Answered, then click Refresh (also test without fleet.updated echo)
+    emitUpdatedOnRefresh = false
+    findButton('Needs You').click()
+    await flushMicrotasks()
+    findButton('Answered').click()
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Answered Ask v1'))
+
+    asksVersion = 2
+    ui.requests.length = 0
+    findButton('↻').click()
+    await flushMicrotasks()
+    assert.deepEqual(
+      ui.requests.map((r) => r.method),
+      ['fleet.asks', 'fleet.refresh']
+    )
+    assert.ok(ui.doc.root.textContent.includes('Answered Ask v2'))
+  } finally {
+    ui.cleanup()
+  }
+})
+
+test('periodic fleet.updated refreshes zoomed board silently without flicker, overlap, or wiping cache on error', async () => {
+  let pendingDetailResolve: ((payload: BoardDetailPayload) => void) | null = null
+  let failNextDetail = false
+  let detailCalls = 0
+
+  const ui = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({ updatedAt: 1000 })
+    }
+    if (method === 'fleet.boardDetail') {
+      detailCalls += 1
+      if (detailCalls === 1) {
+        return {
+          board: String(input.board),
+          tasks: [makeUiTask('agent-board-1', 'Initial Cached Task')],
+          iceboxTasks: [],
+          recentDone: [],
+          recentDropped: [],
+          error: null
+        } satisfies BoardDetailPayload
+      }
+      if (failNextDetail) {
+        failNextDetail = false
+        return {
+          board: String(input.board),
+          tasks: [],
+          iceboxTasks: [],
+          recentDone: [],
+          recentDropped: [],
+          error: 'transient cli timeout'
+        } satisfies BoardDetailPayload
+      }
+      return new Promise<BoardDetailPayload>((resolve) => {
+        pendingDetailResolve = resolve
+      })
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+    const boardBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('agent-board'))
+    assert.ok(boardBtn)
+    boardBtn.click()
+    await flushMicrotasks()
+    assert.equal(detailCalls, 1)
+    assert.ok(ui.doc.root.textContent.includes('Initial Cached Task'))
+
+    // First poll: triggers silent boardDetail without wiping cached UI
+    ui.emit('fleet.updated', makeUiSnapshot({ updatedAt: 2000 }))
+    await flushMicrotasks()
+    assert.equal(detailCalls, 2)
+    assert.ok(ui.doc.root.textContent.includes('Initial Cached Task'))
+    assert.ok(!ui.doc.root.textContent.includes('Loading agent-board tasks'))
+
+    // Second poll while first is still in flight: must NOT launch an overlapping request
+    ui.emit('fleet.updated', makeUiSnapshot({ updatedAt: 3000 }))
+    await flushMicrotasks()
+    assert.equal(detailCalls, 2)
+
+    // Complete in-flight silent refresh: new task appears
+    assert.ok(pendingDetailResolve)
+    pendingDetailResolve({
+      board: 'agent-board',
+      tasks: [makeUiTask('agent-board-2', 'Fresh Polled Task')],
+      iceboxTasks: [],
+      recentDone: [],
+      recentDropped: [],
+      error: null
+    })
+    pendingDetailResolve = null
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Fresh Polled Task'))
+
+    // Transient poll failure must NOT wipe cached tasks
+    failNextDetail = true
+    ui.emit('fleet.updated', makeUiSnapshot({ updatedAt: 4000 }))
+    await flushMicrotasks()
+    assert.equal(detailCalls, 3)
+    assert.ok(ui.doc.root.textContent.includes('Fresh Polled Task'))
+    assert.ok(!ui.doc.root.textContent.includes('transient cli timeout'))
+
+    // While typing in an input, poll must defer until focusout
+    const filterInput = ui.doc.getElementById('af-queue-filter')
+    assert.ok(filterInput)
+    filterInput.focus()
+    ui.emit('fleet.updated', makeUiSnapshot({ updatedAt: 5000 }))
+    await flushMicrotasks()
+    assert.equal(detailCalls, 3)
+
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('focusout')
+    await new Promise((r) => setTimeout(r, 70))
+    await flushMicrotasks()
+    assert.equal(detailCalls, 4)
+    assert.ok(pendingDetailResolve)
+    pendingDetailResolve({
+      board: 'agent-board',
+      tasks: [makeUiTask('agent-board-3', 'Post-Typing Task')],
+      iceboxTasks: [],
+      recentDone: [],
+      recentDropped: [],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Post-Typing Task'))
+  } finally {
+    ui.cleanup()
+  }
+})
+
+test('sidebar autoFollowWorkspace poll loads boardDetail and sidebar Refresh updates active board or ask history', async () => {
+  let detailVersion = 1
+  let asksVersion = 1
+  let snapUpdatedAt = 1000
+  let autoFollow = false
+
+  const ui = mountUiHarness('sidebar', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({ updatedAt: snapUpdatedAt, autoFollowWorkspace: false, focusedBoard: null })
+    }
+    if (method === 'fleet.refresh') {
+      snapUpdatedAt += 1000
+      const payload = makeUiSnapshot({
+        updatedAt: snapUpdatedAt,
+        autoFollowWorkspace: autoFollow,
+        focusedBoard: autoFollow ? 'agent-board' : null
+      })
+      ui.emit('fleet.updated', payload)
+      return payload
+    }
+    if (method === 'fleet.boardDetail') {
+      return {
+        board: String(input.board),
+        tasks: [makeUiTask(`agent-board-${detailVersion}`, `AutoFollowed Task v${detailVersion}`)],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    if (method === 'fleet.asks') {
+      return {
+        status: String(input.status),
+        board: null,
+        asks: [
+          {
+            id: 700 + asksVersion,
+            board: 'agent-board',
+            task: 'agent-board-1',
+            kind: 'decision',
+            status: 'answered',
+            question: `Sidebar Ask History v${asksVersion}`,
+            options: ['Approve'],
+            agent: 'orca:1',
+            createdAt: '2026-12-26T11:00:00Z',
+            answer: 'Approve',
+            answeredAt: '2026-12-26T11:05:00Z',
+            answeredVia: 'web'
+          }
+        ],
+        error: null
+      } satisfies AsksListPayload
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+    assert.equal(
+      ui.requests.filter((r) => r.method === 'fleet.boardDetail').length,
+      0
+    )
+
+    // autoFollowWorkspace poll transitions sidebar scope from 'all' to 'agent-board' and loads tiers
+    ui.emit(
+      'fleet.updated',
+      makeUiSnapshot({
+        updatedAt: 2000,
+        autoFollowWorkspace: true,
+        focusedBoard: 'agent-board'
+      })
+    )
+    await flushMicrotasks()
+    assert.equal(
+      ui.requests.filter((r) => r.method === 'fleet.boardDetail' && r.input.board === 'agent-board').length,
+      1
+    )
+    assert.ok(ui.doc.root.textContent.includes('AutoFollowed Task v1'))
+
+    const findButton = (label: string): MockElement => {
+      const btn = ui.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === label || el.textContent.includes(label))
+      assert.ok(btn, `Expected button containing "${label}"`)
+      return btn
+    }
+
+    // Clicking Sidebar Refresh while zoomed reloads both snapshot and boardDetail (once, no echo dup)
+    autoFollow = true
+    detailVersion = 2
+    ui.requests.length = 0
+    findButton('↻').click()
+    await flushMicrotasks()
+    assert.deepEqual(
+      ui.requests.map((r) => r.method),
+      ['fleet.boardDetail', 'fleet.refresh']
+    )
+    assert.ok(ui.doc.root.textContent.includes('AutoFollowed Task v2'))
+
+    // Return to All -> Asks tab -> All History, then click Sidebar Refresh
+    autoFollow = false
+    findButton('← All').click()
+    await flushMicrotasks()
+    findButton('Asks').click()
+    await flushMicrotasks()
+    findButton('All History').click()
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Sidebar Ask History v1'))
+
+    asksVersion = 2
+    ui.requests.length = 0
+    findButton('↻').click()
+    await flushMicrotasks()
+    assert.deepEqual(
+      ui.requests.map((r) => r.method),
+      ['fleet.asks', 'fleet.refresh']
+    )
+    assert.ok(ui.doc.root.textContent.includes('Sidebar Ask History v2'))
+  } finally {
+    ui.cleanup()
+  }
 })

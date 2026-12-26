@@ -304,6 +304,16 @@ export function bootFleetApp(surface: SurfaceMode): void {
   let cancelConfirmTimer: ReturnType<typeof setTimeout> | null = null
   let clockTimer: ReturnType<typeof setInterval> | null = null
   let searchSeq = 0
+  let pendingRender = false
+  let manualRefreshCount = 0
+  let manualRefreshSawUpdated = false
+  let lastManualRefreshUpdatedAt = 0
+  const inFlightBoardLoads = new Map<string, Promise<void>>()
+  const boardLoadSeq = new Map<string, number>()
+  const inFlightAsksLoads = new Map<AskFilterStatus, Promise<void>>()
+  const asksLoadSeq = new Map<AskFilterStatus, number>()
+  let inFlightRunsLoad: Promise<void> | null = null
+  let runsLoadSeq = 0
 
   function allKnownBoards(): FleetBoard[] {
     const snap = state.data?.snapshot
@@ -375,9 +385,16 @@ export function bootFleetApp(surface: SurfaceMode): void {
 
   document.addEventListener('focusout', () => {
     setTimeout(() => {
-      if (state.pendingData && !isTypingInField()) {
-        applyIncomingData(state.pendingData)
-        state.pendingData = null
+      if (!isTypingInField()) {
+        if (state.pendingData) {
+          const next = state.pendingData
+          state.pendingData = null
+          pendingRender = false
+          applyIncomingData(next, { refreshActiveDetail: true })
+        } else if (pendingRender) {
+          pendingRender = false
+          render()
+        }
       }
     }, 50)
   })
@@ -392,6 +409,20 @@ export function bootFleetApp(surface: SurfaceMode): void {
     render()
   }
 
+  function isViewingNonOpenAsks(): boolean {
+    if (state.asksFilter === 'open') return false
+    if (state.surface === 'dashboard') return state.scope === 'asks'
+    return STATIC_SCOPES.has(state.scope) && state.scope !== 'search' && state.sidebarTab === 'asks'
+  }
+
+  function renderAfterFetch(silent: boolean): void {
+    if (silent && isTypingInField()) {
+      pendingRender = true
+      return
+    }
+    render()
+  }
+
   async function runAction(key: string, fn: () => Promise<ActionResult>): Promise<void> {
     if (state.busyAction) return
     state.busyAction = key
@@ -400,15 +431,19 @@ export function bootFleetApp(surface: SurfaceMode): void {
       const res = await fn()
       showToast(res.ok ? 'ok' : 'err', res.message)
       if (res.ok && !STATIC_SCOPES.has(state.scope)) {
-        void loadBoardDetail(state.scope)
+        void loadBoardDetail(state.scope, {
+          silent: Boolean(state.boardDetail[state.scope]),
+          force: true
+        })
       }
       if (res.ok && state.activeTaskId) {
         void fetchTaskDetail(state.activeTaskId)
       }
-      const viewingAsks =
-        state.scope === 'asks' || (state.surface === 'sidebar' && state.sidebarTab === 'asks')
-      if (res.ok && viewingAsks && state.asksFilter !== 'open') {
-        void loadAsks(state.asksFilter)
+      if (res.ok && isViewingNonOpenAsks()) {
+        void loadAsks(state.asksFilter, {
+          silent: Boolean(state.asksCache[state.asksFilter]),
+          force: true
+        })
       }
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : String(err))
@@ -418,27 +453,57 @@ export function bootFleetApp(surface: SurfaceMode): void {
     }
   }
 
-  async function loadBoardDetail(board: string): Promise<void> {
-    state.loadingBoard = board
-    render()
-    try {
-      const detail = (await orca.plugin.request('fleet.boardDetail', {
-        board
-      })) as BoardDetailPayload
-      state.boardDetail[board] = detail
-    } catch (err) {
-      state.boardDetail[board] = {
-        board,
-        tasks: [],
-        iceboxTasks: [],
-        recentDone: [],
-        recentDropped: [],
-        error: err instanceof Error ? err.message : String(err)
-      }
-    } finally {
-      if (state.loadingBoard === board) state.loadingBoard = null
+  async function loadBoardDetail(
+    board: string,
+    opts: { silent?: boolean; force?: boolean } = {}
+  ): Promise<void> {
+    const existing = inFlightBoardLoads.get(board)
+    if (existing && !opts.force) return existing
+
+    const seq = (boardLoadSeq.get(board) ?? 0) + 1
+    boardLoadSeq.set(board, seq)
+    const silent = Boolean(opts.silent)
+    if (!silent) {
+      state.loadingBoard = board
       render()
     }
+
+    const task = (async () => {
+      try {
+        const detail = (await orca.plugin.request('fleet.boardDetail', {
+          board
+        })) as BoardDetailPayload
+        if (boardLoadSeq.get(board) !== seq) return
+        const prev = state.boardDetail[board]
+        if (!silent || !detail.error || !prev || prev.error) {
+          state.boardDetail[board] = detail
+        }
+      } catch (err) {
+        if (boardLoadSeq.get(board) !== seq) return
+        const prev = state.boardDetail[board]
+        if (!silent || !prev || prev.error) {
+          state.boardDetail[board] = {
+            board,
+            tasks: [],
+            iceboxTasks: [],
+            recentDone: [],
+            recentDropped: [],
+            error: err instanceof Error ? err.message : String(err)
+          }
+        }
+      } finally {
+        if (inFlightBoardLoads.get(board) === task) {
+          inFlightBoardLoads.delete(board)
+        }
+        if (!silent && state.loadingBoard === board) {
+          state.loadingBoard = null
+        }
+        renderAfterFetch(silent)
+      }
+    })()
+
+    inFlightBoardLoads.set(board, task)
+    return task
   }
 
   async function runGlobalSearch(
@@ -485,50 +550,157 @@ export function bootFleetApp(surface: SurfaceMode): void {
     }
   }
 
-  async function loadAsks(status: AskFilterStatus): Promise<void> {
-    state.asksFilter = status
+  async function loadAsks(
+    status: AskFilterStatus,
+    opts: { silent?: boolean; force?: boolean } = {}
+  ): Promise<void> {
+    const silent = Boolean(opts.silent)
+    if (!silent) {
+      state.asksFilter = status
+    }
     if (status === 'open') {
-      render()
+      if (!silent) render()
       return
     }
-    state.loadingAsks = true
-    render()
-    try {
-      const res = (await orca.plugin.request('fleet.asks', {
-        status,
-        limit: 80
-      })) as AsksListPayload
-      state.asksCache[status] = res
-    } catch (err) {
-      state.asksCache[status] = {
-        status,
-        board: null,
-        asks: [],
-        error: err instanceof Error ? err.message : String(err)
-      }
-    } finally {
-      state.loadingAsks = false
+    const existing = inFlightAsksLoads.get(status)
+    if (existing && !opts.force) return existing
+
+    const seq = (asksLoadSeq.get(status) ?? 0) + 1
+    asksLoadSeq.set(status, seq)
+    if (!silent) {
+      state.loadingAsks = true
       render()
     }
+
+    const task = (async () => {
+      try {
+        const res = (await orca.plugin.request('fleet.asks', {
+          status,
+          limit: 80
+        })) as AsksListPayload
+        if (asksLoadSeq.get(status) !== seq) return
+        const prev = state.asksCache[status]
+        if (!silent || !res.error || !prev || prev.error) {
+          state.asksCache[status] = res
+        }
+      } catch (err) {
+        if (asksLoadSeq.get(status) !== seq) return
+        const prev = state.asksCache[status]
+        if (!silent || !prev || prev.error) {
+          state.asksCache[status] = {
+            status,
+            board: null,
+            asks: [],
+            error: err instanceof Error ? err.message : String(err)
+          }
+        }
+      } finally {
+        if (inFlightAsksLoads.get(status) === task) {
+          inFlightAsksLoads.delete(status)
+        }
+        if (!silent && inFlightAsksLoads.size === 0) {
+          state.loadingAsks = false
+        }
+        renderAfterFetch(silent)
+      }
+    })()
+
+    inFlightAsksLoads.set(status, task)
+    return task
   }
 
-  async function loadRuns(): Promise<void> {
-    state.loadingRuns = true
-    render()
-    try {
-      const res = (await orca.plugin.request('fleet.runs', {
-        limit: 120
-      })) as RunsListPayload
-      state.runsList = res
-    } catch (err) {
-      state.runsList = {
-        runs: [],
-        error: err instanceof Error ? err.message : String(err)
-      }
-    } finally {
-      state.loadingRuns = false
+  async function loadRuns(opts: { silent?: boolean; force?: boolean } = {}): Promise<void> {
+    if (inFlightRunsLoad && !opts.force) return inFlightRunsLoad
+
+    const seq = ++runsLoadSeq
+    const silent = Boolean(opts.silent)
+    if (!silent) {
+      state.loadingRuns = true
       render()
     }
+
+    const task = (async () => {
+      try {
+        const res = (await orca.plugin.request('fleet.runs', {
+          limit: 120
+        })) as RunsListPayload
+        if (runsLoadSeq !== seq) return
+        const prev = state.runsList
+        if (!silent || !res.error || !prev || prev.error) {
+          state.runsList = res
+        }
+      } catch (err) {
+        if (runsLoadSeq !== seq) return
+        const prev = state.runsList
+        if (!silent || !prev || prev.error) {
+          state.runsList = {
+            runs: [],
+            error: err instanceof Error ? err.message : String(err)
+          }
+        }
+      } finally {
+        if (inFlightRunsLoad === task) {
+          inFlightRunsLoad = null
+        }
+        if (!silent) {
+          state.loadingRuns = false
+        }
+        renderAfterFetch(silent)
+      }
+    })()
+
+    inFlightRunsLoad = task
+    return task
+  }
+
+  function refreshActiveDetailView(opts: { silent?: boolean; force?: boolean } = {}): Promise<void> | null {
+    if (!STATIC_SCOPES.has(state.scope)) {
+      return loadBoardDetail(state.scope, {
+        silent: opts.silent ?? Boolean(state.boardDetail[state.scope]),
+        force: opts.force
+      })
+    }
+    if (state.surface === 'dashboard' && state.scope === 'runs') {
+      return loadRuns({
+        silent: opts.silent ?? Boolean(state.runsList),
+        force: opts.force
+      })
+    }
+    if (isViewingNonOpenAsks()) {
+      return loadAsks(state.asksFilter, {
+        silent: opts.silent ?? Boolean(state.asksCache[state.asksFilter]),
+        force: opts.force
+      })
+    }
+    return null
+  }
+
+  async function refreshCurrentView(): Promise<void> {
+    manualRefreshCount += 1
+    if (manualRefreshCount === 1) {
+      manualRefreshSawUpdated = false
+    }
+    const detailPromise = refreshActiveDetailView()
+    const snapshotPromise = (async () => {
+      try {
+        const res = (await orca.plugin.request('fleet.refresh', {})) as FleetStatePayload | undefined
+        if (res && typeof res === 'object' && 'snapshot' in res) {
+          if (!manualRefreshSawUpdated && typeof res.updatedAt === 'number' && res.updatedAt > 0) {
+            lastManualRefreshUpdatedAt = res.updatedAt
+          }
+          if (isTypingInField()) {
+            state.pendingData = res
+          } else if (!state.data || res.updatedAt >= state.data.updatedAt) {
+            applyIncomingData(res, { refreshActiveDetail: false })
+          }
+        }
+      } catch (err) {
+        showToast('err', err instanceof Error ? err.message : String(err))
+      } finally {
+        manualRefreshCount = Math.max(0, manualRefreshCount - 1)
+      }
+    })()
+    await Promise.all(detailPromise ? [snapshotPromise, detailPromise] : [snapshotPromise])
   }
 
   async function fetchRunLogs(runId: string): Promise<void> {
@@ -626,11 +798,11 @@ export function bootFleetApp(surface: SurfaceMode): void {
       else if (nextScope === 'all') state.sidebarTab = 'now'
     }
     if (nextScope === 'runs') {
-      void loadRuns()
+      void loadRuns({ silent: Boolean(state.runsList) })
     } else if (nextScope === 'asks' && state.asksFilter !== 'open') {
-      void loadAsks(state.asksFilter)
+      void loadAsks(state.asksFilter, { silent: Boolean(state.asksCache[state.asksFilter]) })
     } else if (!STATIC_SCOPES.has(nextScope)) {
-      void loadBoardDetail(nextScope)
+      void loadBoardDetail(nextScope, { silent: Boolean(state.boardDetail[nextScope]) })
     }
     render()
   }
@@ -2713,7 +2885,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
             )
           )
         ),
-        el('button', { className: 'btn mono', type: 'button', onClick: () => void loadRuns() }, '↻ Refresh')
+        el('button', { className: 'btn mono', type: 'button', onClick: () => void loadRuns({ silent: Boolean(state.runsList) }) }, '↻ Refresh')
       )
     )
 
@@ -2854,7 +3026,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
             className: 'btn btn-ghost mono',
             type: 'button',
             title: 'Refresh now',
-            onClick: () => void orca.plugin.request('fleet.refresh', {})
+            onClick: () => void refreshCurrentView()
           },
           '↻'
         )
@@ -3343,7 +3515,8 @@ export function bootFleetApp(surface: SurfaceMode): void {
           {
             className: 'btn btn-ghost mono',
             type: 'button',
-            onClick: () => void orca.plugin.request('fleet.refresh', {})
+            title: 'Refresh now',
+            onClick: () => void refreshCurrentView()
           },
           '↻'
         )
@@ -3375,6 +3548,11 @@ export function bootFleetApp(surface: SurfaceMode): void {
                 type: 'button',
                 onClick: () => {
                   state.sidebarTab = 'asks'
+                  if (state.asksFilter !== 'open') {
+                    void loadAsks(state.asksFilter, {
+                      silent: Boolean(state.asksCache[state.asksFilter])
+                    })
+                  }
                   render()
                 }
               },
@@ -3580,6 +3758,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
   }
 
   function render(): void {
+    pendingRender = false
     const activeEl = document.activeElement as HTMLInputElement | null
     const focusIds = new Set([
       'af-board-filter',
@@ -3618,8 +3797,12 @@ export function bootFleetApp(surface: SurfaceMode): void {
     }
   }
 
-  function applyIncomingData(payload: FleetStatePayload): void {
+  function applyIncomingData(
+    payload: FleetStatePayload,
+    opts: { refreshActiveDetail?: boolean } = {}
+  ): void {
     state.data = payload
+    let autoFollowed = false
     if (
       state.data.autoFollowWorkspace &&
       state.data.focusedBoard &&
@@ -3627,8 +3810,20 @@ export function bootFleetApp(surface: SurfaceMode): void {
       state.surface === 'sidebar'
     ) {
       state.scope = state.data.focusedBoard
+      autoFollowed = true
+    }
+    if (autoFollowed) {
+      const hasCached = Boolean(state.boardDetail[state.scope])
+      if (hasCached || inFlightBoardLoads.has(state.scope)) {
+        render()
+      }
+      void loadBoardDetail(state.scope, { silent: hasCached })
+      return
     }
     render()
+    if (opts.refreshActiveDetail) {
+      void refreshActiveDetailView({ silent: true })
+    }
   }
 
   orca.plugin.on('fleet.updated', (payload) => {
@@ -3637,7 +3832,15 @@ export function bootFleetApp(surface: SurfaceMode): void {
       state.pendingData = incoming
       return
     }
-    applyIncomingData(incoming)
+    let fromManualRefresh = false
+    if (manualRefreshCount > 0) {
+      manualRefreshSawUpdated = true
+      fromManualRefresh = true
+    } else if (incoming.updatedAt > 0 && incoming.updatedAt === lastManualRefreshUpdatedAt) {
+      lastManualRefreshUpdatedAt = 0
+      fromManualRefresh = true
+    }
+    applyIncomingData(incoming, { refreshActiveDetail: !fromManualRefresh })
   })
 
   orca.plugin.on('fleet.focusScope', (payload) => {
