@@ -115,6 +115,54 @@ export interface BoardDetailPayload {
   error: string | null
 }
 
+export interface FleetTaskNote {
+  id: number
+  kind: string
+  agent: string
+  at: string
+  text: string
+}
+
+export interface FleetTaskEvidence {
+  kind: string
+  value: string
+  exitCode: number | null
+  at: string
+  agent: string
+}
+
+export interface FleetTaskDetail {
+  id: string
+  board: string
+  title: string
+  body: string | null
+  acceptance: string | null
+  summary: string | null
+  status: string
+  priority: string
+  size: string | null
+  auto: boolean
+  ready: boolean
+  isProposal: boolean
+  ownerHandle: string | null
+  parent: string | null
+  blockers: string[]
+  blocks: string[]
+  children: string[]
+  blockedReason: string | null
+  prUrl: string | null
+  createdAt: string
+  updatedAt: string
+  notes: FleetTaskNote[]
+  evidence: FleetTaskEvidence[]
+}
+
+export interface TaskDetailPayload {
+  taskId: string
+  detail: FleetTaskDetail | null
+  error: string | null
+}
+
 export interface ActionResult {
   ok: boolean
   message: string
@@ -125,6 +173,8 @@ declare module 'orca/host' {
   interface PluginRequests {
     'fleet.snapshot': { input: { force?: boolean }; output: FleetStatePayload }
     'fleet.boardDetail': { input: { board: string }; output: BoardDetailPayload }
+    'fleet.taskDetail': { input: { taskId: string }; output: TaskDetailPayload }
+    'fleet.addNote': { input: { taskId: string; text: string }; output: ActionResult }
     'fleet.refresh': { input: Record<string, never>; output: FleetStatePayload }
     'fleet.surface': {
       input: { taskId: string; askId?: number; device?: string }

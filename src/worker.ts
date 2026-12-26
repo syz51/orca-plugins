@@ -245,6 +245,36 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
       }
     })
 
+    orca.panels.handle('fleet.taskDetail', async ({ taskId }, { signal }) => {
+      if (!taskId || !/^[a-zA-Z0-9_-]+$/.test(taskId)) {
+        return { taskId: taskId ?? '', detail: null, error: 'Invalid task ID' }
+      }
+      try {
+        const detail = await client.fetchTaskDetail(settings.boardBin, taskId, signal)
+        if (!detail) return { taskId, detail: null, error: `Task ${taskId} not found` }
+        return { taskId, detail, error: null }
+      } catch (err) {
+        return {
+          taskId,
+          detail: null,
+          error: err instanceof Error ? err.message : String(err)
+        }
+      }
+    })
+
+    orca.panels.handle('fleet.addNote', async ({ taskId, text }, { signal }) => {
+      const trimmed = text?.trim() ?? ''
+      if (!taskId || !/^[a-zA-Z0-9_-]+$/.test(taskId) || !trimmed) {
+        return { ok: false, message: 'Task ID and note text are required' }
+      }
+      try {
+        await client.runJson(settings.boardBin, ['note', taskId, trimmed], { signal })
+        return { ok: true, message: `Added note to ${taskId}` }
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) }
+      }
+    })
+
     orca.panels.handle('fleet.surface', async ({ taskId, askId, device }, { signal }) => {
       if (!taskId || !/^[a-zA-Z0-9_-]+$/.test(taskId)) {
         return { ok: false, message: 'Invalid task ID' }

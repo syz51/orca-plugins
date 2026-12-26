@@ -6,19 +6,28 @@ import type {
   FleetDevice,
   FleetRun,
   FleetStatePayload,
-  FleetTask
+  FleetTask,
+  FleetTaskDetail,
+  TaskDetailPayload
 } from '../protocol'
 
 type SurfaceMode = 'dashboard' | 'sidebar'
 type SidebarTab = 'active' | 'asks' | 'boards' | 'fleet'
+type LiveTimeKind = 'run' | 'ago' | 'countdown'
 
 interface UiState {
   surface: SurfaceMode
   scope: string // 'all' | 'asks' | 'fleet' | <board-slug>
   sidebarTab: SidebarTab
   data: FleetStatePayload | null
+  pendingData: FleetStatePayload | null
   boardDetail: Record<string, BoardDetailPayload>
   loadingBoard: string | null
+  activeTaskId: string | null
+  taskHistory: string[]
+  taskDetails: Record<string, TaskDetailPayload>
+  loadingTaskId: string | null
+  noteDrafts: Record<string, string>
   busyAction: string | null
   toast: { kind: 'ok' | 'err'; text: string } | null
   openSteerRunId: string | null
@@ -57,30 +66,55 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node
 }
 
-function formatElapsed(iso: string | null): string {
+function formatLiveTime(kind: LiveTimeKind, iso: string | null | undefined, nowMs = Date.now()): string {
   if (!iso) return ''
-  const ms = Date.parse(iso)
-  if (!Number.isFinite(ms)) return ''
-  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000))
-  if (s < 60) return `${s}s`
+  const target = Date.parse(iso)
+  if (!Number.isFinite(target)) return ''
+
+  if (kind === 'countdown') {
+    const s = Math.max(0, Math.floor((target - nowMs) / 1000))
+    if (s < 60) return `${s}s`
+    const m = Math.floor(s / 60)
+    if (m < 60) return `${m}m`
+    const h = Math.floor(m / 60)
+    const remM = m % 60
+    if (h >= 24) return `${Math.floor(h / 24)}d${h % 24}h`
+    return `${h}h${remM > 0 ? `${remM}m` : ''}`
+  }
+
+  const s = Math.max(0, Math.floor((nowMs - target) / 1000))
+  if (kind === 'run') {
+    if (s < 60) return `${s}s`
+    const m = Math.floor(s / 60)
+    if (m < 60) return `${m}m ${s % 60}s`
+    const h = Math.floor(m / 60)
+    if (h < 24) return `${h}h ${m % 60}m`
+    return `${Math.floor(h / 24)}d ${h % 24}h`
+  }
+
+  // 'ago' — low-churn granularity for tasks, asks, notes
+  if (s < 60) return `${s}s ago`
   const m = Math.floor(s / 60)
-  if (m < 60) return `${m}m ${s % 60}s`
+  if (m < 60) return `${m}m ago`
   const h = Math.floor(m / 60)
-  if (h < 24) return `${h}h ${m % 60}m`
-  return `${Math.floor(h / 24)}d ${h % 24}h`
+  if (h < 24) return `${h}h ${m % 60}m ago`
+  return `${Math.floor(h / 24)}d ${h % 24}h ago`
 }
 
-function formatCountdown(iso: string | null | undefined): string {
-  if (!iso) return ''
-  const ms = Date.parse(iso)
-  if (!Number.isFinite(ms)) return ''
-  const s = Math.max(0, Math.floor((ms - Date.now()) / 1000))
-  if (s < 60) return '<1m'
-  const h = Math.floor(s / 3600)
-  const m = Math.floor((s % 3600) / 60)
-  if (h >= 24) return `${Math.floor(h / 24)}d${h % 24}h`
-  if (h > 0) return `${h}h${m > 0 ? `${m}m` : ''}`
-  return `${m}m`
+function liveTimeEl(
+  kind: LiveTimeKind,
+  iso: string | null | undefined,
+  className = 'meta-time mono',
+  prefix = ''
+): HTMLElement {
+  const attrs: Record<string, string | undefined> = { className }
+  if (iso) {
+    attrs['data-live-kind'] = kind
+    attrs['data-live-iso'] = iso
+    if (prefix) attrs['data-live-prefix'] = prefix
+  }
+  const formatted = iso ? formatLiveTime(kind, iso) : ''
+  return el('span', attrs, formatted ? `${prefix}${formatted}` : '')
 }
 
 function shortDevice(name: string): string {
@@ -109,6 +143,13 @@ function prLabel(url: string | null): string | null {
   return m ? `PR #${m[1]}` : 'PR'
 }
 
+function isTypingInField(): boolean {
+  const active = document.activeElement
+  if (!active) return false
+  const tag = active.tagName.toLowerCase()
+  return tag === 'input' || tag === 'textarea'
+}
+
 export function bootFleetApp(surface: SurfaceMode): void {
   const rootEl = document.getElementById('app')
   if (!rootEl) return
@@ -119,8 +160,14 @@ export function bootFleetApp(surface: SurfaceMode): void {
     scope: 'all',
     sidebarTab: 'active',
     data: null,
+    pendingData: null,
     boardDetail: {},
     loadingBoard: null,
+    activeTaskId: null,
+    taskHistory: [],
+    taskDetails: {},
+    loadingTaskId: null,
+    noteDrafts: {},
     busyAction: null,
     toast: null,
     openSteerRunId: null,
@@ -134,6 +181,59 @@ export function bootFleetApp(surface: SurfaceMode): void {
 
   let toastTimer: ReturnType<typeof setTimeout> | null = null
   let cancelConfirmTimer: ReturnType<typeof setTimeout> | null = null
+  let clockTimer: ReturnType<typeof setInterval> | null = null
+
+  function tickLiveTimes(): void {
+    if (document.hidden) return
+    const nowMs = Date.now()
+    document.querySelectorAll<HTMLElement>('[data-live-iso]').forEach((node) => {
+      const iso = node.getAttribute('data-live-iso')
+      const kind = node.getAttribute('data-live-kind') as LiveTimeKind | null
+      if (!iso || !kind) return
+      const prefix = node.getAttribute('data-live-prefix') ?? ''
+      const next = `${prefix}${formatLiveTime(kind, iso, nowMs)}`
+      if (node.textContent !== next) {
+        node.textContent = next
+      }
+    })
+  }
+
+  function startClock(): void {
+    if (clockTimer || document.hidden) return
+    tickLiveTimes()
+    clockTimer = setInterval(tickLiveTimes, 1000)
+  }
+
+  function stopClock(): void {
+    if (clockTimer) {
+      clearInterval(clockTimer)
+      clockTimer = null
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopClock()
+    } else {
+      startClock()
+    }
+  })
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && state.activeTaskId) {
+      closeTaskDetail()
+    }
+  })
+
+  document.addEventListener('focusout', () => {
+    // Apply any deferred snapshot update once the user leaves an input field
+    setTimeout(() => {
+      if (state.pendingData && !isTypingInField()) {
+        applyIncomingData(state.pendingData)
+        state.pendingData = null
+      }
+    }, 50)
+  })
 
   function showToast(kind: 'ok' | 'err', text: string): void {
     state.toast = { kind, text }
@@ -154,6 +254,9 @@ export function bootFleetApp(surface: SurfaceMode): void {
       showToast(res.ok ? 'ok' : 'err', res.message)
       if (res.ok && state.scope !== 'all' && state.scope !== 'asks' && state.scope !== 'fleet') {
         void loadBoardDetail(state.scope)
+      }
+      if (res.ok && state.activeTaskId) {
+        void fetchTaskDetail(state.activeTaskId)
       }
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : String(err))
@@ -184,9 +287,57 @@ export function bootFleetApp(surface: SurfaceMode): void {
     }
   }
 
+  async function fetchTaskDetail(taskId: string): Promise<void> {
+    state.loadingTaskId = taskId
+    render()
+    try {
+      const res = (await orca.plugin.request('fleet.taskDetail', {
+        taskId
+      })) as TaskDetailPayload
+      state.taskDetails[taskId] = res
+    } catch (err) {
+      state.taskDetails[taskId] = {
+        taskId,
+        detail: null,
+        error: err instanceof Error ? err.message : String(err)
+      }
+    } finally {
+      if (state.loadingTaskId === taskId) state.loadingTaskId = null
+      render()
+    }
+  }
+
+  function openTaskDetail(taskId: string): void {
+    if (state.activeTaskId && state.activeTaskId !== taskId) {
+      state.taskHistory.push(state.activeTaskId)
+    }
+    state.activeTaskId = taskId
+    void fetchTaskDetail(taskId)
+    render()
+  }
+
+  function closeTaskDetail(): void {
+    state.activeTaskId = null
+    state.taskHistory = []
+    render()
+  }
+
+  function backTaskDetail(): void {
+    const prev = state.taskHistory.pop()
+    if (prev) {
+      state.activeTaskId = prev
+      if (!state.taskDetails[prev]) void fetchTaskDetail(prev)
+      render()
+    } else {
+      closeTaskDetail()
+    }
+  }
+
   function selectScope(nextScope: string): void {
     state.scope = nextScope
     if (state.surface === 'sidebar') {
+      state.activeTaskId = null
+      state.taskHistory = []
       if (nextScope === 'asks') state.sidebarTab = 'asks'
       else if (nextScope === 'fleet') state.sidebarTab = 'fleet'
       else if (nextScope === 'all') state.sidebarTab = 'active'
@@ -197,18 +348,21 @@ export function bootFleetApp(surface: SurfaceMode): void {
     render()
   }
 
+  function openExternal(url: string): void {
+    if (orca.shell?.openExternal) {
+      void orca.shell.openExternal(url).catch(() => undefined)
+    } else {
+      showToast('err', 'Opening external URLs requires the Orca desktop app')
+    }
+  }
+
   function openWebUrl(pathSuffix = ''): void {
     const base = state.data?.webUrl
     if (!base) {
       showToast('err', 'Board Web URL not detected — set boardWebUrl in plugin settings')
       return
     }
-    const url = `${base}${pathSuffix}`
-    if (orca.shell?.openExternal) {
-      void orca.shell.openExternal(url).catch(() => undefined)
-    } else {
-      showToast('err', 'Opening external URLs requires the Orca desktop app')
-    }
+    openExternal(`${base}${pathSuffix}`)
   }
 
   async function copyText(value: string, label: string): Promise<void> {
@@ -238,12 +392,28 @@ export function bootFleetApp(surface: SurfaceMode): void {
             className: 'btn btn-primary',
             type: 'button',
             disabled: Boolean(state.busyAction),
-            onClick: () =>
+            onClick: (ev) => {
+              ev.stopPropagation()
               void runAction(`surface:${run.taskId}`, () =>
                 orca.plugin.request('fleet.surface', { taskId: run.taskId! }) as Promise<ActionResult>
               )
+            }
           },
           'Surface in Orca'
+        )
+      )
+      actions.appendChild(
+        el(
+          'button',
+          {
+            className: 'btn',
+            type: 'button',
+            onClick: (ev) => {
+              ev.stopPropagation()
+              openTaskDetail(run.taskId!)
+            }
+          },
+          'Details'
         )
       )
     }
@@ -254,7 +424,8 @@ export function bootFleetApp(surface: SurfaceMode): void {
         {
           className: 'btn',
           type: 'button',
-          onClick: () => {
+          onClick: (ev) => {
+            ev.stopPropagation()
             state.openSteerRunId = isSteerOpen ? null : run.id
             render()
           }
@@ -270,7 +441,10 @@ export function bootFleetApp(surface: SurfaceMode): void {
           {
             className: 'btn',
             type: 'button',
-            onClick: () => void copyText(run.taskId!, run.taskId!)
+            onClick: (ev) => {
+              ev.stopPropagation()
+              void copyText(run.taskId!, run.taskId!)
+            }
           },
           'Copy ID'
         )
@@ -284,7 +458,10 @@ export function bootFleetApp(surface: SurfaceMode): void {
           {
             className: 'btn',
             type: 'button',
-            onClick: () => openWebUrl(`/boards/${run.board}/tasks/${run.taskId}`)
+            onClick: (ev) => {
+              ev.stopPropagation()
+              openWebUrl(`/boards/${run.board}/tasks/${run.taskId}`)
+            }
           },
           'Web ↗'
         )
@@ -298,7 +475,8 @@ export function bootFleetApp(surface: SurfaceMode): void {
           className: 'btn btn-danger',
           type: 'button',
           disabled: Boolean(state.busyAction),
-          onClick: () => {
+          onClick: (ev) => {
+            ev.stopPropagation()
             if (!isCancelConfirm) {
               state.confirmCancelRunId = run.id
               if (cancelConfirmTimer) clearTimeout(cancelConfirmTimer)
@@ -335,6 +513,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
       input.addEventListener('input', () => {
         state.steerDrafts[run.id] = input.value
       })
+      input.addEventListener('click', (ev) => ev.stopPropagation())
       const sendSteer = () => {
         const msg = (state.steerDrafts[run.id] ?? '').trim()
         if (!msg) return
@@ -355,7 +534,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
       })
       steerDrawer = el(
         'div',
-        { className: 'drawer' },
+        { className: 'drawer', onClick: (ev) => ev.stopPropagation() },
         el(
           'div',
           { className: 'input-row' },
@@ -376,7 +555,10 @@ export function bootFleetApp(surface: SurfaceMode): void {
 
     return el(
       'div',
-      { className: 'card' },
+      {
+        className: `card${run.taskId ? ' card-clickable' : ''}`,
+        onClick: run.taskId ? () => openTaskDetail(run.taskId!) : undefined
+      },
       el(
         'div',
         { className: 'row-top' },
@@ -386,10 +568,21 @@ export function bootFleetApp(surface: SurfaceMode): void {
           el('span', { className: `tag ${kindClass}` }, run.kind),
           el('span', { className: 'tag tag-muted' }, `${shortDevice(run.device)} · ${run.runner}`),
           run.taskId
-            ? el('span', { className: 'mono card-sub' }, run.taskId)
+            ? el(
+                'button',
+                {
+                  className: 'link-chip',
+                  type: 'button',
+                  onClick: (ev) => {
+                    ev.stopPropagation()
+                    openTaskDetail(run.taskId!)
+                  }
+                },
+                run.taskId
+              )
             : el('span', { className: 'mono card-sub' }, run.id.slice(0, 12))
         ),
-        el('span', { className: 'meta-time mono', 'data-elapsed': run.startedAt ?? '' }, formatElapsed(run.startedAt))
+        liveTimeEl('run', run.startedAt)
       ),
       el('div', { className: 'card-title' }, run.title),
       subParts.length > 0 ? el('div', { className: 'card-sub' }, subParts.join(' · ')) : null,
@@ -398,7 +591,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
     )
   }
 
-  function renderTaskCard(task: FleetTask, showBoard = true): HTMLElement {
+  function renderTaskCard(task: FleetTask): HTMLElement {
     const statusClass =
       task.status === 'review'
         ? 'tag-review'
@@ -412,6 +605,20 @@ export function bootFleetApp(surface: SurfaceMode): void {
     const pr = prLabel(task.prUrl)
 
     const actions = el('div', { className: 'actions' })
+    actions.appendChild(
+      el(
+        'button',
+        {
+          className: 'btn',
+          type: 'button',
+          onClick: (ev) => {
+            ev.stopPropagation()
+            openTaskDetail(task.id)
+          }
+        },
+        'Details'
+      )
+    )
     if (task.status !== 'done') {
       actions.appendChild(
         el(
@@ -420,10 +627,12 @@ export function bootFleetApp(surface: SurfaceMode): void {
             className: 'btn btn-primary',
             type: 'button',
             disabled: Boolean(state.busyAction),
-            onClick: () =>
+            onClick: (ev) => {
+              ev.stopPropagation()
               void runAction(`surface:${task.id}`, () =>
                 orca.plugin.request('fleet.surface', { taskId: task.id }) as Promise<ActionResult>
               )
+            }
           },
           'Surface in Orca'
         )
@@ -435,7 +644,10 @@ export function bootFleetApp(surface: SurfaceMode): void {
         {
           className: 'btn',
           type: 'button',
-          onClick: () => void copyText(task.id, task.id)
+          onClick: (ev) => {
+            ev.stopPropagation()
+            void copyText(task.id, task.id)
+          }
         },
         'Copy ID'
       )
@@ -447,10 +659,9 @@ export function bootFleetApp(surface: SurfaceMode): void {
           {
             className: 'btn',
             type: 'button',
-            onClick: () => {
-              if (orca.shell?.openExternal && task.prUrl) {
-                void orca.shell.openExternal(task.prUrl).catch(() => undefined)
-              }
+            onClick: (ev) => {
+              ev.stopPropagation()
+              if (task.prUrl) openExternal(task.prUrl)
             }
           },
           `${pr ?? 'PR'} ↗`
@@ -463,7 +674,10 @@ export function bootFleetApp(surface: SurfaceMode): void {
           {
             className: 'btn',
             type: 'button',
-            onClick: () => openWebUrl(`/boards/${task.board}/tasks/${task.id}`)
+            onClick: (ev) => {
+              ev.stopPropagation()
+              openWebUrl(`/boards/${task.board}/tasks/${task.id}`)
+            }
           },
           'Web ↗'
         )
@@ -472,7 +686,10 @@ export function bootFleetApp(surface: SurfaceMode): void {
 
     return el(
       'div',
-      { className: 'card' },
+      {
+        className: 'card card-clickable',
+        onClick: () => openTaskDetail(task.id)
+      },
       el(
         'div',
         { className: 'row-top' },
@@ -483,9 +700,9 @@ export function bootFleetApp(surface: SurfaceMode): void {
           el('span', { className: 'tag tag-muted mono' }, `${task.priority}${task.size ? ` · ${task.size}` : ''}`),
           task.auto ? el('span', { className: 'tag tag-ok' }, 'auto') : null,
           pr ? el('span', { className: 'tag tag-ok mono' }, pr) : null,
-          el('span', { className: 'mono card-sub' }, showBoard ? task.id : task.id)
+          el('span', { className: 'mono card-sub' }, task.id)
         ),
-        el('span', { className: 'meta-time mono' }, formatElapsed(task.updatedAt))
+        liveTimeEl('ago', task.updatedAt)
       ),
       el('div', { className: 'card-title' }, task.title),
       task.blockers.length > 0
@@ -584,6 +801,17 @@ export function bootFleetApp(surface: SurfaceMode): void {
           'Surface with Ask'
         )
       )
+      actions.appendChild(
+        el(
+          'button',
+          {
+            className: 'btn',
+            type: 'button',
+            onClick: () => openTaskDetail(ask.task!)
+          },
+          'Task Details'
+        )
+      )
     }
     if (truncated || expanded) {
       actions.appendChild(
@@ -625,9 +853,20 @@ export function bootFleetApp(surface: SurfaceMode): void {
           'div',
           { className: 'badges' },
           el('span', { className: `tag ${kindClass}` }, ask.kind),
-          el('span', { className: 'mono card-sub' }, `#${ask.id} · ${ask.task ?? ask.board}`)
+          el('span', { className: 'mono card-sub' }, `#${ask.id}`),
+          ask.task
+            ? el(
+                'button',
+                {
+                  className: 'link-chip',
+                  type: 'button',
+                  onClick: () => openTaskDetail(ask.task!)
+                },
+                ask.task
+              )
+            : el('span', { className: 'mono card-sub' }, ask.board)
         ),
-        el('span', { className: 'meta-time mono' }, `${formatElapsed(ask.createdAt)} ago`)
+        liveTimeEl('ago', ask.createdAt)
       ),
       el('div', { className: 'ask-q' }, text),
       optList,
@@ -647,6 +886,311 @@ export function bootFleetApp(surface: SurfaceMode): void {
         )
       ),
       actions
+    )
+  }
+
+  function renderTaskDetailContent(taskId: string): HTMLElement {
+    const cached = state.taskDetails[taskId]
+    const isLoading = state.loadingTaskId === taskId && !cached
+
+    const headerLeft = el(
+      'div',
+      { className: 'badges' },
+      state.taskHistory.length > 0 || state.surface === 'sidebar'
+        ? el(
+            'button',
+            { className: 'btn', type: 'button', onClick: backTaskDetail },
+            state.taskHistory.length > 0 ? '← Prev' : '← Back'
+          )
+        : null,
+      el('span', { className: 'mono', style: 'font-weight:650;' }, taskId)
+    )
+
+    const headerRight = el(
+      'div',
+      { className: 'btn-group' },
+      el(
+        'button',
+        { className: 'btn mono', type: 'button', onClick: () => void fetchTaskDetail(taskId) },
+        '↻'
+      ),
+      state.surface === 'dashboard'
+        ? el('button', { className: 'btn', type: 'button', onClick: closeTaskDetail }, '✕')
+        : null
+    )
+
+    const body = el('div', { className: 'detail-body' })
+    if (isLoading) {
+      body.appendChild(el('div', { className: 'empty-state' }, `Loading ${taskId}…`))
+    } else if (cached?.error) {
+      body.appendChild(el('div', { className: 'banner banner-err' }, cached.error))
+    } else if (cached?.detail) {
+      const d: FleetTaskDetail = cached.detail
+      const statusClass =
+        d.status === 'review'
+          ? 'tag-review'
+          : d.status === 'doing'
+            ? 'tag-worker'
+            : d.status === 'blocked'
+              ? 'tag-danger'
+              : d.status === 'done'
+                ? 'tag-ok'
+                : 'tag-info'
+
+      body.appendChild(
+        el(
+          'div',
+          { className: 'badges' },
+          el('span', { className: `tag ${statusClass}` }, d.status),
+          el('span', { className: 'tag tag-muted mono' }, `${d.priority}${d.size ? ` · ${d.size}` : ''}`),
+          d.auto ? el('span', { className: 'tag tag-ok' }, 'auto') : null,
+          d.ready ? el('span', { className: 'tag tag-info' }, 'ready') : null,
+          d.isProposal ? el('span', { className: 'tag tag-warn' }, 'proposal') : null
+        )
+      )
+
+      body.appendChild(el('div', { className: 'detail-title' }, d.title))
+
+      const meta = el(
+        'div',
+        { className: 'detail-meta-grid' },
+        el('span', {}, `Board: ${d.board}`),
+        d.ownerHandle ? el('span', { className: 'mono' }, `Owner: ${d.ownerHandle}`) : null,
+        d.createdAt ? liveTimeEl('ago', d.createdAt, 'mono', 'Created ') : null,
+        d.updatedAt ? liveTimeEl('ago', d.updatedAt, 'mono', 'Updated ') : null
+      )
+      body.appendChild(meta)
+
+      const actionBar = el('div', { className: 'actions' })
+      if (d.status !== 'done') {
+        actionBar.appendChild(
+          el(
+            'button',
+            {
+              className: 'btn btn-primary',
+              type: 'button',
+              disabled: Boolean(state.busyAction),
+              onClick: () =>
+                void runAction(`surface:${d.id}`, () =>
+                  orca.plugin.request('fleet.surface', { taskId: d.id }) as Promise<ActionResult>
+                )
+            },
+            'Surface in Orca'
+          )
+        )
+      }
+      actionBar.appendChild(
+        el('button', { className: 'btn', type: 'button', onClick: () => void copyText(d.id, d.id) }, 'Copy ID')
+      )
+      if (d.prUrl) {
+        actionBar.appendChild(
+          el(
+            'button',
+            { className: 'btn', type: 'button', onClick: () => openExternal(d.prUrl!) },
+            `${prLabel(d.prUrl) ?? 'PR'} ↗`
+          )
+        )
+      }
+      if (state.data?.webUrl) {
+        actionBar.appendChild(
+          el(
+            'button',
+            { className: 'btn', type: 'button', onClick: () => openWebUrl(`/boards/${d.board}/tasks/${d.id}`) },
+            'Open in Web ↗'
+          )
+        )
+      }
+      body.appendChild(actionBar)
+
+      // Relations
+      if (d.parent || d.blockers.length > 0 || d.blocks.length > 0 || d.children.length > 0) {
+        const relStack = el('div', { className: 'col-stack' })
+        if (d.parent) {
+          relStack.appendChild(
+            el(
+              'div',
+              { className: 'detail-rel-row' },
+              el('span', {}, 'Parent:'),
+              el('button', { className: 'link-chip', type: 'button', onClick: () => openTaskDetail(d.parent!) }, d.parent)
+            )
+          )
+        }
+        if (d.blockers.length > 0) {
+          relStack.appendChild(
+            el(
+              'div',
+              { className: 'detail-rel-row' },
+              el('span', {}, 'Blocked by:'),
+              ...d.blockers.map((b) =>
+                el('button', { className: 'link-chip', type: 'button', onClick: () => openTaskDetail(b) }, b)
+              )
+            )
+          )
+        }
+        if (d.blocks.length > 0) {
+          relStack.appendChild(
+            el(
+              'div',
+              { className: 'detail-rel-row' },
+              el('span', {}, 'Blocks:'),
+              ...d.blocks.map((b) =>
+                el('button', { className: 'link-chip', type: 'button', onClick: () => openTaskDetail(b) }, b)
+              )
+            )
+          )
+        }
+        if (d.children.length > 0) {
+          relStack.appendChild(
+            el(
+              'div',
+              { className: 'detail-rel-row' },
+              el('span', {}, `Children (${d.children.length}):`),
+              ...d.children.slice(0, 12).map((c) =>
+                el('button', { className: 'link-chip', type: 'button', onClick: () => openTaskDetail(c) }, c)
+              )
+            )
+          )
+        }
+        body.appendChild(relStack)
+      }
+
+      if (d.blockedReason) {
+        body.appendChild(el('div', { className: 'banner banner-err' }, `Blocked reason: ${d.blockedReason}`))
+      }
+
+      if (d.summary) {
+        body.appendChild(el('div', { className: 'sec-hdr' }, el('span', {}, 'Summary')))
+        body.appendChild(el('div', { className: 'detail-prose' }, d.summary))
+      }
+
+      if (d.body) {
+        body.appendChild(el('div', { className: 'sec-hdr' }, el('span', {}, 'Description')))
+        body.appendChild(el('div', { className: 'detail-prose' }, d.body))
+      }
+
+      if (d.acceptance) {
+        body.appendChild(el('div', { className: 'sec-hdr' }, el('span', {}, 'Acceptance Criteria')))
+        body.appendChild(el('div', { className: 'detail-prose' }, d.acceptance))
+      }
+
+      if (d.evidence.length > 0) {
+        body.appendChild(
+          el('div', { className: 'sec-hdr' }, el('span', {}, 'Evidence'), el('span', { className: 'mono' }, String(d.evidence.length)))
+        )
+        const evList = el('div', { className: 'col-stack' })
+        for (const ev of d.evidence) {
+          const isPr = ev.kind === 'pr' && /^https?:\/\//i.test(ev.value)
+          const badgeClass =
+            ev.kind === 'check'
+              ? ev.exitCode === 0
+                ? 'tag-ok'
+                : 'tag-danger'
+              : ev.kind === 'pr'
+                ? 'tag-review'
+                : 'tag-muted'
+          const badgeText =
+            ev.kind === 'check' && ev.exitCode !== null ? `check · ${ev.exitCode}` : ev.kind
+          const valNode = isPr
+            ? el('button', { className: 'link-chip', type: 'button', onClick: () => openExternal(ev.value) }, `${prLabel(ev.value) ?? ev.value} ↗`)
+            : el('span', { className: 'mono', style: 'word-break:break-all;flex:1;' }, ev.kind === 'commit' ? ev.value.slice(0, 12) : ev.value)
+          evList.appendChild(
+            el(
+              'div',
+              { className: 'ev-row' },
+              el('div', { className: 'badges', style: 'flex:1;' }, el('span', { className: `tag ${badgeClass}` }, badgeText), valNode),
+              liveTimeEl('ago', ev.at)
+            )
+          )
+        }
+        body.appendChild(evList)
+      }
+
+      // Add Note Composer
+      body.appendChild(
+        el('div', { className: 'sec-hdr' }, el('span', {}, 'Notes & Decisions'), el('span', { className: 'mono' }, String(d.notes.length)))
+      )
+      const noteInput = el('input', {
+        className: 'text-input',
+        type: 'text',
+        placeholder: `Add a note to ${d.id} (⌘↵ sends)…`
+      })
+      noteInput.value = state.noteDrafts[d.id] ?? ''
+      noteInput.addEventListener('input', () => {
+        state.noteDrafts[d.id] = noteInput.value
+      })
+      const sendNote = () => {
+        const text = (state.noteDrafts[d.id] ?? '').trim()
+        if (!text) return
+        void runAction(`note:${d.id}`, async () => {
+          const res = (await orca.plugin.request('fleet.addNote', {
+            taskId: d.id,
+            text
+          })) as ActionResult
+          if (res.ok) state.noteDrafts[d.id] = ''
+          return res
+        })
+      }
+      noteInput.addEventListener('keydown', (ev) => {
+        const ke = ev as KeyboardEvent
+        if (ke.key === 'Enter' && (ke.metaKey || ke.ctrlKey)) {
+          ke.preventDefault()
+          sendNote()
+        }
+      })
+      body.appendChild(
+        el(
+          'div',
+          { className: 'input-row' },
+          noteInput,
+          el(
+            'button',
+            { className: 'btn btn-primary', type: 'button', disabled: Boolean(state.busyAction), onClick: sendNote },
+            'Add Note'
+          )
+        )
+      )
+
+      if (d.notes.length === 0) {
+        body.appendChild(el('div', { className: 'empty-state' }, 'No notes recorded yet.'))
+      } else {
+        const noteList = el('div', { className: 'col-stack' })
+        for (const n of d.notes) {
+          const kindClass =
+            n.kind === 'decision' ? 'tag-review' : n.kind === 'finding' ? 'tag-warn' : 'tag-muted'
+          const itemClass =
+            n.kind === 'decision'
+              ? 'note-item note-decision'
+              : n.kind === 'finding'
+                ? 'note-item note-finding'
+                : 'note-item'
+          noteList.appendChild(
+            el(
+              'div',
+              { className: itemClass },
+              el(
+                'div',
+                { className: 'row-top' },
+                el(
+                  'div',
+                  { className: 'badges' },
+                  el('span', { className: `tag ${kindClass}` }, n.kind),
+                  el('span', { className: 'mono card-sub' }, n.agent)
+                ),
+                liveTimeEl('ago', n.at)
+              ),
+              el('div', { className: 'note-text' }, n.text)
+            )
+          )
+        }
+        body.appendChild(noteList)
+      }
+    }
+
+    return el(
+      'div',
+      { className: state.surface === 'dashboard' ? 'detail-drawer' : 'app-root', onClick: (ev) => ev.stopPropagation() },
+      el('div', { className: 'detail-header' }, headerLeft, headerRight),
+      body
     )
   }
 
@@ -678,11 +1222,9 @@ export function bootFleetApp(surface: SurfaceMode): void {
           'div',
           { className: 'stat-top' },
           el('span', {}, '5h Quota'),
-          el(
-            'span',
-            { className: 'stat-val mono' },
-            fhPct !== null ? `${fhPct}% · ${formatCountdown(fh?.resetsAt)}` : '--'
-          )
+          fhPct !== null
+            ? liveTimeEl('countdown', fh?.resetsAt, 'stat-val mono', `${fhPct}% · `)
+            : el('span', { className: 'stat-val mono' }, '--')
         ),
         el(
           'div',
@@ -700,11 +1242,9 @@ export function bootFleetApp(surface: SurfaceMode): void {
           'div',
           { className: 'stat-top' },
           el('span', {}, '7d Rolling'),
-          el(
-            'span',
-            { className: 'stat-val mono' },
-            sdPct !== null ? `${sdPct}% · ${formatCountdown(sd?.resetsAt)}` : '--'
-          )
+          sdPct !== null
+            ? liveTimeEl('countdown', sd?.resetsAt, 'stat-val mono', `${sdPct}% · `)
+            : el('span', { className: 'stat-val mono' }, '--')
         ),
         el(
           'div',
@@ -787,7 +1327,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
       leftCol.appendChild(el('div', { className: 'empty-state' }, `No active runs on ${board.slug}.`))
     } else {
       for (const r of boardRuns) leftCol.appendChild(renderRunCard(r))
-      for (const t of activeTasks) leftCol.appendChild(renderTaskCard(t, false))
+      for (const t of activeTasks) leftCol.appendChild(renderTaskCard(t))
     }
 
     const queueHeader = el(
@@ -816,7 +1356,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
     } else if (readyTasks.length === 0) {
       leftCol.appendChild(el('div', { className: 'empty-state' }, 'No ready tasks match filter.'))
     } else {
-      for (const t of readyTasks.slice(0, 15)) leftCol.appendChild(renderTaskCard(t, false))
+      for (const t of readyTasks.slice(0, 15)) leftCol.appendChild(renderTaskCard(t))
     }
 
     const rightCol = el('div', { className: 'col-stack' })
@@ -841,7 +1381,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
           el('span', { className: 'mono' }, String(blockedTasks.length))
         )
       )
-      for (const t of blockedTasks.slice(0, 10)) rightCol.appendChild(renderTaskCard(t, false))
+      for (const t of blockedTasks.slice(0, 10)) rightCol.appendChild(renderTaskCard(t))
     }
 
     const doneDetails = el(
@@ -857,7 +1397,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
         'div',
         { className: 'col-stack' },
         ...(recentDone.length > 0
-          ? recentDone.map((t) => renderTaskCard(t, false))
+          ? recentDone.map((t) => renderTaskCard(t))
           : [el('div', { className: 'empty-state' }, 'No recent completed tasks loaded.')])
       )
     )
@@ -877,7 +1417,6 @@ export function bootFleetApp(surface: SurfaceMode): void {
     const activeBoardsCount = boards.filter((b) => b.status === 'active').length
     const zoomedBoard = boards.find((b) => b.slug === state.scope) ?? null
 
-    // Left Scope Rail
     const rail = el('aside', { className: 'rail' })
     rail.appendChild(
       el(
@@ -969,7 +1508,6 @@ export function bootFleetApp(surface: SurfaceMode): void {
       )
     }
 
-    // Main Canvas
     const main = el('main', { className: 'main-canvas' })
     main.appendChild(renderTelemetryRibbon())
 
@@ -982,8 +1520,12 @@ export function bootFleetApp(surface: SurfaceMode): void {
       )
     }
 
-    // Scope Header
     const scopeBtns = el('div', { className: 'btn-group' })
+    if (state.data?.updatedAt) {
+      scopeBtns.appendChild(
+        liveTimeEl('ago', new Date(state.data.updatedAt).toISOString(), 'meta-time mono', 'Synced ')
+      )
+    }
     if (state.data?.focusedBoard && state.scope !== state.data.focusedBoard) {
       scopeBtns.appendChild(
         el(
@@ -1075,7 +1617,6 @@ export function bootFleetApp(surface: SurfaceMode): void {
 
     main.appendChild(el('div', { className: 'scope-bar' }, titleEl, scopeBtns))
 
-    // Scope Body
     if (!snap) {
       main.appendChild(el('div', { className: 'empty-state' }, 'Loading live fleet state from board…'))
     } else if (zoomedBoard) {
@@ -1094,7 +1635,6 @@ export function bootFleetApp(surface: SurfaceMode): void {
       )
       main.appendChild(renderDeviceGrid(snap.devices))
     } else {
-      // All Fleet 2-column view
       const leftCol = el('div', { className: 'col-stack' })
       leftCol.appendChild(
         el(
@@ -1140,10 +1680,25 @@ export function bootFleetApp(surface: SurfaceMode): void {
       main.appendChild(el('div', { className: 'cols-2' }, leftCol, rightCol))
     }
 
-    root.replaceChildren(el('div', { className: 'app-root' }, el('div', { className: 'dashboard-layout' }, rail, main)))
+    const overlay = state.activeTaskId
+      ? el(
+          'div',
+          { className: 'detail-overlay', onClick: closeTaskDetail },
+          renderTaskDetailContent(state.activeTaskId)
+        )
+      : null
+
+    root.replaceChildren(
+      el('div', { className: 'app-root' }, el('div', { className: 'dashboard-layout' }, rail, main), overlay)
+    )
   }
 
   function renderSidebar(): void {
+    if (state.activeTaskId) {
+      root.replaceChildren(renderTaskDetailContent(state.activeTaskId))
+      return
+    }
+
     const snap = state.data?.snapshot
     const running = (snap?.runs ?? []).filter((r) => r.state === 'running' || r.state === 'queued')
     const asks = snap?.asks ?? []
@@ -1342,9 +1897,8 @@ export function bootFleetApp(surface: SurfaceMode): void {
     else renderSidebar()
   }
 
-  // Subscribe to worker pushes and theme changes
-  orca.plugin.on('fleet.updated', (payload) => {
-    state.data = payload as FleetStatePayload
+  function applyIncomingData(payload: FleetStatePayload): void {
+    state.data = payload
     if (
       state.data.autoFollowWorkspace &&
       state.data.focusedBoard &&
@@ -1354,6 +1908,15 @@ export function bootFleetApp(surface: SurfaceMode): void {
       state.scope = state.data.focusedBoard
     }
     render()
+  }
+
+  orca.plugin.on('fleet.updated', (payload) => {
+    const incoming = payload as FleetStatePayload
+    if (isTypingInField()) {
+      state.pendingData = incoming
+      return
+    }
+    applyIncomingData(incoming)
   })
 
   orca.plugin.on('fleet.focusScope', (payload) => {
@@ -1363,15 +1926,8 @@ export function bootFleetApp(surface: SurfaceMode): void {
 
   orca.on('theme', () => render())
 
-  // Lightweight elapsed-time text tick without re-rendering inputs
-  setInterval(() => {
-    document.querySelectorAll<HTMLElement>('[data-elapsed]').forEach((node) => {
-      const iso = node.getAttribute('data-elapsed')
-      if (iso) node.textContent = formatElapsed(iso)
-    })
-  }, 5000)
+  startClock()
 
-  // Initial load
   void (async () => {
     if (surface === 'dashboard' && orca.document) {
       try {
@@ -1399,11 +1955,10 @@ export function bootFleetApp(surface: SurfaceMode): void {
     render()
     try {
       const initial = (await orca.plugin.request('fleet.snapshot', {})) as FleetStatePayload
-      state.data = initial
+      applyIncomingData(initial)
       if (state.scope !== 'all' && state.scope !== 'asks' && state.scope !== 'fleet') {
         void loadBoardDetail(state.scope)
       }
-      render()
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : String(err))
     }
