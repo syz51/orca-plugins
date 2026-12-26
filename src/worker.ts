@@ -1,13 +1,15 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   BoardClient,
   computeStatusBar,
+  detectBoardDevice,
   detectBoardWebUrl,
   expandHome,
   hasBoardUserToken,
+  isSurfaceConflictError,
   matchBoardForWorkspace,
   type CliRunner
 } from './board-cli'
@@ -35,8 +37,203 @@ interface PluginSettings {
 
 const RUN_ID_RE = /^[a-zA-Z0-9:._-]+$/
 const BOARD_SLUG_RE = /^[a-zA-Z0-9_-]+$/
+const DEVICE_NAME_RE = /^[a-zA-Z0-9._-]+$/
 const BOARD_ORDER_STORAGE_KEY = 'boardOrder'
 const MAX_BOARD_ORDER_ITEMS = 500
+const SURFACE_CLI_TIMEOUT_MS = 85000
+const DEFAULT_FOCUS_RETRY_DELAYS_MS = [250, 500]
+
+interface WorkspaceLike {
+  id: string
+  kind: string
+  name: string
+  project?: string | null
+  path: string
+  branch: string | null
+  hostId: string | null
+  status?: {
+    state: string
+    unread: boolean
+    terminalCount: number
+    lastActivityAt: number | null
+  }
+}
+
+function isLocalHostId(hostId: string | null): boolean {
+  return hostId === 'local' || hostId === null
+}
+
+function isHomeWorkspaceEntry(w: Pick<WorkspaceLike, 'name' | 'project' | 'path'>): boolean {
+  return (
+    w.path.endsWith('/orca/projects/Home') ||
+    w.name === 'Home' ||
+    w.name === 'My Workspace' ||
+    w.project === 'Home'
+  )
+}
+
+export function normalizeFsPath(inputPath: string): string {
+  let resolved = inputPath.trim().replace(/\/+$/, '') || '/'
+  try {
+    if (existsSync(resolved)) {
+      resolved = realpathSync(resolved).replace(/\/+$/, '') || '/'
+    }
+  } catch {
+    // Fall back to lexical normalization when the path does not exist locally.
+  }
+  return resolved.replace(/^\/private(\/(?:var|tmp)(?:\/|$))/, '$1')
+}
+
+function matchesTaskBranch(branch: string | null | undefined, taskId: string): boolean {
+  if (!branch) return false
+  const b = branch.trim().toLowerCase()
+  const id = taskId.toLowerCase()
+  if (!b) return false
+  return (
+    b === id ||
+    b.startsWith(`${id}-`) ||
+    b === `task/${id}` ||
+    b.startsWith(`task/${id}-`) ||
+    b === `surface/${id}` ||
+    b.startsWith(`surface/${id}-`) ||
+    b.endsWith(`/${id}`) ||
+    b.includes(`/${id}-`)
+  )
+}
+
+function matchesTaskName(name: string | null | undefined, taskId: string): boolean {
+  if (!name) return false
+  const n = name.trim().toLowerCase()
+  const id = taskId.toLowerCase()
+  if (!n) return false
+  return (
+    n === id ||
+    n.startsWith(`${id} `) ||
+    n.startsWith(`${id}—`) ||
+    n.startsWith(`${id}-`) ||
+    n.startsWith(`${id}:`) ||
+    n.startsWith(`${id}/`) ||
+    n === `task-${id}` ||
+    n.startsWith(`task-${id}-`) ||
+    n === `surface-${id}` ||
+    n.startsWith(`surface-${id}-`) ||
+    matchesTaskBranch(n, taskId)
+  )
+}
+
+function matchesTaskWorktreeBase(worktreePath: string | null | undefined, taskId: string): boolean {
+  if (!worktreePath) return false
+  const base = basename(worktreePath.replace(/\/+$/, '')).toLowerCase()
+  const id = taskId.toLowerCase()
+  if (!base) return false
+  return (
+    base === id ||
+    base.startsWith(`${id}-`) ||
+    base === `task-${id}` ||
+    base.startsWith(`task-${id}-`) ||
+    base === `surface-${id}` ||
+    base.startsWith(`surface-${id}-`)
+  )
+}
+
+function isActiveWorkspaceStatus(w: WorkspaceLike): boolean {
+  const st = w.status?.state
+  return st === 'working' || st === 'permission' || st === 'active' || (w.status?.terminalCount ?? 0) > 0
+}
+
+function rankWorkspaceMatch<T extends WorkspaceLike>(a: T, b: T, taskId: string): number {
+  const aActive = isActiveWorkspaceStatus(a) ? 1 : 0
+  const bActive = isActiveWorkspaceStatus(b) ? 1 : 0
+  if (aActive !== bActive) return bActive - aActive
+
+  const aLast = a.status?.lastActivityAt ?? 0
+  const bLast = b.status?.lastActivityAt ?? 0
+  if (aLast !== bLast) return bLast - aLast
+
+  const aWt = a.kind === 'worktree' ? 1 : 0
+  const bWt = b.kind === 'worktree' ? 1 : 0
+  if (aWt !== bWt) return bWt - aWt
+
+  const aBranch = matchesTaskBranch(a.branch, taskId) ? 1 : 0
+  const bBranch = matchesTaskBranch(b.branch, taskId) ? 1 : 0
+  if (aBranch !== bBranch) return bBranch - aBranch
+
+  const aKey = (a.branch ?? a.name ?? '').toLowerCase()
+  const bKey = (b.branch ?? b.name ?? '').toLowerCase()
+  return bKey.localeCompare(aKey)
+}
+
+export function findWorkspaceForTask<T extends WorkspaceLike>(
+  workspaces: readonly T[],
+  taskId: string,
+  hints: {
+    worktreePath?: string | null
+    branch?: string | null
+    knownCwds?: readonly string[]
+  } = {}
+): T | undefined {
+  const local = workspaces.filter((w) => isLocalHostId(w.hostId))
+  if (local.length === 0) return undefined
+
+  if (hints.worktreePath) {
+    const targetPath = normalizeFsPath(hints.worktreePath)
+    const exactPath = local.find((w) => normalizeFsPath(w.path) === targetPath)
+    if (exactPath) return exactPath
+  }
+
+  if (hints.branch) {
+    const targetBranch = hints.branch.trim().toLowerCase()
+    if (targetBranch) {
+      const exactBranch = local.find(
+        (w) => (w.branch ?? '').trim().toLowerCase() === targetBranch
+      )
+      if (exactBranch) return exactBranch
+    }
+  }
+
+  if (hints.knownCwds && hints.knownCwds.length > 0) {
+    const cwdSet = new Set(hints.knownCwds.filter(Boolean).map((p) => normalizeFsPath(p)))
+    const cwdMatches = local.filter((w) => {
+      if (isHomeWorkspaceEntry(w)) return false
+      if (!cwdSet.has(normalizeFsPath(w.path))) return false
+      const br = (w.branch ?? '').trim().toLowerCase()
+      if (w.kind === 'worktree' && (br === 'main' || br === 'master')) return false
+      return true
+    })
+    if (cwdMatches.length > 0) {
+      return [...cwdMatches].sort((a, b) => rankWorkspaceMatch(a, b, taskId))[0]
+    }
+  }
+
+  const tokenMatches = local.filter(
+    (w) =>
+      !isHomeWorkspaceEntry(w) &&
+      (matchesTaskBranch(w.branch, taskId) ||
+        matchesTaskName(w.name, taskId) ||
+        matchesTaskWorktreeBase(w.path, taskId))
+  )
+  if (tokenMatches.length === 0) return undefined
+  return [...tokenMatches].sort((a, b) => rankWorkspaceMatch(a, b, taskId))[0]
+}
+
+function waitMs(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve()
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 function sanitizeStoredBoardOrder(raw: unknown): string[] {
   if (!Array.isArray(raw)) return []
@@ -82,11 +279,18 @@ const TOGGLE_DEBOUNCE_MS = 350
 let activeStop: (() => void) | null = null
 
 export function createWorker(
-  opts: { runner?: CliRunner; home?: string; disableTimer?: boolean; now?: () => number } = {}
+  opts: {
+    runner?: CliRunner
+    home?: string
+    disableTimer?: boolean
+    now?: () => number
+    focusRetryDelaysMs?: number[]
+  } = {}
 ) {
   return function activateWorker(orca: OrcaWorkerApi): void {
     const home = opts.home ?? homedir()
     const now = opts.now ?? Date.now
+    const focusRetryDelaysMs = opts.focusRetryDelaysMs ?? DEFAULT_FOCUS_RETRY_DELAYS_MS
     const client = new BoardClient(opts.runner, home)
 
     let settings: PluginSettings = { ...DEFAULT_SETTINGS }
@@ -167,16 +371,9 @@ export function createWorker(
     >(
       workspaces: readonly T[]
     ): T | undefined => {
-      const isLocal = (hostId: string | null) => hostId === 'local' || hostId === null
       return (
-        workspaces.find(
-          (w) =>
-            isLocal(w.hostId) &&
-            (w.path.endsWith('/orca/projects/Home') ||
-              w.name === 'Home' ||
-              w.name === 'My Workspace' ||
-              w.project === 'Home')
-        ) ?? workspaces.find((w) => isLocal(w.hostId) && w.kind === 'folder')
+        workspaces.find((w) => isLocalHostId(w.hostId) && isHomeWorkspaceEntry(w)) ??
+        workspaces.find((w) => isLocalHostId(w.hostId) && w.kind === 'folder')
       )
     }
 
@@ -528,30 +725,180 @@ export function createWorker(
       }
     })
 
+    const collectTaskCwds = (
+      runs: typeof snapshot.runs,
+      taskId: string,
+      localDevice: string | null,
+      interactiveOnly: boolean
+    ): string[] => {
+      const cwds: string[] = []
+      for (const run of runs) {
+        if (run.taskId !== taskId || !run.cwd) continue
+        if (localDevice && run.device && run.device !== localDevice) continue
+        if (interactiveOnly) {
+          const isInteractive =
+            run.origin === 'interactive' ||
+            run.runner === 'orca' ||
+            Boolean(run.attachHint && run.attachHint.toLowerCase().includes('orca'))
+          if (!isInteractive) continue
+        }
+        if (!cwds.includes(run.cwd)) cwds.push(run.cwd)
+      }
+      return cwds
+    }
+
+    const tryFocusWorkspaceForTask = async (
+      taskId: string,
+      hints: {
+        worktreePath?: string | null
+        branch?: string | null
+        knownCwds?: readonly string[]
+      },
+      retryDelays: readonly number[],
+      signal?: AbortSignal
+    ): Promise<WorkspaceLike | null> => {
+      const attempts = [0, ...retryDelays]
+      for (let i = 0; i < attempts.length; i += 1) {
+        if (attempts[i] > 0) {
+          await waitMs(attempts[i], signal)
+          if (signal?.aborted) return null
+        }
+        const wsList = await orca.host
+          .call('workspace.list')
+          .catch(() => ({ workspaces: [], truncated: false }))
+        const match = findWorkspaceForTask(wsList.workspaces, taskId, hints)
+        if (!match) continue
+        try {
+          await orca.host.call('workspace.open', { workspaceId: match.id })
+          return match
+        } catch (openErr) {
+          orca.log(
+            `workspace.open failed for ${match.id}: ${openErr instanceof Error ? openErr.message : String(openErr)}`
+          )
+          return null
+        }
+      }
+      return null
+    }
+
     orca.panels.handle('fleet.surface', async ({ taskId, askId, device }, { signal }) => {
       if (!taskId || !/^[a-zA-Z0-9_-]+$/.test(taskId)) {
         return { ok: false, message: 'Invalid task ID' }
       }
+      const explicitDevice = typeof device === 'string' ? device.trim() : ''
+      if (explicitDevice && !DEVICE_NAME_RE.test(explicitDevice)) {
+        return { ok: false, message: 'Invalid device name' }
+      }
+
+      const localDevice = detectBoardDevice(home)
+      const targetDevice = explicitDevice || localDevice
+      const targetingLocal =
+        !explicitDevice || (localDevice !== null && explicitDevice === localDevice)
+
+      if (targetingLocal) {
+        const knownCwds = collectTaskCwds(snapshot.runs, taskId, localDevice, true)
+        const existing = await tryFocusWorkspaceForTask(taskId, { knownCwds }, [], signal)
+        if (existing) {
+          return {
+            ok: true,
+            message: `Opened existing chat for ${taskId}`,
+            detail: {
+              reused: true,
+              focused: true,
+              workspaceId: existing.id,
+              worktree: existing.path,
+              branch: existing.branch
+            }
+          }
+        }
+      }
+
       const args = ['task', 'surface', taskId]
       if (typeof askId === 'number' && Number.isInteger(askId) && askId > 0) {
         args.push('--ask-id', String(askId))
       }
-      if (device && /^[a-zA-Z0-9._-]+$/.test(device)) {
-        args.push('--device', device)
+      if (targetDevice) {
+        args.push('--device', targetDevice)
       }
       try {
         const out = (await client.runJson(settings.boardBin, args, {
-          timeoutMs: 30000,
+          timeoutMs: SURFACE_CLI_TIMEOUT_MS,
           signal
         })) as Record<string, unknown> | null
         void refresh()
+
+        const hostKind = typeof out?.host_kind === 'string' ? out.host_kind : 'Orca'
+        const surfacedDevice = typeof out?.device === 'string' ? out.device : targetDevice
+        const shouldFocusLocal =
+          targetingLocal && (!surfacedDevice || !localDevice || surfacedDevice === localDevice)
+
+        if (shouldFocusLocal) {
+          const worktreePath =
+            typeof out?.worktree === 'string'
+              ? out.worktree
+              : typeof out?.cwd === 'string'
+                ? out.cwd
+                : null
+          const branch = typeof out?.branch === 'string' ? out.branch : null
+          const retries = worktreePath || branch ? focusRetryDelaysMs : []
+          const focused = await tryFocusWorkspaceForTask(
+            taskId,
+            { worktreePath, branch },
+            retries,
+            signal
+          )
+          if (focused) {
+            return {
+              ok: true,
+              message: `Opened ${taskId} in ${hostKind}`,
+              detail: {
+                ...(out ?? {}),
+                workspaceId: focused.id,
+                focused: true
+              }
+            }
+          }
+        }
+
         return {
           ok: true,
-          message: `Surfaced ${taskId} in ${typeof out?.host_kind === 'string' ? out.host_kind : 'Orca'}`,
-          detail: out ?? undefined
+          message:
+            !shouldFocusLocal && surfacedDevice
+              ? `Surfaced ${taskId} on ${surfacedDevice} (${hostKind})`
+              : `Surfaced ${taskId} in ${hostKind}`,
+          detail: out ? { ...out, focused: false } : undefined
         }
       } catch (err) {
-        return { ok: false, message: err instanceof Error ? err.message : String(err) }
+        const errMsg = err instanceof Error ? err.message : String(err)
+        const conflictDeviceMatch = errMsg.match(
+          /\b(?:in|to)\s+interactive\s+session\s+[^\n]+?\bon\s+([a-zA-Z0-9._-]+)\b/i
+        )
+        const conflictOnOtherDevice = Boolean(
+          conflictDeviceMatch && localDevice && conflictDeviceMatch[1] !== localDevice
+        )
+        if (targetingLocal && !conflictOnOtherDevice && isSurfaceConflictError(err)) {
+          const freshRuns = await client
+            .fetchRuns(settings.boardBin, { taskId, limit: 10 }, signal)
+            .catch(() => snapshot.runs)
+          const knownCwds = collectTaskCwds(freshRuns, taskId, localDevice, false)
+          const existing = await tryFocusWorkspaceForTask(taskId, { knownCwds }, [], signal)
+          if (existing) {
+            void refresh()
+            return {
+              ok: true,
+              message: `Opened existing chat for ${taskId}`,
+              detail: {
+                reused: true,
+                conflictRecovered: true,
+                focused: true,
+                workspaceId: existing.id,
+                worktree: existing.path,
+                branch: existing.branch
+              }
+            }
+          }
+        }
+        return { ok: false, message: errMsg }
       }
     })
 

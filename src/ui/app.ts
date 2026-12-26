@@ -40,6 +40,9 @@ type SearchTierFilter = 'all' | 'open' | 'proposals' | 'icebox' | 'active' | 'cl
 type LiveTimeKind = 'run' | 'ago' | 'countdown'
 
 const STATIC_SCOPES = new Set(['all', 'asks', 'runs', 'fleet', 'search'])
+const SURFACE_REQUEST_TIMEOUT_MS = 90000
+const TOAST_OK_MS = 3500
+const TOAST_ERR_MS = 12000
 
 interface UiState {
   surface: SurfaceMode
@@ -639,19 +642,64 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     if (activeDrag) endBoardDrag()
   })
 
+  function dismissToast(): void {
+    if (toastTimer) {
+      clearTimeout(toastTimer)
+      toastTimer = null
+    }
+    if (!state.toast) return
+    state.toast = null
+    render()
+  }
+
   function showToast(kind: 'ok' | 'err', text: string): void {
     state.toast = { kind, text }
     if (toastTimer) clearTimeout(toastTimer)
     toastTimer = setTimeout(() => {
       if (disposed) return
+      toastTimer = null
       state.toast = null
       if (activeDrag) {
         pendingRender = true
         return
       }
       render()
-    }, 3500)
+    }, kind === 'err' ? TOAST_ERR_MS : TOAST_OK_MS)
     render()
+  }
+
+  function renderToastBanner(): HTMLElement | null {
+    if (!state.toast) return null
+    const isErr = state.toast.kind === 'err'
+    return el(
+      'div',
+      {
+        className: `banner ${isErr ? 'banner-err' : 'banner-ok'}`,
+        role: isErr ? 'alert' : 'status'
+      },
+      el('span', { className: 'banner-text' }, state.toast.text),
+      el(
+        'button',
+        {
+          className: 'banner-dismiss',
+          type: 'button',
+          'aria-label': 'Dismiss notification',
+          title: 'Dismiss',
+          onClick: () => dismissToast()
+        },
+        '×'
+      )
+    )
+  }
+
+  function requestSurface(input: {
+    taskId: string
+    askId?: number
+    device?: string
+  }): Promise<ActionResult> {
+    return orca.plugin.request('fleet.surface', input, {
+      timeoutMs: SURFACE_REQUEST_TIMEOUT_MS
+    }) as Promise<ActionResult>
   }
 
   function isViewingNonOpenAsks(): boolean {
@@ -1199,7 +1247,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
             onClick: (ev) => {
               ev.stopPropagation()
               void runAction(`surface:${run.taskId}`, () =>
-                orca.plugin.request('fleet.surface', { taskId: run.taskId! }) as Promise<ActionResult>
+                requestSurface({ taskId: run.taskId! })
               )
             }
           },
@@ -1313,9 +1361,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
           disabled: Boolean(state.busyAction),
           onClick: (ev) => {
             ev.stopPropagation()
-            void runAction(`surface:${task.id}`, () =>
-              orca.plugin.request('fleet.surface', { taskId: task.id }) as Promise<ActionResult>
-            )
+            void runAction(`surface:${task.id}`, () => requestSurface({ taskId: task.id }))
           }
         },
         'Open Chat'
@@ -1614,10 +1660,10 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
               disabled: Boolean(state.busyAction),
               onClick: () =>
                 void runAction(`surface-ask:${ask.id}`, () =>
-                  orca.plugin.request('fleet.surface', {
+                  requestSurface({
                     taskId: ask.task!,
                     askId: ask.id
-                  }) as Promise<ActionResult>
+                  })
                 )
             },
             'Open Chat'
@@ -2079,6 +2125,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     )
 
     const body = el('div', { className: 'detail-body' })
+    const toastInDrawer = renderToastBanner()
+    if (toastInDrawer) body.appendChild(toastInDrawer)
 
     if (liveRun) {
       const role = humanRunRole(liveRun.kind)
@@ -2200,9 +2248,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
               type: 'button',
               disabled: Boolean(state.busyAction),
               onClick: () =>
-                void runAction(`surface:${d.id}`, () =>
-                  orca.plugin.request('fleet.surface', { taskId: d.id }) as Promise<ActionResult>
-                )
+                void runAction(`surface:${d.id}`, () => requestSurface({ taskId: d.id }))
             },
             'Open Chat in Orca'
           )
@@ -3622,10 +3668,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     if (state.data?.error) {
       canvas.appendChild(el('div', { className: 'banner banner-err' }, state.data.error))
     }
-    if (state.toast) {
-      canvas.appendChild(
-        el('div', { className: `banner ${state.toast.kind === 'ok' ? 'banner-ok' : 'banner-err'}` }, state.toast.text)
-      )
+    if (!state.activeTaskId) {
+      const toastNode = renderToastBanner()
+      if (toastNode) canvas.appendChild(toastNode)
     }
 
     if (!snap) {
@@ -3887,10 +3932,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     if (state.data?.error) {
       body.appendChild(el('div', { className: 'banner banner-err' }, state.data.error))
     }
-    if (state.toast) {
-      body.appendChild(
-        el('div', { className: `banner ${state.toast.kind === 'ok' ? 'banner-ok' : 'banner-err'}` }, state.toast.text)
-      )
+    if (!state.activeTaskId) {
+      const toastNode = renderToastBanner()
+      if (toastNode) body.appendChild(toastNode)
     }
 
     if (!snap) {

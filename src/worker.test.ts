@@ -6,8 +6,12 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import {
   BoardClient,
   computeStatusBar,
+  defaultCliRunner,
+  detectBoardDevice,
   detectBoardWebUrl,
+  extractCliErrorMessage,
   formatCountdown,
+  isSurfaceConflictError,
   matchBoardForWorkspace,
   parseAsks,
   parseBoards,
@@ -43,13 +47,13 @@ import {
   taskTierBadge
 } from './ui/present'
 import { bootFleetApp } from './ui/app'
-import { createWorker } from './worker'
+import { createWorker, findWorkspaceForTask } from './worker'
 
 function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
   runner: CliRunner
-  calls: { bin: string; args: string[]; boardHome?: string }[]
+  calls: { bin: string; args: string[]; boardHome?: string; timeoutMs: number }[]
 } {
-  const calls: { bin: string; args: string[]; boardHome?: string }[] = []
+  const calls: { bin: string; args: string[]; boardHome?: string; timeoutMs: number }[] = []
   const defaults: Record<string, unknown> = {
     runs: [
       {
@@ -230,7 +234,7 @@ function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
   }
 
   const runner: CliRunner = async (bin, args, options) => {
-    calls.push({ bin, args, boardHome: options.env.BOARD_HOME })
+    calls.push({ bin, args, boardHome: options.env.BOARD_HOME, timeoutMs: options.timeoutMs })
     const cmd = args[0]
     const payload = cmd in overrides ? overrides[cmd] : defaults[cmd]
     if (payload instanceof Error) throw payload
@@ -1252,11 +1256,19 @@ async function flushMicrotasks(ticks = 6): Promise<void> {
 
 function mountUiHarness(
   surface: 'dashboard' | 'sidebar',
-  onRequest: (method: string, input: Record<string, unknown>) => Promise<unknown> | unknown
+  onRequest: (
+    method: string,
+    input: Record<string, unknown>,
+    options?: { timeoutMs?: number }
+  ) => Promise<unknown> | unknown
 ) {
   const doc = new MockDocument()
   const pluginListeners = new Map<string, ((payload: unknown) => void)[]>()
-  const requests: { method: string; input: Record<string, unknown> }[] = []
+  const requests: {
+    method: string
+    input: Record<string, unknown>
+    options?: { timeoutMs?: number }
+  }[] = []
 
   const g = globalThis as Record<string, unknown>
   const prevDoc = g.document
@@ -1265,9 +1277,13 @@ function mountUiHarness(
   g.document = doc
   g.orca = {
     plugin: {
-      request: async (method: string, input: Record<string, unknown> = {}) => {
-        requests.push({ method, input })
-        return onRequest(method, input)
+      request: async (
+        method: string,
+        input: Record<string, unknown> = {},
+        options?: { timeoutMs?: number }
+      ) => {
+        requests.push({ method, input, options })
+        return onRequest(method, input, options)
       },
       on: (event: string, fn: (payload: unknown) => void) => {
         const list = pluginListeners.get(event) ?? []
@@ -2303,6 +2319,660 @@ test('overlapping failed boardOrder saves revert to last confirmed order, ignore
       ['gamma', 'alpha', 'beta']
     )
   } finally {
+    ui.cleanup()
+  }
+})
+
+
+test('detectBoardDevice reads top-level device from primary config.toml and falls back to ~/.config/board/config.toml', () => {
+  const tmpPrimary = mkdtempSync(join(tmpdir(), 'af-dev-primary-'))
+  const tmpFallback = mkdtempSync(join(tmpdir(), 'af-dev-fallback-'))
+  const tmpNestedOnly = mkdtempSync(join(tmpdir(), 'af-dev-nested-'))
+  try {
+    mkdirSync(join(tmpPrimary, '.local', 'share', 'agent-board'), { recursive: true })
+    writeFileSync(
+      join(tmpPrimary, '.local', 'share', 'agent-board', 'config.toml'),
+      [
+        '# top comment',
+        'server = "https://board.example.test"',
+        'device = "yizhemacbook-pro" # inline comment',
+        '[interactive_host]',
+        'device = "ignored-nested-device"'
+      ].join('\n'),
+      'utf8'
+    )
+    assert.equal(detectBoardDevice(tmpPrimary), 'yizhemacbook-pro')
+
+    mkdirSync(join(tmpFallback, '.config', 'board'), { recursive: true })
+    writeFileSync(
+      join(tmpFallback, '.config', 'board', 'config.toml'),
+      "device = 'sunmacbook-air'\n",
+      'utf8'
+    )
+    assert.equal(detectBoardDevice(tmpFallback), 'sunmacbook-air')
+
+    // Primary without top-level device falls back to ~/.config/board/config.toml
+    mkdirSync(join(tmpNestedOnly, '.local', 'share', 'agent-board'), { recursive: true })
+    writeFileSync(
+      join(tmpNestedOnly, '.local', 'share', 'agent-board', 'config.toml'),
+      '[section]\ndevice = "not-top-level"\n',
+      'utf8'
+    )
+    assert.equal(detectBoardDevice(tmpNestedOnly), null)
+    mkdirSync(join(tmpNestedOnly, '.config', 'board'), { recursive: true })
+    writeFileSync(
+      join(tmpNestedOnly, '.config', 'board', 'config.toml'),
+      'device = "fallback-host"\n',
+      'utf8'
+    )
+    assert.equal(detectBoardDevice(tmpNestedOnly), 'fallback-host')
+  } finally {
+    rmSync(tmpPrimary, { recursive: true, force: true })
+    rmSync(tmpFallback, { recursive: true, force: true })
+    rmSync(tmpNestedOnly, { recursive: true, force: true })
+  }
+})
+
+test('extractCliErrorMessage and defaultCliRunner extract clean stderr, timeout, and conflict signals', async () => {
+  const errWithStderr = Object.assign(
+    new Error(
+      'Command failed: /Users/demo/.cargo/bin/board task surface ab-99 --json\nboard: forbidden: approver tokens may only call approved-change endpoints\n'
+    ),
+    {
+      stderr:
+        'board: forbidden: approver tokens may only call approved-change endpoints\n'
+    }
+  )
+  assert.equal(
+    extractCliErrorMessage(errWithStderr, 85000),
+    'forbidden: approver tokens may only call approved-change endpoints'
+  )
+
+  const errWithBuffer = Object.assign(new Error('Command failed: board'), {
+    stderr: Buffer.from(
+      'board: version_conflict: ab-10 is already actively surfaced in interactive session orca:1 (orca) on pro\nnext: open the existing session\n'
+    )
+  })
+  const conflictText = extractCliErrorMessage(errWithBuffer, 85000)
+  assert.equal(
+    conflictText,
+    'version_conflict: ab-10 is already actively surfaced in interactive session orca:1 (orca) on pro\nnext: open the existing session'
+  )
+  assert.equal(isSurfaceConflictError(new Error(conflictText)), true)
+  assert.equal(isSurfaceConflictError(new Error('not_found: task ab-10 does not exist')), false)
+
+  const errTimedOut = Object.assign(new Error('Command failed: board'), {
+    killed: true,
+    signal: 'SIGTERM',
+    stderr: ''
+  })
+  assert.equal(extractCliErrorMessage(errTimedOut, 85000), 'Command timed out after 85s')
+
+  const errAborted = Object.assign(new Error('The operation was aborted'), {
+    name: 'AbortError'
+  })
+  assert.equal(extractCliErrorMessage(errAborted, 85000, true), 'Request cancelled')
+
+  // Live defaultCliRunner test with /bin/sh writing to stderr
+  let caught: Error | null = null
+  try {
+    await defaultCliRunner(
+      '/bin/sh',
+      ['-c', 'printf "board: not_found: task demo-1 does not exist\\n" >&2; exit 1'],
+      { env: process.env, timeoutMs: 5000 }
+    )
+  } catch (err) {
+    caught = err as Error
+  }
+  assert.ok(caught)
+  assert.equal(caught.message, 'not_found: task demo-1 does not exist')
+  assert.ok(!caught.message.includes('Command failed:'))
+})
+
+test('findWorkspaceForTask matches paths, branches, and tokens safely without prefix false positives', () => {
+  const workspaces = [
+    {
+      id: 'ws-home',
+      kind: 'folder',
+      name: 'Home',
+      project: 'Home',
+      path: '/Users/demo/orca/projects/Home',
+      branch: null,
+      hostId: 'local'
+    },
+    {
+      id: 'ws-main',
+      kind: 'worktree',
+      name: 'main',
+      project: 'orca-plugins',
+      path: '/Users/demo/Developer/orca-plugins',
+      branch: 'main',
+      hostId: 'local'
+    },
+    {
+      id: 'ws-remote',
+      kind: 'worktree',
+      name: 'orca-plugins-11',
+      project: 'orca-plugins',
+      path: '/Users/remote/orca/worktrees/orca-plugins/task-orca-plugins-11',
+      branch: 'task/orca-plugins-11',
+      hostId: 'ssh:sunmacbook-air'
+    },
+    {
+      id: 'ws-110',
+      kind: 'worktree',
+      name: 'orca-plugins-110',
+      project: 'orca-plugins',
+      path: '/Users/demo/orca/worktrees/orca-plugins/task-orca-plugins-110',
+      branch: 'task/orca-plugins-110',
+      hostId: 'local'
+    },
+    {
+      id: 'ws-other-board',
+      kind: 'worktree',
+      name: 'my-orca-plugins-11',
+      project: 'my-orca-plugins',
+      path: '/Users/demo/orca/worktrees/my-orca-plugins/task-my-orca-plugins-11',
+      branch: 'task/my-orca-plugins-11',
+      hostId: 'local'
+    },
+    {
+      id: 'ws-11-old',
+      kind: 'worktree',
+      name: 'task/orca-plugins-11',
+      project: 'orca-plugins',
+      path: '/Users/demo/orca/worktrees/orca-plugins/task-orca-plugins-11',
+      branch: 'task/orca-plugins-11',
+      hostId: 'local'
+    },
+    {
+      id: 'ws-11-new',
+      kind: 'worktree',
+      name: 'orca-plugins-11 — Fix Open Chat',
+      project: 'orca-plugins',
+      path: '/private/var/tmp/orca/worktrees/orca-plugins/task-orca-plugins-11-20261226',
+      branch: 'task/orca-plugins-11-20261226',
+      hostId: 'local'
+    }
+  ]
+
+  // Must not match ws-remote, ws-110, or ws-other-board; prefers newer timestamped branch
+  assert.equal(findWorkspaceForTask(workspaces, 'orca-plugins-11')?.id, 'ws-11-new')
+  // Exact worktreePath overrides with /var vs /private/var normalization
+  assert.equal(
+    findWorkspaceForTask(workspaces, 'orca-plugins-11', {
+      worktreePath: '/var/tmp/orca/worktrees/orca-plugins/task-orca-plugins-11-20261226/'
+    })?.id,
+    'ws-11-new'
+  )
+  assert.equal(
+    findWorkspaceForTask(workspaces, 'orca-plugins-11', {
+      worktreePath: '/Users/demo/orca/worktrees/orca-plugins/task-orca-plugins-11'
+    })?.id,
+    'ws-11-old'
+  )
+  // Does not match non-existent task against ws-110 or ws-other-board
+  assert.equal(findWorkspaceForTask(workspaces, 'orca-plugins-1'), undefined)
+  // knownCwds ignores shared main worktree
+  assert.equal(
+    findWorkspaceForTask(workspaces, 'orca-plugins-99', {
+      knownCwds: ['/Users/demo/Developer/orca-plugins']
+    }),
+    undefined
+  )
+})
+
+test('fleet.surface passes default --device from config.toml, preserves overrides, uses 85s timeout, and focuses returned worktree', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-surface-'))
+  mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
+  writeFileSync(
+    join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
+    'server = "https://board.example.test"\ndevice = "yizhemacbook-pro"\n',
+    'utf8'
+  )
+
+  try {
+    let listCallsAfterSurface = 0
+    const workspaces: {
+      id: string
+      kind: 'worktree' | 'folder'
+      name: string
+      project: string
+      path: string
+      branch: string | null
+      hostId: string | null
+    }[] = [
+      {
+        id: 'ws-main',
+        kind: 'worktree',
+        name: 'main',
+        project: 'orca-plugins',
+        path: '/Users/demo/Developer/orca-plugins',
+        branch: 'main',
+        hostId: 'local'
+      }
+    ]
+    const opened: string[] = []
+    let surfaceRan = false
+
+    const { runner, calls } = makeMockCli({
+      task: {
+        task: 'orca-plugins-11',
+        device: 'yizhemacbook-pro',
+        host_kind: 'orca',
+        session_id: 'orca:sess-11',
+        worktree: '/Users/demo/orca/worktrees/orca-plugins/task-orca-plugins-11',
+        branch: 'task/orca-plugins-11'
+      }
+    })
+    const wrappedRunner: CliRunner = async (bin, args, options) => {
+      if (args[0] === 'task' && args[1] === 'surface') {
+        surfaceRan = true
+      }
+      return runner(bin, args, options)
+    }
+
+    const host = mockHost({
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': () => {
+          // Simulate Orca registering the new worktree on the retry poll after surface returns
+          if (surfaceRan) {
+            listCallsAfterSurface += 1
+            if (listCallsAfterSurface >= 2 && !workspaces.some((w) => w.id === 'ws-surfaced-11')) {
+              workspaces.push({
+                id: 'ws-surfaced-11',
+                kind: 'worktree',
+                name: 'task/orca-plugins-11',
+                project: 'orca-plugins',
+                path: '/Users/demo/orca/worktrees/orca-plugins/task-orca-plugins-11',
+                branch: 'task/orca-plugins-11',
+                hostId: 'local'
+              })
+            }
+          }
+          return { workspaces: [...workspaces], truncated: false }
+        },
+        'workspace.open': (params: { workspaceId: string }) => {
+          opened.push(params.workspaceId)
+          return { opened: true }
+        },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const worker = await mountWorker(
+      {
+        default: createWorker({
+          runner: wrappedRunner,
+          home: tmp,
+          disableTimer: true,
+          focusRetryDelaysMs: [1, 1]
+        })
+      },
+      { host }
+    )
+
+    // 1. Default --device from config.toml, 85s timeout, focuses new worktree via workspace.open
+    const res = (await worker.request('fleet.surface', {
+      taskId: 'orca-plugins-11'
+    })) as ActionResult
+    assert.equal(res.ok, true)
+    assert.deepEqual(opened, ['ws-surfaced-11'])
+    assert.equal(res.detail?.workspaceId, 'ws-surfaced-11')
+    assert.equal(res.detail?.focused, true)
+
+    const surfCall = calls.find((c) => c.args[0] === 'task' && c.args[1] === 'surface')
+    assert.ok(surfCall)
+    assert.deepEqual(surfCall.args, [
+      'task',
+      'surface',
+      'orca-plugins-11',
+      '--device',
+      'yizhemacbook-pro',
+      '--json'
+    ])
+    assert.equal(surfCall.timeoutMs, 85000)
+
+    // 2. Calling Open Chat again when ws-surfaced-11 already exists focuses it WITHOUT re-calling CLI
+    const callsBeforeReuse = calls.length
+    const reuseRes = (await worker.request('fleet.surface', {
+      taskId: 'orca-plugins-11'
+    })) as ActionResult
+    assert.equal(reuseRes.ok, true)
+    assert.equal(reuseRes.detail?.reused, true)
+    assert.equal(reuseRes.detail?.workspaceId, 'ws-surfaced-11')
+    assert.deepEqual(opened, ['ws-surfaced-11', 'ws-surfaced-11'])
+    assert.equal(
+      calls.slice(callsBeforeReuse).filter((c) => c.args[0] === 'task').length,
+      0
+    )
+
+    // 3. Explicit remote device override bypasses local workspace reuse and passes --device sunmacbook-air
+    const remoteRes = (await worker.request('fleet.surface', {
+      taskId: 'orca-plugins-11',
+      device: 'sunmacbook-air'
+    })) as ActionResult
+    assert.equal(remoteRes.ok, true)
+    const remoteCall = calls
+      .filter((c) => c.args[0] === 'task' && c.args[1] === 'surface')
+      .pop()
+    assert.deepEqual(remoteCall?.args, [
+      'task',
+      'surface',
+      'orca-plugins-11',
+      '--device',
+      'sunmacbook-air',
+      '--json'
+    ])
+    // Did not open local ws-surfaced-11 for a remote device request
+    assert.deepEqual(opened, ['ws-surfaced-11', 'ws-surfaced-11'])
+
+    // 4. Invalid device override is rejected without calling CLI
+    const invalidDevRes = (await worker.request('fleet.surface', {
+      taskId: 'orca-plugins-11',
+      device: 'bad device!'
+    })) as ActionResult
+    assert.equal(invalidDevRes.ok, false)
+    assert.equal(invalidDevRes.message, 'Invalid device name')
+
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('fleet.surface recovers from 409 already-surfaced conflict locally and reports remote conflict cleanly', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-surface-409-'))
+  mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
+  writeFileSync(
+    join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
+    'device = "yizhemacbook-pro"\n',
+    'utf8'
+  )
+
+  try {
+    let conflictMode: 'local' | 'remote' = 'local'
+    const opened: string[] = []
+    let workspaces: {
+      id: string
+      kind: 'worktree' | 'folder'
+      name: string
+      project: string
+      path: string
+      branch: string | null
+      hostId: string | null
+    }[] = [
+      {
+        id: 'ws-custom',
+        kind: 'worktree',
+        name: 'custom-worktree',
+        project: 'orca-plugins',
+        path: '/Users/demo/orca/worktrees/orca-plugins/custom-chat',
+        branch: 'feat/custom-branch',
+        hostId: 'local'
+      }
+    ]
+
+    const runner: CliRunner = async (_bin, args) => {
+      if (args[0] === 'task' && args[1] === 'surface') {
+        if (conflictMode === 'local') {
+          throw new Error(
+            'version_conflict: orca-plugins-22 is already actively surfaced in interactive session orca:99 (orca) on yizhemacbook-pro\nnext: open the existing session'
+          )
+        }
+        throw new Error(
+          'version_conflict: orca-plugins-22 is already actively surfaced in interactive session orca:88 (orca) on sunmacbook-air\nnext: open the existing session'
+        )
+      }
+      if (args[0] === 'runs' && args.includes('--task')) {
+        return {
+          stdout: JSON.stringify([
+            {
+              id: 'run-int-22',
+              board: 'orca-plugins',
+              task_id: 'orca-plugins-22',
+              title: 'orca-plugins-22',
+              kind: 'worker',
+              origin: 'interactive',
+              runner: 'orca',
+              device: 'yizhemacbook-pro',
+              state: 'running',
+              cwd: '/Users/demo/orca/worktrees/orca-plugins/custom-chat'
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    const host = mockHost({
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': () => ({ workspaces, truncated: false }),
+        'workspace.open': (params: { workspaceId: string }) => {
+          opened.push(params.workspaceId)
+          return { opened: true }
+        },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const worker = await mountWorker(
+      {
+        default: createWorker({
+          runner,
+          home: tmp,
+          disableTimer: true,
+          focusRetryDelaysMs: []
+        })
+      },
+      { host }
+    )
+
+    // 1. Local 409 conflict: pre-check misses custom-named workspace, 409 recovery fetches task runs cwd and focuses ws-custom
+    const recovered = (await worker.request('fleet.surface', {
+      taskId: 'orca-plugins-22'
+    })) as ActionResult
+    assert.equal(recovered.ok, true)
+    assert.equal(recovered.detail?.reused, true)
+    assert.equal(recovered.detail?.conflictRecovered, true)
+    assert.equal(recovered.detail?.workspaceId, 'ws-custom')
+    assert.deepEqual(opened, ['ws-custom'])
+
+    // 2. Remote 409 conflict (on sunmacbook-air): does NOT falsely focus local ws-custom; returns clean error
+    conflictMode = 'remote'
+    const remoteConflict = (await worker.request('fleet.surface', {
+      taskId: 'orca-plugins-22'
+    })) as ActionResult
+    assert.equal(remoteConflict.ok, false)
+    assert.ok(remoteConflict.message.includes('on sunmacbook-air'))
+    assert.deepEqual(opened, ['ws-custom'])
+
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('UI passes 90s timeoutMs on fleet.surface callers and renders readable dismissible error toasts (>3.5s)', async () => {
+  const snapshotWithAllCallers = makeUiSnapshot({
+    snapshot: {
+      ...makeUiSnapshot().snapshot,
+      activeTasks: [
+        {
+          id: 'agent-board-2',
+          board: 'agent-board',
+          title: 'Waiting task',
+          status: 'review',
+          priority: 'p1',
+          size: 's',
+          auto: true,
+          ready: false,
+          isProposal: false,
+          expedited: false,
+          rank: null,
+          reportCount: 0,
+          notBefore: null,
+          cooledAt: null,
+          parent: null,
+          ownerHandle: null,
+          blockers: [],
+          blockedReason: null,
+          prUrl: null,
+          snippet: null,
+          createdAt: '2026-12-26T10:00:00Z',
+          updatedAt: '2026-12-26T12:00:00Z'
+        }
+      ],
+      asks: [
+        {
+          id: 404,
+          board: 'agent-board',
+          task: 'agent-board-3',
+          kind: 'decision',
+          status: 'open',
+          question: 'Pick a path',
+          options: ['A'],
+          agent: 'antigravity:1',
+          createdAt: '2026-12-26T11:00:00Z',
+          answer: null,
+          answeredAt: null,
+          answeredVia: null
+        }
+      ]
+    }
+  })
+
+  const scheduledDelays: number[] = []
+  const origSetTimeout = globalThis.setTimeout
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (typeof ms === 'number') scheduledDelays.push(ms)
+    return origSetTimeout(fn, ms, ...args)
+  }) as typeof setTimeout
+
+  let nextSurfaceResult: ActionResult = {
+    ok: false,
+    message: 'forbidden: approver tokens may only call approved-change endpoints'
+  }
+
+  const ui = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return snapshotWithAllCallers
+    if (method === 'fleet.surface') return nextSurfaceResult
+    if (method === 'fleet.taskDetail') {
+      return {
+        taskId: String(input.taskId),
+        detail: {
+          id: String(input.taskId),
+          board: 'agent-board',
+          title: 'Detail task',
+          body: null,
+          acceptance: null,
+          summary: null,
+          status: 'doing',
+          priority: 'p1',
+          size: 'm',
+          auto: true,
+          ready: false,
+          isProposal: false,
+          expedited: false,
+          rank: null,
+          reportCount: 0,
+          notBefore: null,
+          cooledAt: null,
+          origin: null,
+          ownerHandle: null,
+          parent: null,
+          blockers: [],
+          blocks: [],
+          children: [],
+          blockedReason: null,
+          prUrl: null,
+          createdAt: '2026-12-26T10:00:00Z',
+          updatedAt: '2026-12-26T12:00:00Z',
+          notes: [],
+          evidence: []
+        },
+        error: null
+      } satisfies TaskDetailPayload
+    }
+    if (method === 'fleet.runs') return { runs: [], error: null } satisfies RunsListPayload
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    // Click all 3 main-view "Open Chat" buttons (live run card, waiting card, ask card)
+    const openChatBtns = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Open Chat')
+    assert.equal(openChatBtns.length, 3)
+
+    // 1. Live run card -> error toast stays > 3.5s (12000ms) and has a dismiss button
+    scheduledDelays.length = 0
+    openChatBtns[0].click()
+    await flushMicrotasks()
+
+    assert.ok(
+      ui.doc.root.textContent.includes(
+        'forbidden: approver tokens may only call approved-change endpoints'
+      )
+    )
+    assert.ok(scheduledDelays.includes(12000), `Expected 12000ms error toast, got ${scheduledDelays}`)
+
+    const dismissBtn = ui.doc.root.findAll(
+      (el) => el.tagName === 'BUTTON' && el.className.includes('banner-dismiss')
+    )[0]
+    assert.ok(dismissBtn, 'Expected dismiss button on error toast')
+    dismissBtn.click()
+    assert.ok(
+      !ui.doc.root.textContent.includes(
+        'forbidden: approver tokens may only call approved-change endpoints'
+      )
+    )
+
+    // 2. Waiting card & Ask card -> succeed with 3500ms ok toast
+    nextSurfaceResult = { ok: true, message: 'Opened chat' }
+    scheduledDelays.length = 0
+    ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Open Chat')[1]
+      .click()
+    await flushMicrotasks()
+    assert.ok(scheduledDelays.includes(3500), `Expected 3500ms ok toast, got ${scheduledDelays}`)
+
+    ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Open Chat')[2]
+      .click()
+    await flushMicrotasks()
+
+    // 3. Task detail drawer -> "Open Chat in Orca" passes timeoutMs: 90000 and shows error toast inside drawer
+    const taskDetailBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Task Details')[0]
+    assert.ok(taskDetailBtn)
+    taskDetailBtn.click()
+    await flushMicrotasks()
+
+    nextSurfaceResult = { ok: false, message: 'surface error inside drawer' }
+    const drawerSurfaceBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Open Chat in Orca')[0]
+    assert.ok(drawerSurfaceBtn)
+    drawerSurfaceBtn.click()
+    await flushMicrotasks()
+
+    const drawer = ui.doc.root.querySelector('.detail-drawer')
+    assert.ok(drawer)
+    assert.ok(drawer.textContent.includes('surface error inside drawer'))
+
+    const surfaceReqs = ui.requests.filter((r) => r.method === 'fleet.surface')
+    assert.equal(surfaceReqs.length, 4)
+    for (const req of surfaceReqs) {
+      assert.equal(req.options?.timeoutMs, 90000)
+    }
+  } finally {
+    globalThis.setTimeout = origSetTimeout
     ui.cleanup()
   }
 })
