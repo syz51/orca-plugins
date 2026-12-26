@@ -13,6 +13,7 @@ import type {
   FleetTaskDetail,
   FleetUsage
 } from './protocol'
+import { isLiveRunState } from './ui/present'
 
 const execFileAsync = promisify(execFile)
 
@@ -393,7 +394,7 @@ export function computeStatusBar(
     }
   }
 
-  const running = snapshot.runs.filter((r) => r.state === 'running' || r.state === 'queued')
+  const running = snapshot.runs.filter((r) => isLiveRunState(r.state))
   const openAsks = snapshot.asks.length
   const parts: string[] = []
   if (running.length > 0) parts.push(`${running.length} active`)
