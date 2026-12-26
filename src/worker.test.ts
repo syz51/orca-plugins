@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import {
+  BoardClient,
   computeStatusBar,
   detectBoardWebUrl,
   formatCountdown,
@@ -986,4 +987,150 @@ test('dashboard CSS locks viewport shell, fixed left rail width, and stable scro
   assert.ok(cols2, '.cols-2 rule should exist')
   assert.ok(hasDecl(cols2.body, 'grid-template-columns', 'minmax(0, 1.25fr) minmax(0, 0.95fr)'))
   assert.ok(hasDecl(cols2.body, 'min-width', '0'))
+})
+
+test('BoardClient.runJson places --json and option flags before -- for positional args', async () => {
+  const seen: string[][] = []
+  const client = new BoardClient(async (_bin, args) => {
+    seen.push(args)
+    return { stdout: '{"ok":true}', stderr: '' }
+  })
+
+  await client.runJson('/usr/local/bin/board', ['boards'])
+  await client.runJson('/usr/local/bin/board', ['note'], {
+    positionalArgs: ['orca-plugins-3', '-hello']
+  })
+  await client.runJson('/usr/local/bin/board', ['cancel', '--reason=- test'], {
+    positionalArgs: ['run-999']
+  })
+  await client.runJson('/usr/local/bin/board', ['answer', '--', '274', '- option B'])
+  await client.runJson('/usr/local/bin/board', ['steer', '--json', '--', 'run-999', '- check logs'])
+
+  assert.deepEqual(seen, [
+    ['boards', '--json'],
+    ['note', '--json', '--', 'orca-plugins-3', '-hello'],
+    ['cancel', '--reason=- test', '--json', '--', 'run-999'],
+    ['answer', '--json', '--', '274', '- option B'],
+    ['steer', '--json', '--', 'run-999', '- check logs']
+  ])
+})
+
+test('worker separates CLI flags from leading-hyphen user text and validates runId in steer and cancel', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-flags-'))
+  mkdirSync(join(tmp, '.local', 'share', 'agent-board-user'), { recursive: true })
+  writeFileSync(join(tmp, '.local', 'share', 'agent-board-user', 'token'), 'demo-token\n', 'utf8')
+
+  try {
+    const { runner, calls } = makeMockCli()
+    const host = mockHost({
+      settings: {
+        boardBin: '/usr/local/bin/board',
+        boardUserHome: '~/.local/share/agent-board-user'
+      },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const worker = await mountWorker(
+      { default: createWorker({ runner, home: tmp, disableTimer: true }) },
+      { host }
+    )
+
+    const noteRes = (await worker.request('fleet.addNote', {
+      taskId: 'agent-board-1078',
+      text: '  -hello world  '
+    })) as ActionResult
+    assert.equal(noteRes.ok, true)
+
+    const steerRes = (await worker.request('fleet.steer', {
+      runId: 'run:abc_1.2-3',
+      message: '- check logs'
+    })) as ActionResult
+    assert.equal(steerRes.ok, true)
+
+    const cancelWithReason = (await worker.request('fleet.cancel', {
+      runId: 'run:abc_1.2-3',
+      reason: ' - stop now '
+    })) as ActionResult
+    assert.equal(cancelWithReason.ok, true)
+
+    const cancelHelpReason = (await worker.request('fleet.cancel', {
+      runId: 'run-abc123',
+      reason: '--help'
+    })) as ActionResult
+    assert.equal(cancelHelpReason.ok, true)
+
+    const cancelNoReason = (await worker.request('fleet.cancel', {
+      runId: 'run-abc123',
+      reason: '   '
+    })) as ActionResult
+    assert.equal(cancelNoReason.ok, true)
+
+    const answerRes = (await worker.request('fleet.answerAsk', {
+      askId: 274,
+      answer: '- Use option B'
+    })) as ActionResult
+    assert.equal(answerRes.ok, true)
+
+    const noteCall = calls.find((c) => c.args[0] === 'note')
+    assert.deepEqual(noteCall?.args, ['note', '--json', '--', 'agent-board-1078', '-hello world'])
+
+    const steerCall = calls.find((c) => c.args[0] === 'steer')
+    assert.deepEqual(steerCall?.args, ['steer', '--json', '--', 'run:abc_1.2-3', '- check logs'])
+
+    const cancelCalls = calls.filter((c) => c.args[0] === 'cancel')
+    assert.deepEqual(
+      cancelCalls.map((c) => c.args),
+      [
+        ['cancel', '--reason=- stop now', '--json', '--', 'run:abc_1.2-3'],
+        ['cancel', '--reason=--help', '--json', '--', 'run-abc123'],
+        ['cancel', '--json', '--', 'run-abc123']
+      ]
+    )
+
+    const answerCall = calls.find((c) => c.args[0] === 'answer')
+    assert.deepEqual(answerCall?.args, ['answer', '--json', '--', '274', '- Use option B'])
+    assert.equal(answerCall?.boardHome, join(tmp, '.local', 'share', 'agent-board-user'))
+
+    const callsBeforeInvalid = calls.length
+    for (const badRunId of ['run bad', '../escape', 'run;rm', '   ', 'run\nid']) {
+      const badSteer = (await worker.request('fleet.steer', {
+        runId: badRunId,
+        message: 'Check logs'
+      })) as ActionResult
+      assert.equal(badSteer.ok, false)
+      assert.equal(badSteer.message, 'Invalid run ID')
+
+      const badCancel = (await worker.request('fleet.cancel', {
+        runId: badRunId,
+        reason: 'Stop'
+      })) as ActionResult
+      assert.equal(badCancel.ok, false)
+      assert.equal(badCancel.message, 'Invalid run ID')
+    }
+
+    const emptySteer = (await worker.request('fleet.steer', {
+      runId: '',
+      message: 'Check logs'
+    })) as ActionResult
+    assert.equal(emptySteer.ok, false)
+
+    const emptyCancel = (await worker.request('fleet.cancel', {
+      runId: ''
+    })) as ActionResult
+    assert.equal(emptyCancel.ok, false)
+
+    assert.equal(
+      calls.slice(callsBeforeInvalid).filter((c) => c.args[0] === 'steer' || c.args[0] === 'cancel')
+        .length,
+      0
+    )
+
+    await worker.deactivate()
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
 })

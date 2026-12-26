@@ -33,6 +33,8 @@ interface PluginSettings {
   autoFollowWorkspace: boolean
 }
 
+const RUN_ID_RE = /^[a-zA-Z0-9:._-]+$/
+
 const DEFAULT_SETTINGS: PluginSettings = {
   boardBin: '~/.cargo/bin/board',
   boardUserHome: '~/.local/share/agent-board-user',
@@ -333,7 +335,7 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
     })
 
     orca.panels.handle('fleet.runLogs', async ({ runId, limit }, { signal }) => {
-      if (!runId || !/^[a-zA-Z0-9:._-]+$/.test(runId)) {
+      if (!runId || !RUN_ID_RE.test(runId)) {
         return { runId: runId ?? '', events: [], error: 'Invalid run ID' }
       }
       try {
@@ -371,7 +373,10 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
         return { ok: false, message: 'Task ID and note text are required' }
       }
       try {
-        await client.runJson(settings.boardBin, ['note', taskId, trimmed], { signal })
+        await client.runJson(settings.boardBin, ['note'], {
+          positionalArgs: [taskId, trimmed],
+          signal
+        })
         return { ok: true, message: `Added note to ${taskId}` }
       } catch (err) {
         return { ok: false, message: err instanceof Error ? err.message : String(err) }
@@ -408,8 +413,10 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
     orca.panels.handle('fleet.steer', async ({ runId, message }, { signal }) => {
       const trimmed = message?.trim() ?? ''
       if (!runId || !trimmed) return { ok: false, message: 'Run ID and message are required' }
+      if (!RUN_ID_RE.test(runId)) return { ok: false, message: 'Invalid run ID' }
       try {
-        const out = (await client.runJson(settings.boardBin, ['steer', runId, trimmed], {
+        const out = (await client.runJson(settings.boardBin, ['steer'], {
+          positionalArgs: [runId, trimmed],
           signal
         })) as Record<string, unknown> | null
         void refresh()
@@ -421,13 +428,15 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
 
     orca.panels.handle('fleet.cancel', async ({ runId, reason }, { signal }) => {
       if (!runId) return { ok: false, message: 'Run ID is required' }
-      const args = ['cancel', runId]
-      if (reason && reason.trim()) args.push('--reason', reason.trim())
+      if (!RUN_ID_RE.test(runId)) return { ok: false, message: 'Invalid run ID' }
+      const args = ['cancel']
+      const trimmedReason = reason?.trim()
+      if (trimmedReason) args.push(`--reason=${trimmedReason}`)
       try {
-        const out = (await client.runJson(settings.boardBin, args, { signal })) as Record<
-          string,
-          unknown
-        > | null
+        const out = (await client.runJson(settings.boardBin, args, {
+          positionalArgs: [runId],
+          signal
+        })) as Record<string, unknown> | null
         void refresh()
         return { ok: true, message: `Cancelled ${runId}`, detail: out ?? undefined }
       } catch (err) {
@@ -443,8 +452,9 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
       const userHome = expandHome(settings.boardUserHome, home)
       const useUserHome = hasBoardUserToken(settings.boardUserHome, home) ? userHome : undefined
       try {
-        const out = (await client.runJson(settings.boardBin, ['answer', String(askId), trimmed], {
+        const out = (await client.runJson(settings.boardBin, ['answer'], {
           boardHome: useUserHome,
+          positionalArgs: [String(askId), trimmed],
           signal
         })) as Record<string, unknown> | null
         await refresh()
