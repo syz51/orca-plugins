@@ -2,7 +2,11 @@
 
 Zero-fork Orca v2 plugin providing a live **Agent Board** fleet cockpit inside stock Orca:
 
-- **Full-window main tab (`.fleet` custom editor + tab bar `+` → *Agent Fleet Dashboard*):** Left board rail (click any board to zoom in), top 5h/7d quota + fleet devices ribbon, and 2-column live canvas for running workers/judges, ongoing tasks, open asks with inline replies, ready queue, blocked tasks, and recent shipped PRs.
+- **Full-window main tab (`.fleet` custom editor + tab bar `+` → *Agent Fleet Dashboard*):**
+  - Left board rail (`All Fleet`, `Needs You` with Open/Answered/All history, `Search All`, `Runs & Logs`, `Quota & Fleet` with active file leases, active/paused boards, and `board-feedback` inbox).
+  - Full 5-tier per-board operator tabs matching `agent-board` (**Up Next** Top-20 dispatch frontier, **Proposals** & manual queue, **Backlog** ready >20 + waiting on blockers/scheduled `not_before`, **Icebox** cooled tasks, and **Closed** shipped + dropped) with priority/text/deep-search filtering and collapsible board goal/config.
+  - Fleet-wide quick search (top bar + `/` shortcut) searching titles, bodies, acceptance criteria, notes, done/dropped, and Icebox with matched snippets and instant task-ID jump.
+  - Structured **Run Log Drawer** (`board logs`), enriched **Task Detail Drawer** (relations, runs, evidence, notes), and inline ask replies / steer / cancel / surface controls.
 - **Compact right-sidebar panel (`whenHidden: "keep"`):** Narrow single-column companion beside active chats with `This repo` workspace focus and a `⤢ Full` button to jump to the main dashboard tab.
 - **Bottom status bar:** Live `fleet` (`N active · M asks`, adaptive tone) and `quota` (`X% wk · Yh`) pills.
 - **Zero fork / zero hooks:** Local `trusted-worker` calls `~/.cargo/bin/board --json` directly (reusing existing local board auth), registers no `contributes.hooks` and no `replaces` overrides.

@@ -1,5 +1,7 @@
 import type { FleetRun, FleetTask } from '../protocol'
 
+export const UP_NEXT_FRONTIER_SIZE = 20
+
 export interface LiveWorkItem {
   run: FleetRun
   task: FleetTask | null
@@ -21,6 +23,30 @@ export interface PartitionedFleetWork {
   recentRuns: FleetRun[]
 }
 
+export interface BoardTiers {
+  doing: FleetTask[]
+  review: FleetTask[]
+  blocked: FleetTask[]
+  /** Top-20 ready auto open tasks in v2 dispatch order. */
+  upNext: FleetTask[]
+  totalReadyAuto: number
+  /** Pending Proposal or manual (auto=false) open non-cooled tasks. */
+  proposals: FleetTask[]
+  /** Ready auto open tasks beyond the Top-20 Up Next frontier. */
+  backlogReady: FleetTask[]
+  /** Non-ready auto open tasks (waiting on blockers or future not_before). */
+  waiting: FleetTask[]
+  /** Cooled Icebox tasks. */
+  icebox: FleetTask[]
+  done: FleetTask[]
+  dropped: FleetTask[]
+}
+
+export interface TaskTierBadge {
+  label: string
+  tagClass: string
+}
+
 export function isLiveRunState(state: string): boolean {
   return state === 'running' || state === 'queued' || state === 'starting' || state === 'leased'
 }
@@ -37,6 +63,8 @@ export function humanRunRole(kind: string): { label: string; tone: LiveWorkItem[
       return { label: 'Triaging', tone: 'info' }
     case 'curate':
       return { label: 'Curating', tone: 'info' }
+    case 'goal':
+      return { label: 'Goal review', tone: 'info' }
     case 'merge':
       return { label: 'Merging', tone: 'merge' }
     case 'housekeeping':
@@ -54,9 +82,208 @@ export function stripStaleProposalPrefix(title: string, isAcceptedWork: boolean)
   return trimmed.replace(/^proposal:\s*/i, '').trim() || trimmed
 }
 
+export function taskNumber(task: Pick<FleetTask, 'id'>): number {
+  const idx = task.id.lastIndexOf('-')
+  const num = idx >= 0 ? Number(task.id.slice(idx + 1)) : Number.NaN
+  return Number.isFinite(num) ? num : 0
+}
+
+function sizeWeight(size: string | null): number {
+  switch (size) {
+    case 'xs':
+      return 1.0
+    case 's':
+      return 1.5
+    case 'm':
+      return 3.0
+    case 'l':
+      return 6.0
+    default:
+      return 2.0
+  }
+}
+
+function wsjfScore(task: FleetTask, unblocksCount: number): number {
+  const reports = Math.min(task.reportCount, 10)
+  const unblocks = Math.min(unblocksCount, 6)
+  return (1.0 + 0.5 * reports + 0.5 * unblocks) / sizeWeight(task.size)
+}
+
+function buildUnblocksMap(tasks: readonly FleetTask[]): Map<string, number> {
+  const counts = new Map<string, number>()
+  for (const task of tasks) {
+    if (task.status === 'done' || task.status === 'dropped') continue
+    for (const blocker of task.blockers) {
+      counts.set(blocker, (counts.get(blocker) ?? 0) + 1)
+    }
+  }
+  return counts
+}
+
+export function isProposalTierTask(
+  task: Pick<FleetTask, 'status' | 'auto' | 'isProposal' | 'cooledAt'>
+): boolean {
+  return task.status === 'open' && task.cooledAt === null && (task.isProposal || !task.auto)
+}
+
+export function inDispatchOrder(
+  a: FleetTask,
+  b: FleetTask,
+  unblocks?: ReadonlyMap<string, number>
+): number {
+  const expDiff = Number(b.expedited) - Number(a.expedited)
+  if (expDiff !== 0) return expDiff
+  const prio = a.priority.localeCompare(b.priority)
+  if (prio !== 0) return prio
+  const rankedDiff = Number(a.rank == null) - Number(b.rank == null)
+  if (rankedDiff !== 0) return rankedDiff
+  if (a.rank !== null && b.rank !== null) {
+    const rankDiff = a.rank - b.rank
+    if (rankDiff !== 0) return rankDiff
+  } else {
+    const wsjfDiff =
+      wsjfScore(b, unblocks?.get(b.id) ?? 0) - wsjfScore(a, unblocks?.get(a.id) ?? 0)
+    if (Math.abs(wsjfDiff) > 1e-9) return wsjfDiff
+  }
+  return taskNumber(a) - taskNumber(b)
+}
+
+export function inProposalOrder(a: FleetTask, b: FleetTask): number {
+  return (
+    Number(b.expedited) - Number(a.expedited) ||
+    a.priority.localeCompare(b.priority) ||
+    b.reportCount - a.reportCount ||
+    Number(a.rank == null) - Number(b.rank == null) ||
+    (a.rank ?? 0) - (b.rank ?? 0) ||
+    a.createdAt.localeCompare(b.createdAt) ||
+    taskNumber(a) - taskNumber(b)
+  )
+}
+
+export function partitionBoardTiers(
+  tasks: readonly FleetTask[],
+  iceboxTasks: readonly FleetTask[] = [],
+  doneTasks: readonly FleetTask[] = [],
+  droppedTasks: readonly FleetTask[] = []
+): BoardTiers {
+  const unblocks = buildUnblocksMap(tasks)
+
+  const allReadyAuto = tasks
+    .filter(
+      (task) =>
+        task.status === 'open' &&
+        task.cooledAt === null &&
+        task.ready &&
+        !isProposalTierTask(task)
+    )
+    .sort((a, b) => inDispatchOrder(a, b, unblocks))
+  const frontierIds = new Set(allReadyAuto.slice(0, UP_NEXT_FRONTIER_SIZE).map((t) => t.id))
+
+  const doing: FleetTask[] = []
+  const review: FleetTask[] = []
+  const blocked: FleetTask[] = []
+  const upNext: FleetTask[] = []
+  const proposals: FleetTask[] = []
+  const backlogReady: FleetTask[] = []
+  const waiting: FleetTask[] = []
+  const iceboxById = new Map<string, FleetTask>()
+  const doneById = new Map<string, FleetTask>()
+  const droppedById = new Map<string, FleetTask>()
+
+  for (const task of iceboxTasks) {
+    iceboxById.set(task.id, task)
+  }
+  for (const task of doneTasks) {
+    doneById.set(task.id, task)
+  }
+  for (const task of droppedTasks) {
+    droppedById.set(task.id, task)
+  }
+
+  for (const task of tasks) {
+    if (task.status === 'open' && task.cooledAt !== null) {
+      iceboxById.set(task.id, task)
+      continue
+    }
+    switch (task.status) {
+      case 'doing':
+        doing.push(task)
+        break
+      case 'review':
+        review.push(task)
+        break
+      case 'blocked':
+        blocked.push(task)
+        break
+      case 'done':
+        doneById.set(task.id, task)
+        break
+      case 'dropped':
+        droppedById.set(task.id, task)
+        break
+      case 'open':
+        if (isProposalTierTask(task)) {
+          proposals.push(task)
+        } else if (task.ready) {
+          if (frontierIds.has(task.id)) upNext.push(task)
+          else backlogReady.push(task)
+        } else {
+          waiting.push(task)
+        }
+        break
+    }
+  }
+
+  const byDispatch = (a: FleetTask, b: FleetTask) => inDispatchOrder(a, b, unblocks)
+  doing.sort(byDispatch)
+  review.sort(byDispatch)
+  blocked.sort(byDispatch)
+  upNext.sort(byDispatch)
+  proposals.sort(inProposalOrder)
+  backlogReady.sort(byDispatch)
+  waiting.sort(byDispatch)
+
+  const icebox = [...iceboxById.values()].sort((a, b) =>
+    (b.cooledAt ?? b.updatedAt).localeCompare(a.cooledAt ?? a.updatedAt)
+  )
+  const done = [...doneById.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  const dropped = [...droppedById.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+
+  return {
+    doing,
+    review,
+    blocked,
+    upNext,
+    totalReadyAuto: upNext.length + backlogReady.length,
+    proposals,
+    backlogReady,
+    waiting,
+    icebox,
+    done,
+    dropped
+  }
+}
+
+export function taskTierBadge(task: FleetTask): TaskTierBadge {
+  if (task.status === 'doing') return { label: 'Doing', tagClass: 'tag-worker' }
+  if (task.status === 'review') return { label: 'Review', tagClass: 'tag-review' }
+  if (task.status === 'blocked') return { label: 'Blocked', tagClass: 'tag-danger' }
+  if (task.status === 'done') return { label: 'Done', tagClass: 'tag-ok' }
+  if (task.status === 'dropped') return { label: 'Dropped', tagClass: 'tag-muted' }
+  if (task.cooledAt) return { label: 'Icebox', tagClass: 'tag-info' }
+  if (task.isProposal) return { label: 'Proposal', tagClass: 'tag-warn' }
+  if (!task.auto) return { label: 'Manual', tagClass: 'tag-warn' }
+  if (task.ready) return { label: 'Ready', tagClass: 'tag-ok' }
+  if (task.notBefore) return { label: 'Scheduled', tagClass: 'tag-info' }
+  return { label: 'Waiting', tagClass: 'tag-muted' }
+}
+
 export function cleanRunTitle(run: FleetRun, task: FleetTask | null): string {
   if (task?.title) {
-    return stripStaleProposalPrefix(task.title, task.status === 'doing' || task.status === 'review' || task.status === 'done')
+    return stripStaleProposalPrefix(
+      task.title,
+      task.status === 'doing' || task.status === 'review' || task.status === 'done'
+    )
   }
   let text = (run.title || '').trim()
   if (!text) return run.taskId ?? run.id
@@ -78,7 +305,10 @@ export function cleanRunTitle(run: FleetRun, task: FleetTask | null): string {
     })
   }
 
-  text = stripStaleProposalPrefix(text, run.kind === 'worker' || run.kind === 'review' || run.kind === 'merge')
+  text = stripStaleProposalPrefix(
+    text,
+    run.kind === 'worker' || run.kind === 'review' || run.kind === 'merge'
+  )
   return text || run.title || run.id
 }
 
