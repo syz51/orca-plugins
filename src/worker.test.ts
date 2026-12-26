@@ -8,9 +8,11 @@ import {
   computeStatusBar,
   defaultCliRunner,
   detectBoardDevice,
+  detectBoardUserAuthMode,
   detectBoardWebUrl,
   extractCliErrorMessage,
   formatCountdown,
+  hasBoardUserToken,
   isSurfaceConflictError,
   matchBoardForWorkspace,
   parseAsks,
@@ -23,6 +25,8 @@ import {
   parseTaskDetail,
   parseTasks,
   parseUsage,
+  resolvePluginAgentId,
+  truncateApprovalSaid,
   type CliRunner
 } from './board-cli'
 import type {
@@ -51,9 +55,23 @@ import { createWorker, findWorkspaceForTask } from './worker'
 
 function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
   runner: CliRunner
-  calls: { bin: string; args: string[]; boardHome?: string; timeoutMs: number }[]
+  calls: {
+    bin: string
+    args: string[]
+    boardHome?: string
+    boardUserHome?: string
+    timeoutMs: number
+    env: NodeJS.ProcessEnv
+  }[]
 } {
-  const calls: { bin: string; args: string[]; boardHome?: string; timeoutMs: number }[] = []
+  const calls: {
+    bin: string
+    args: string[]
+    boardHome?: string
+    boardUserHome?: string
+    timeoutMs: number
+    env: NodeJS.ProcessEnv
+  }[] = []
   const defaults: Record<string, unknown> = {
     runs: [
       {
@@ -179,6 +197,7 @@ function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
     steer: { wake_id: 'w-1', run_id: 'run-abc123', device: 'yizhemacbook-pro' },
     cancel: { run_id: 'run-abc123', state: 'cancelled' },
     answer: { id: 274, status: 'answered' },
+    approved: { id: 274, status: 'answered', answered_via: 'cli' },
     pause: [{ slug: 'dotfiles', status: 'paused' }],
     resume: [{ slug: 'dotfiles', status: 'active' }],
     show: {
@@ -234,7 +253,14 @@ function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
   }
 
   const runner: CliRunner = async (bin, args, options) => {
-    calls.push({ bin, args, boardHome: options.env.BOARD_HOME, timeoutMs: options.timeoutMs })
+    calls.push({
+      bin,
+      args,
+      boardHome: options.env.BOARD_HOME,
+      boardUserHome: options.env.BOARD_USER_HOME,
+      timeoutMs: options.timeoutMs,
+      env: options.env
+    })
     const cmd = args[0]
     const payload = cmd in overrides ? overrides[cmd] : defaults[cmd]
     if (payload instanceof Error) throw payload
@@ -1786,7 +1812,16 @@ test('worker separates CLI flags from leading-hyphen user text and validates run
     assert.equal(answerRes.ok, true)
 
     const noteCall = calls.find((c) => c.args[0] === 'note')
-    assert.deepEqual(noteCall?.args, ['note', '--json', '--', 'agent-board-1078', '-hello world'])
+    assert.deepEqual(noteCall?.args, [
+      'note',
+      '--agent',
+      'script:orca-agent-fleet',
+      '--register',
+      '--json',
+      '--',
+      'agent-board-1078',
+      '-hello world'
+    ])
 
     const steerCall = calls.find((c) => c.args[0] === 'steer')
     assert.deepEqual(steerCall?.args, ['steer', '--json', '--', 'run:abc_1.2-3', '- check logs'])
@@ -2973,6 +3008,395 @@ test('UI passes 90s timeoutMs on fleet.surface callers and renders readable dism
     }
   } finally {
     globalThis.setTimeout = origSetTimeout
+    ui.cleanup()
+  }
+})
+
+test('detectBoardUserAuthMode, hasBoardUserToken, resolvePluginAgentId, and truncateApprovalSaid handle approver vs user homes', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-auth-mode-'))
+  try {
+    const emptyUserHome = join(tmp, 'empty-user')
+    assert.equal(detectBoardUserAuthMode(emptyUserHome, tmp), 'none')
+    assert.equal(hasBoardUserToken(emptyUserHome, tmp), false)
+    assert.equal(detectBoardUserAuthMode('', tmp), 'none')
+
+    // Blank token file counts as none
+    const blankHome = join(tmp, 'blank-user')
+    mkdirSync(blankHome, { recursive: true })
+    writeFileSync(join(blankHome, 'token'), '   \n', 'utf8')
+    assert.equal(detectBoardUserAuthMode(blankHome, tmp), 'none')
+    assert.equal(hasBoardUserToken(blankHome, tmp), false)
+
+    // Scoped --approver home (per agent-board docs/DEPLOY.md)
+    const approverHome = join(tmp, '.local', 'share', 'agent-board-user')
+    mkdirSync(approverHome, { recursive: true })
+    writeFileSync(join(approverHome, 'token'), 'approver-token\n', 'utf8')
+    writeFileSync(
+      join(approverHome, 'config.toml'),
+      'server = "https://board.example.test"\ndevice = "sunmacbook-air-approver"\n\n[other]\ndevice = "ignored"\n',
+      'utf8'
+    )
+    assert.equal(detectBoardUserAuthMode('~/.local/share/agent-board-user', tmp), 'approver')
+    assert.equal(hasBoardUserToken('~/.local/share/agent-board-user', tmp), false)
+
+    // Exact device = "approver" is also approver
+    const exactApprover = join(tmp, 'exact-approver')
+    mkdirSync(exactApprover, { recursive: true })
+    writeFileSync(join(exactApprover, 'token'), 'tok\n', 'utf8')
+    writeFileSync(join(exactApprover, 'config.toml'), 'device = "approver"\n', 'utf8')
+    assert.equal(detectBoardUserAuthMode(exactApprover, tmp), 'approver')
+    assert.equal(hasBoardUserToken(exactApprover, tmp), false)
+
+    // Full --user home (non-approver device name)
+    const fullUserHome = join(tmp, 'full-user')
+    mkdirSync(fullUserHome, { recursive: true })
+    writeFileSync(join(fullUserHome, 'token'), 'user-token\n', 'utf8')
+    writeFileSync(join(fullUserHome, 'config.toml'), 'device = "sunmacbook-air-user"\n', 'utf8')
+    assert.equal(detectBoardUserAuthMode(fullUserHome, tmp), 'user')
+    assert.equal(hasBoardUserToken(fullUserHome, tmp), true)
+
+    // Default board device + plugin agent ID resolution
+    assert.equal(detectBoardDevice(tmp), null)
+    assert.equal(resolvePluginAgentId(tmp), 'script:orca-agent-fleet')
+
+    mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
+    writeFileSync(
+      join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
+      'server = "https://board.example.test"\ndevice = "sunmacbook-air"\n\n[section]\ndevice = "wrong"\n',
+      'utf8'
+    )
+    assert.equal(detectBoardDevice(tmp), 'sunmacbook-air')
+    assert.equal(resolvePluginAgentId(tmp), 'script:orca-agent-fleet-sunmacbook-air')
+
+    // Truncation respects Unicode scalar count (<= 500 chars, never splits surrogate pairs)
+    assert.equal(truncateApprovalSaid('  short reply  '), 'short reply')
+    const longEmoji = '🚀'.repeat(505)
+    const truncated = truncateApprovalSaid(longEmoji)
+    assert.equal(Array.from(truncated).length, 500)
+    assert.ok(truncated.endsWith('…'))
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('worker authenticates fleet.addNote and fleet.answerAsk cleanly with scoped --approver home', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-approver-'))
+  mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
+  writeFileSync(
+    join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
+    'server = "https://board.example.test"\ndevice = "sunmacbook-air"\n',
+    'utf8'
+  )
+  mkdirSync(join(tmp, '.local', 'share', 'agent-board-user'), { recursive: true })
+  writeFileSync(join(tmp, '.local', 'share', 'agent-board-user', 'token'), 'approver-tok\n', 'utf8')
+  writeFileSync(
+    join(tmp, '.local', 'share', 'agent-board-user', 'config.toml'),
+    'server = "https://board.example.test"\ndevice = "sunmacbook-air-approver"\n',
+    'utf8'
+  )
+
+  const prevBoardAgent = process.env.BOARD_AGENT
+  const prevT3Thread = process.env.T3CODE_THREAD_ID
+  const prevOrcaSession = process.env.ORCA_AGENT_SESSION_ID
+  const prevBoardToken = process.env.BOARD_TOKEN
+  process.env.BOARD_AGENT = 'antigravity:leaked-parent'
+  process.env.T3CODE_THREAD_ID = 'leaked-t3-thread'
+  process.env.ORCA_AGENT_SESSION_ID = 'leaked-orca-session'
+  process.env.BOARD_TOKEN = 'leaked-token'
+
+  try {
+    const { runner, calls } = makeMockCli()
+    const host = mockHost({
+      settings: {
+        boardBin: '/usr/local/bin/board',
+        boardUserHome: '~/.local/share/agent-board-user',
+        boardWebUrl: 'https://board.example.test'
+      },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const worker = await mountWorker(
+      { default: createWorker({ runner, home: tmp, disableTimer: true }) },
+      { host }
+    )
+
+    const snap = (await worker.request('fleet.snapshot', { force: true })) as FleetStatePayload
+    assert.equal(snap.canAnswerAsks, true)
+
+    // 1. First answerAsk registers script:orca-agent-fleet-sunmacbook-air via regular login, then calls board approved answer
+    const ans1 = (await worker.request('fleet.answerAsk', {
+      askId: 274,
+      answer: '- Use option B'
+    })) as ActionResult
+    assert.equal(ans1.ok, true)
+
+    const regCalls = calls.filter((c) => c.args[0] === 'leases' && c.args.includes('--register'))
+    assert.equal(regCalls.length, 1)
+    assert.deepEqual(regCalls[0].args, [
+      'leases',
+      '--mine',
+      '--agent',
+      'script:orca-agent-fleet-sunmacbook-air',
+      '--register',
+      '--json'
+    ])
+    assert.equal(regCalls[0].boardUserHome, undefined)
+    assert.equal(regCalls[0].env.BOARD_AGENT, undefined)
+    assert.equal(regCalls[0].env.T3CODE_THREAD_ID, undefined)
+    assert.equal(regCalls[0].env.ORCA_AGENT_SESSION_ID, undefined)
+
+    const approvedCalls = calls.filter((c) => c.args[0] === 'approved')
+    assert.equal(approvedCalls.length, 1)
+    assert.deepEqual(approvedCalls[0].args, [
+      'approved',
+      'answer',
+      '--agent',
+      'script:orca-agent-fleet-sunmacbook-air',
+      '--said=- Use option B',
+      '--json',
+      '--',
+      '274',
+      '- Use option B'
+    ])
+    assert.equal(approvedCalls[0].boardUserHome, join(tmp, '.local', 'share', 'agent-board-user'))
+    assert.notEqual(approvedCalls[0].boardHome, join(tmp, '.local', 'share', 'agent-board-user'))
+    assert.equal(approvedCalls[0].env.BOARD_AGENT, undefined)
+    assert.equal(approvedCalls[0].env.T3CODE_THREAD_ID, undefined)
+
+    // 2. Second answerAsk skips redundant registration and truncates >500-char --said while preserving full answer
+    const longAnswer = 'A'.repeat(620)
+    const ans2 = (await worker.request('fleet.answerAsk', {
+      askId: 275,
+      answer: longAnswer
+    })) as ActionResult
+    assert.equal(ans2.ok, true)
+    assert.equal(calls.filter((c) => c.args[0] === 'leases' && c.args.includes('--register')).length, 1)
+    const approved2 = calls.filter((c) => c.args[0] === 'approved')[1]
+    assert.equal(approved2.args[4], `--said=${'A'.repeat(499)}…`)
+    assert.equal(approved2.args[approved2.args.length - 1], longAnswer)
+
+    // 3. fleet.addNote passes per-device script agent + --register and strips leaked session env
+    const noteRes = (await worker.request('fleet.addNote', {
+      taskId: 'orca-plugins-12',
+      text: 'Verified approver flow'
+    })) as ActionResult
+    assert.equal(noteRes.ok, true)
+    const noteCall = calls.find((c) => c.args[0] === 'note')
+    assert.deepEqual(noteCall?.args, [
+      'note',
+      '--agent',
+      'script:orca-agent-fleet-sunmacbook-air',
+      '--register',
+      '--json',
+      '--',
+      'orca-plugins-12',
+      'Verified approver flow'
+    ])
+    assert.equal(noteCall?.env.BOARD_AGENT, undefined)
+    assert.equal(noteCall?.env.T3CODE_THREAD_ID, undefined)
+    assert.equal(noteCall?.env.ORCA_AGENT_SESSION_ID, undefined)
+
+    await worker.deactivate()
+  } finally {
+    if (prevBoardAgent === undefined) delete process.env.BOARD_AGENT
+    else process.env.BOARD_AGENT = prevBoardAgent
+    if (prevT3Thread === undefined) delete process.env.T3CODE_THREAD_ID
+    else process.env.T3CODE_THREAD_ID = prevT3Thread
+    if (prevOrcaSession === undefined) delete process.env.ORCA_AGENT_SESSION_ID
+    else process.env.ORCA_AGENT_SESSION_ID = prevOrcaSession
+    if (prevBoardToken === undefined) delete process.env.BOARD_TOKEN
+    else process.env.BOARD_TOKEN = prevBoardToken
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('worker falls back from board answer to board approved answer on 403 approver error, retries unregistered agent, and reports missing token cleanly', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-approver-fallback-'))
+  mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
+  writeFileSync(
+    join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
+    'device = "yizhemacbook-pro"\n',
+    'utf8'
+  )
+  // Custom device name without -approver suffix whose server token is still scoped --approver
+  const customApproverHome = join(tmp, 'custom-user-home')
+  mkdirSync(customApproverHome, { recursive: true })
+  writeFileSync(join(customApproverHome, 'token'), 'scoped-tok\n', 'utf8')
+  writeFileSync(join(customApproverHome, 'config.toml'), 'device = "pro-custom-key"\n', 'utf8')
+
+  try {
+    const calls: { args: string[]; boardHome?: string; boardUserHome?: string; boardToken?: string }[] = []
+    let approvedAttempts = 0
+    const runner: CliRunner = async (_bin, args, options) => {
+      calls.push({
+        args,
+        boardHome: options.env.BOARD_HOME,
+        boardUserHome: options.env.BOARD_USER_HOME,
+        boardToken: options.env.BOARD_TOKEN
+      })
+      const cmd = args[0]
+      if (cmd === 'answer') {
+        const err = new Error('Command failed') as Error & { stderr?: string }
+        err.stderr = 'board: forbidden: approver tokens may only call approved-change endpoints\n'
+        throw err
+      }
+      if (cmd === 'approved') {
+        approvedAttempts += 1
+        if (approvedAttempts === 1) {
+          throw new Error('board: not found: agent script:orca-agent-fleet-yizhemacbook-pro is not registered')
+        }
+        return { stdout: JSON.stringify({ id: 274, status: 'answered' }), stderr: '' }
+      }
+      if (cmd === 'leases' || cmd === 'runs' || cmd === 'asks' || cmd === 'boards' || cmd === 'ls' || cmd === 'devices') {
+        return { stdout: '[]', stderr: '' }
+      }
+      return { stdout: 'null', stderr: '' }
+    }
+
+    const prevToken = process.env.BOARD_TOKEN
+    process.env.BOARD_TOKEN = 'ambient-token'
+    try {
+      const host = mockHost({
+        settings: {
+          boardBin: '/usr/local/bin/board',
+          boardUserHome: customApproverHome,
+          boardWebUrl: 'https://board.example.test'
+        },
+        results: {
+          'workspace.readContext': null,
+          'workspace.list': { workspaces: [], truncated: false },
+          'statusBar.update': { ok: true }
+        }
+      })
+
+      const worker = await mountWorker(
+        { default: createWorker({ runner, home: tmp, disableTimer: true }) },
+        { host }
+      )
+
+      const res1 = (await worker.request('fleet.answerAsk', {
+        askId: 274,
+        answer: 'Proceed'
+      })) as ActionResult
+      assert.equal(res1.ok, true)
+      assert.equal(calls.filter((c) => c.args[0] === 'answer').length, 1)
+      assert.equal(calls.find((c) => c.args[0] === 'answer')?.boardToken, undefined)
+      assert.equal(calls.filter((c) => c.args[0] === 'leases' && c.args.includes('--register')).length, 2)
+      assert.equal(calls.filter((c) => c.args[0] === 'approved').length, 2)
+
+      const res2 = (await worker.request('fleet.answerAsk', {
+        askId: 275,
+        answer: 'Ship it'
+      })) as ActionResult
+      assert.equal(res2.ok, true)
+      assert.equal(calls.filter((c) => c.args[0] === 'answer').length, 1)
+      assert.equal(calls.filter((c) => c.args[0] === 'approved').length, 3)
+
+      await worker.deactivate()
+    } finally {
+      if (prevToken === undefined) delete process.env.BOARD_TOKEN
+      else process.env.BOARD_TOKEN = prevToken
+    }
+
+    const noTokenRunner: CliRunner = async (_bin, args) => {
+      if (args[0] === 'answer') {
+        throw new Error('board: forbidden: only the user may do this')
+      }
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+    const noTokenHost = mockHost({
+      settings: {
+        boardBin: '/usr/local/bin/board',
+        boardUserHome: join(tmp, 'missing-user-home'),
+        boardWebUrl: 'https://board.example.test'
+      },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const workerNoToken = await mountWorker(
+      { default: createWorker({ runner: noTokenRunner, home: tmp, disableTimer: true }) },
+      { host: noTokenHost }
+    )
+    const snapNoToken = (await workerNoToken.request('fleet.snapshot', { force: true })) as FleetStatePayload
+    assert.equal(snapNoToken.canAnswerAsks, false)
+    const errRes = (await workerNoToken.request('fleet.answerAsk', {
+      askId: 274,
+      answer: 'Ack'
+    })) as ActionResult
+    assert.equal(errRes.ok, false)
+    assert.ok(errRes.message.includes('https://board.example.test/asks/274'))
+    assert.ok(errRes.message.includes('--approver'))
+    await workerNoToken.deactivate()
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('dashboard ask card shows Web UI handoff when canAnswerAsks is false', async () => {
+  const openedExternal: string[] = []
+  const snapshot = makeUiSnapshot({
+    canAnswerAsks: false,
+    webUrl: 'https://board.example.test',
+    snapshot: {
+      ...makeUiSnapshot().snapshot,
+      asks: [
+        {
+          id: 912,
+          board: 'orca-plugins',
+          task: 'orca-plugins-12',
+          kind: 'decision',
+          status: 'open',
+          question: 'Pick auth path',
+          options: ['Approver home', 'Web UI'],
+          agent: 'antigravity:1234',
+          createdAt: '2026-12-26T10:00:00Z',
+          answer: null,
+          answeredAt: null,
+          answeredVia: null
+        }
+      ]
+    }
+  })
+
+  const ui = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot') return snapshot
+    if (method === 'fleet.asks') {
+      return { status: 'open', board: null, asks: snapshot.snapshot.asks, error: null }
+    }
+    return {}
+  })
+  ;(globalThis as { orca: { shell?: { openExternal: (u: string) => Promise<void> } } }).orca.shell = {
+    openExternal: async (url: string) => {
+      openedExternal.push(url)
+    }
+  }
+
+  try {
+    await flushMicrotasks()
+    const needsYouBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('Needs You'))
+    assert.ok(needsYouBtn)
+    needsYouBtn.click()
+    await flushMicrotasks()
+
+    assert.ok(ui.doc.root.textContent.includes('Configure a --approver or --user token'))
+    const webHandoffBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('Answer in Web UI'))
+    assert.ok(webHandoffBtn)
+    webHandoffBtn.click()
+    await flushMicrotasks()
+    assert.deepEqual(openedExternal, ['https://board.example.test/asks/912'])
+  } finally {
     ui.cleanup()
   }
 })

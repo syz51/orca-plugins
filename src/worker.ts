@@ -6,11 +6,14 @@ import {
   BoardClient,
   computeStatusBar,
   detectBoardDevice,
+  detectBoardUserAuthMode,
   detectBoardWebUrl,
   expandHome,
-  hasBoardUserToken,
   isSurfaceConflictError,
   matchBoardForWorkspace,
+  resolvePluginAgentId,
+  truncateApprovalSaid,
+  type BoardUserAuthMode,
   type CliRunner
 } from './board-cli'
 import type { ActionResult, FleetSnapshot, FleetStatePayload } from './protocol'
@@ -276,6 +279,31 @@ const DEFAULT_SETTINGS: PluginSettings = {
 
 const TOGGLE_DEBOUNCE_MS = 350
 
+function extractErrorText(err: unknown): string {
+  const parts: string[] = []
+  if (err instanceof Error && err.message) parts.push(err.message)
+  else if (err !== undefined && err !== null) parts.push(String(err))
+  if (err && typeof err === 'object' && 'stderr' in err) {
+    const stderr = (err as { stderr?: unknown }).stderr
+    if (typeof stderr === 'string' && stderr.trim() && !parts.some((p) => p.includes(stderr.trim()))) {
+      parts.push(stderr.trim())
+    }
+  }
+  return parts.join('\n')
+}
+
+function isApproverOnlyError(err: unknown): boolean {
+  return /approver tokens may only call approved-change endpoints/i.test(extractErrorText(err))
+}
+
+function isUnregisteredAgentError(err: unknown): boolean {
+  return /is not registered/i.test(extractErrorText(err))
+}
+
+function isUserOnlyError(err: unknown): boolean {
+  return /only the user may do this/i.test(extractErrorText(err))
+}
+
 let activeStop: (() => void) | null = null
 
 export function createWorker(
@@ -306,6 +334,10 @@ export function createWorker(
     let seenAskIds: Set<number> | null = null
     let pollTimer: ReturnType<typeof setInterval> | null = null
     let inFlight: Promise<FleetStatePayload> | null = null
+    let registeredAgentId: string | null = null
+    let registerInFlight: Promise<void> | null = null
+    let authGeneration = 0
+    const detectedApproverHomes = new Set<string>()
     let disposed = false
 
     const resolveWebUrl = (): string | null => {
@@ -314,13 +346,49 @@ export function createWorker(
       return detectBoardWebUrl(home)
     }
 
+    const resolveAnswerAuthMode = (): BoardUserAuthMode => {
+      const detected = detectBoardUserAuthMode(settings.boardUserHome, home)
+      if (detected === 'user') {
+        const resolved = expandHome(settings.boardUserHome, home)
+        if (resolved && detectedApproverHomes.has(resolved)) return 'approver'
+      }
+      return detected
+    }
+
+    const getPluginAgentId = (): string => resolvePluginAgentId(home)
+
+    const ensurePluginAgentRegistered = async (
+      agentId: string,
+      signal?: AbortSignal
+    ): Promise<void> => {
+      if (registeredAgentId === agentId) return
+      if (signal?.aborted) throw new Error('Aborted')
+      if (!registerInFlight) {
+        const gen = authGeneration
+        registerInFlight = client
+          .runJson(settings.boardBin, ['leases', '--mine', '--agent', agentId, '--register'], {
+            isolateAgentEnv: true
+          })
+          .then(() => {
+            if (authGeneration === gen) {
+              registeredAgentId = agentId
+            }
+          })
+          .finally(() => {
+            registerInFlight = null
+          })
+      }
+      await registerInFlight
+      if (signal?.aborted) throw new Error('Aborted')
+    }
+
     const buildState = (): FleetStatePayload => ({
       snapshot,
       focusedBoard,
       webUrl: resolveWebUrl(),
       updatedAt,
       error: lastError,
-      canAnswerAsks: hasBoardUserToken(settings.boardUserHome, home),
+      canAnswerAsks: resolveAnswerAuthMode() !== 'none',
       autoFollowWorkspace: settings.autoFollowWorkspace,
       boardOrder: [...boardOrder]
     })
@@ -710,15 +778,22 @@ export function createWorker(
     })
 
     orca.panels.handle('fleet.addNote', async ({ taskId, text }, { signal }) => {
+      await initPromise
       const trimmed = text?.trim() ?? ''
       if (!taskId || !/^[a-zA-Z0-9_-]+$/.test(taskId) || !trimmed) {
         return { ok: false, message: 'Task ID and note text are required' }
       }
+      const agentId = getPluginAgentId()
+      const gen = authGeneration
       try {
-        await client.runJson(settings.boardBin, ['note'], {
+        await client.runJson(settings.boardBin, ['note', '--agent', agentId, '--register'], {
+          isolateAgentEnv: true,
           positionalArgs: [taskId, trimmed],
           signal
         })
+        if (authGeneration === gen) {
+          registeredAgentId = agentId
+        }
         return { ok: true, message: `Added note to ${taskId}` }
       } catch (err) {
         return { ok: false, message: err instanceof Error ? err.message : String(err) }
@@ -936,22 +1011,86 @@ export function createWorker(
       }
     })
 
+    const answerAskWithApprover = async (
+      askId: number,
+      trimmed: string,
+      userHome: string,
+      signal?: AbortSignal
+    ): Promise<Record<string, unknown> | null> => {
+      const agentId = getPluginAgentId()
+      const said = truncateApprovalSaid(trimmed)
+      const runApproved = () =>
+        client.runJson(
+          settings.boardBin,
+          ['approved', 'answer', '--agent', agentId, `--said=${said}`],
+          {
+            boardUserHome: userHome,
+            isolateAgentEnv: true,
+            positionalArgs: [String(askId), trimmed],
+            signal
+          }
+        ) as Promise<Record<string, unknown> | null>
+
+      await ensurePluginAgentRegistered(agentId, signal)
+      try {
+        return await runApproved()
+      } catch (err) {
+        if (isUnregisteredAgentError(err)) {
+          registeredAgentId = null
+          await ensurePluginAgentRegistered(agentId, signal)
+          return await runApproved()
+        }
+        throw err
+      }
+    }
+
     orca.panels.handle('fleet.answerAsk', async ({ askId, answer }, { signal }) => {
+      await initPromise
       const trimmed = answer?.trim() ?? ''
       if (!Number.isInteger(askId) || askId <= 0 || !trimmed) {
         return { ok: false, message: 'Ask ID and answer are required' }
       }
       const userHome = expandHome(settings.boardUserHome, home)
-      const useUserHome = hasBoardUserToken(settings.boardUserHome, home) ? userHome : undefined
+      const authMode = resolveAnswerAuthMode()
       try {
-        const out = (await client.runJson(settings.boardBin, ['answer'], {
-          boardHome: useUserHome,
-          positionalArgs: [String(askId), trimmed],
-          signal
-        })) as Record<string, unknown> | null
+        let out: Record<string, unknown> | null
+        if (authMode === 'approver' && userHome) {
+          out = await answerAskWithApprover(askId, trimmed, userHome, signal)
+        } else if (authMode === 'user' && userHome) {
+          try {
+            out = (await client.runJson(settings.boardBin, ['answer'], {
+              boardHome: userHome,
+              isolateAgentEnv: true,
+              positionalArgs: [String(askId), trimmed],
+              signal
+            })) as Record<string, unknown> | null
+          } catch (err) {
+            if (isApproverOnlyError(err)) {
+              detectedApproverHomes.add(userHome)
+              out = await answerAskWithApprover(askId, trimmed, userHome, signal)
+            } else {
+              throw err
+            }
+          }
+        } else {
+          out = (await client.runJson(settings.boardBin, ['answer'], {
+            isolateAgentEnv: true,
+            positionalArgs: [String(askId), trimmed],
+            signal
+          })) as Record<string, unknown> | null
+        }
         await refresh()
         return { ok: true, message: `Answered ask #${askId}`, detail: out ?? undefined }
       } catch (err) {
+        if (authMode === 'none' && isUserOnlyError(err)) {
+          const webUrl = resolveWebUrl()
+          return {
+            ok: false,
+            message: webUrl
+              ? `Inline ask replies require a --approver or --user token in ${settings.boardUserHome}. Answer via Web UI (${webUrl}/asks/${askId}).`
+              : `Inline ask replies require a --approver or --user token in ${settings.boardUserHome}.`
+          }
+        }
         const msg = err instanceof Error ? err.message : String(err)
         return { ok: false, message: msg }
       }
@@ -1067,6 +1206,9 @@ export function createWorker(
     })
 
     orca.settings.onDidChange(() => {
+      authGeneration += 1
+      detectedApproverHomes.clear()
+      registeredAgentId = null
       void loadSettings().then(() => {
         restartTimer()
         return refresh()

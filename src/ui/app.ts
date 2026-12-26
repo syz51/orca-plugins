@@ -1541,8 +1541,10 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     const kindUi = askKindPresentation(ask.kind)
     const expanded = Boolean(state.expandedAsks[ask.id])
     const { headline, detail, truncated } = cleanAskQuestion(ask.question, expanded)
-    const selectedOpt =
-      state.askSelectedOption[ask.id] ?? (ask.options.length === 1 ? ask.options[0] : '')
+    const canAnswerInline = state.data?.canAnswerAsks !== false
+    const selectedOpt = canAnswerInline
+      ? (state.askSelectedOption[ask.id] ?? (ask.options.length === 1 ? ask.options[0] : ''))
+      : ''
 
     const optList =
       isOpen && ask.options.length > 0
@@ -1550,78 +1552,108 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
             'div',
             { className: 'opt-list' },
             ...ask.options.map((opt, idx) =>
-              el(
-                'button',
-                {
-                  className: `opt-btn${selectedOpt === opt ? ' selected' : ''}`,
-                  type: 'button',
-                  onClick: () => {
-                    state.askSelectedOption[ask.id] = selectedOpt === opt ? '' : opt
-                    render()
-                  }
-                },
-                el('span', { className: 'opt-num mono' }, `${idx + 1}.`),
-                el('span', {}, opt)
-              )
+              canAnswerInline
+                ? el(
+                    'button',
+                    {
+                      className: `opt-btn${selectedOpt === opt ? ' selected' : ''}`,
+                      type: 'button',
+                      onClick: () => {
+                        state.askSelectedOption[ask.id] = selectedOpt === opt ? '' : opt
+                        render()
+                      }
+                    },
+                    el('span', { className: 'opt-num mono' }, `${idx + 1}.`),
+                    el('span', {}, opt)
+                  )
+                : el(
+                    'div',
+                    { className: 'opt-btn', style: 'cursor:default;' },
+                    el('span', { className: 'opt-num mono' }, `${idx + 1}.`),
+                    el('span', {}, opt)
+                  )
             )
           )
         : null
 
     let replyRow: HTMLElement | null = null
     if (isOpen) {
-      const replyInput = el('input', {
-        className: 'text-input',
-        type: 'text',
-        placeholder: selectedOpt ? 'Optional note (⌘↵ sends)…' : 'Write a reply (⌘↵ sends)…'
-      })
-      replyInput.value = state.askDrafts[ask.id] ?? ''
-      replyInput.addEventListener('input', () => {
-        state.askDrafts[ask.id] = replyInput.value
-      })
-
-      const submitAnswer = () => {
-        const note = (state.askDrafts[ask.id] ?? '').trim()
-        const finalAnswer = selectedOpt && note ? `${selectedOpt} — ${note}` : note || selectedOpt
-        if (!finalAnswer) {
-          showToast('err', 'Pick an option or write a reply first')
-          return
-        }
-        void runAction(`answer:${ask.id}`, async () => {
-          const res = (await orca.plugin.request('fleet.answerAsk', {
-            askId: ask.id,
-            answer: finalAnswer
-          })) as ActionResult
-          if (res.ok) {
-            delete state.askDrafts[ask.id]
-            delete state.askSelectedOption[ask.id]
-          }
-          return res
-        })
-      }
-
-      replyInput.addEventListener('keydown', (ev) => {
-        const ke = ev as KeyboardEvent
-        if (ke.key === 'Enter' && (ke.metaKey || ke.ctrlKey)) {
-          ke.preventDefault()
-          submitAnswer()
-        }
-      })
-
-      replyRow = el(
-        'div',
-        { className: 'input-row' },
-        replyInput,
-        el(
-          'button',
-          {
-            className: 'btn btn-primary',
-            type: 'button',
-            disabled: Boolean(state.busyAction),
-            onClick: submitAnswer
-          },
-          selectedOpt && !(state.askDrafts[ask.id] ?? '').trim() ? 'Send Option' : 'Answer'
+      if (state.data && !state.data.canAnswerAsks) {
+        replyRow = el(
+          'div',
+          { className: 'input-row' },
+          el(
+            'div',
+            { className: 'card-meta', style: 'flex:1;' },
+            'Configure a --approver or --user token in boardUserHome to answer inline.'
+          ),
+          state.data.webUrl
+            ? el(
+                'button',
+                {
+                  className: 'btn btn-primary',
+                  type: 'button',
+                  onClick: () => openWebUrl(`/asks/${ask.id}`)
+                },
+                'Answer in Web UI ↗'
+              )
+            : null
         )
-      )
+      } else {
+        const replyInput = el('input', {
+          className: 'text-input',
+          type: 'text',
+          placeholder: selectedOpt ? 'Optional note (⌘↵ sends)…' : 'Write a reply (⌘↵ sends)…'
+        })
+        replyInput.value = state.askDrafts[ask.id] ?? ''
+        replyInput.addEventListener('input', () => {
+          state.askDrafts[ask.id] = replyInput.value
+        })
+
+        const submitAnswer = () => {
+          const note = (state.askDrafts[ask.id] ?? '').trim()
+          const finalAnswer = selectedOpt && note ? `${selectedOpt} — ${note}` : note || selectedOpt
+          if (!finalAnswer) {
+            showToast('err', 'Pick an option or write a reply first')
+            return
+          }
+          void runAction(`answer:${ask.id}`, async () => {
+            const res = (await orca.plugin.request('fleet.answerAsk', {
+              askId: ask.id,
+              answer: finalAnswer
+            })) as ActionResult
+            if (res.ok) {
+              delete state.askDrafts[ask.id]
+              delete state.askSelectedOption[ask.id]
+            }
+            return res
+          })
+        }
+
+        replyInput.addEventListener('keydown', (ev) => {
+          const ke = ev as KeyboardEvent
+          if (ke.key === 'Enter' && (ke.metaKey || ke.ctrlKey)) {
+            ke.preventDefault()
+            submitAnswer()
+          }
+        })
+
+        replyRow = el(
+          'div',
+          { className: 'input-row' },
+          replyInput,
+          el(
+            'button',
+            {
+              className: 'btn btn-primary',
+              type: 'button',
+              disabled: Boolean(state.busyAction),
+              onClick: submitAnswer
+            },
+            selectedOpt && !(state.askDrafts[ask.id] ?? '').trim() ? 'Send Option' : 'Answer'
+          )
+        )
+      }
     }
 
     const answeredBox =

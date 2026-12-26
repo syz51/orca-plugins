@@ -104,7 +104,7 @@
       {
         "key": "boardUserHome",
         "title": "Board user-token home",
-        "description": "Optional BOARD_HOME holding a user token for answering asks inline.",
+        "description": "Optional BOARD_USER_HOME holding a scoped --approver or --user token for answering asks inline.",
         "type": "string",
         "default": "~/.local/share/agent-board-user"
       },
