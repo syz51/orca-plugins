@@ -1,4 +1,4 @@
-import type { FleetRun, FleetTask } from '../protocol'
+import type { FleetBoard, FleetRun, FleetTask } from '../protocol'
 
 export const UP_NEXT_FRONTIER_SIZE = 20
 
@@ -411,4 +411,80 @@ export function partitionFleetWork(
     .slice(0, 6)
 
   return { liveItems, waitingTasks, recentRuns }
+}
+
+export function orderBoards(
+  boards: readonly FleetBoard[],
+  customOrder: readonly string[]
+): FleetBoard[] {
+  if (customOrder.length === 0 || boards.length <= 1) return [...boards]
+  const rank = new Map<string, number>()
+  for (let i = 0; i < customOrder.length; i += 1) {
+    if (!rank.has(customOrder[i])) rank.set(customOrder[i], i)
+  }
+  return boards
+    .map((board, idx) => ({ board, idx, customIdx: rank.get(board.slug) }))
+    .sort((a, b) => {
+      if (a.customIdx !== undefined && b.customIdx !== undefined) {
+        return a.customIdx - b.customIdx
+      }
+      if (a.customIdx !== undefined) return -1
+      if (b.customIdx !== undefined) return 1
+      return a.idx - b.idx
+    })
+    .map((entry) => entry.board)
+}
+
+export function reorderBoardGroup(
+  allBoards: readonly FleetBoard[],
+  currentOrder: readonly string[],
+  group: 'active' | 'paused',
+  fromSlug: string,
+  toSlug: string,
+  position: 'before' | 'after'
+): string[] | null {
+  if (!fromSlug || !toSlug || fromSlug === toSlug) return null
+  const groupBoards = orderBoards(
+    allBoards.filter((b) => (group === 'active' ? b.status === 'active' : b.status !== 'active')),
+    currentOrder
+  )
+  const currentSlugs = groupBoards.map((b) => b.slug)
+  if (!currentSlugs.includes(fromSlug) || !currentSlugs.includes(toSlug)) return null
+
+  const nextGroup = currentSlugs.filter((s) => s !== fromSlug)
+  const targetIdx = nextGroup.indexOf(toSlug)
+  const insertIdx = position === 'after' ? targetIdx + 1 : targetIdx
+  nextGroup.splice(insertIdx, 0, fromSlug)
+
+  const changed = nextGroup.some((slug, idx) => slug !== currentSlugs[idx])
+  if (!changed) return null
+
+  const groupSet = new Set(nextGroup)
+  const preserved = currentOrder.filter((slug) => !groupSet.has(slug))
+  return group === 'active' ? [...nextGroup, ...preserved] : [...preserved, ...nextGroup]
+}
+
+export function moveBoardInGroup(
+  allBoards: readonly FleetBoard[],
+  currentOrder: readonly string[],
+  group: 'active' | 'paused',
+  slug: string,
+  delta: -1 | 1
+): string[] | null {
+  const groupBoards = orderBoards(
+    allBoards.filter((b) => (group === 'active' ? b.status === 'active' : b.status !== 'active')),
+    currentOrder
+  )
+  const idx = groupBoards.findIndex((b) => b.slug === slug)
+  if (idx === -1) return null
+  const neighborIdx = idx + delta
+  if (neighborIdx < 0 || neighborIdx >= groupBoards.length) return null
+  return reorderBoardGroup(
+    allBoards,
+    currentOrder,
+    group,
+    slug,
+    groupBoards[neighborIdx].slug,
+    delta < 0 ? 'before' : 'after'
+  )
 }

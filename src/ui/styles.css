@@ -154,6 +154,41 @@ html, body {
   padding: 12px 6px 5px;
 }
 
+.rail-hdr-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  opacity: 1;
+}
+
+.rail-hdr-row > span {
+  opacity: 0.68;
+}
+
+.rail-reset-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--af-muted);
+  opacity: 0.78;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 10px;
+  font-weight: 550;
+  font-family: inherit;
+  text-transform: none;
+  letter-spacing: 0;
+  cursor: pointer;
+  transition: opacity 110ms ease, color 110ms ease, background 110ms ease, border-color 110ms ease;
+}
+
+.rail-reset-btn:hover {
+  opacity: 1;
+  color: var(--af-fg);
+  background: var(--af-surface-hover);
+  border-color: var(--af-border);
+}
+
 .rail-search {
   width: 100%;
   background: var(--af-bg);
@@ -208,6 +243,66 @@ html, body {
 
 .nav-item.paused {
   opacity: 0.62;
+}
+
+.draggable-board {
+  position: relative;
+}
+
+.drag-grip {
+  font-size: 10px;
+  line-height: 1;
+  letter-spacing: -1.5px;
+  color: var(--af-muted);
+  opacity: 0.3;
+  cursor: grab;
+  user-select: none;
+  flex-shrink: 0;
+  padding-right: 1px;
+  transition: opacity 110ms ease, color 110ms ease;
+}
+
+.draggable-board:hover .drag-grip,
+.draggable-board:focus-visible .drag-grip {
+  opacity: 0.85;
+  color: var(--af-fg);
+}
+
+.draggable-board.is-dragging {
+  opacity: 0.42;
+}
+
+.draggable-board.is-dragging .drag-grip {
+  cursor: grabbing;
+}
+
+.draggable-board.drop-before::before,
+.draggable-board.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--orca-ring, var(--af-mauve));
+  pointer-events: none;
+  z-index: 2;
+}
+
+.nav-item.draggable-board.drop-before::before {
+  top: -2px;
+}
+
+.nav-item.draggable-board.drop-after::after {
+  bottom: -2px;
+}
+
+.board-row.draggable-board.drop-before::before {
+  top: -6px;
+}
+
+.board-row.draggable-board.drop-after::after {
+  bottom: -6px;
 }
 
 .nav-left {

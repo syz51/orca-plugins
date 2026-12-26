@@ -35,8 +35,11 @@ import {
   cleanAskQuestion,
   cleanRunTitle,
   humanRunRole,
+  moveBoardInGroup,
+  orderBoards,
   partitionBoardTiers,
   partitionFleetWork,
+  reorderBoardGroup,
   taskTierBadge
 } from './ui/present'
 import { bootFleetApp } from './ui/app'
@@ -1094,7 +1097,25 @@ class MockElement implements MockNode {
     if (selector === '[data-live-iso]') {
       return this.findAll((el) => el.attributes.has('data-live-iso'))
     }
+    const attrEq = selector.match(/^\[([a-zA-Z0-9_-]+)="([^"]+)"\]$/)
+    if (attrEq) {
+      const [, attr, val] = attrEq
+      return this.findAll((el) => el.attributes.get(attr) === val)
+    }
     return []
+  }
+
+  getBoundingClientRect(): { top: number; height: number } {
+    return { top: 0, height: 30 }
+  }
+
+  contains(other: unknown): boolean {
+    if (other === this) return true
+    for (const child of this.children) {
+      if (child === other) return true
+      if (child instanceof MockElement && child.contains(other)) return true
+    }
+    return false
   }
 }
 
@@ -1191,6 +1212,7 @@ function makeUiSnapshot(overrides: Partial<FleetStatePayload> = {}): FleetStateP
     error: null,
     canAnswerAsks: true,
     autoFollowWorkspace: false,
+    boardOrder: [],
     ...overrides
   }
 }
@@ -1264,7 +1286,7 @@ function mountUiHarness(
         : undefined
   }
 
-  bootFleetApp(surface)
+  const disposeApp = bootFleetApp(surface)
 
   return {
     doc,
@@ -1275,6 +1297,7 @@ function mountUiHarness(
       }
     },
     cleanup(): void {
+      disposeApp()
       if (prevDoc === undefined) delete g.document
       else g.document = prevDoc
       if (prevOrca === undefined) delete g.orca
@@ -1803,5 +1826,483 @@ test('worker separates CLI flags from leading-hyphen user text and validates run
     await worker.deactivate()
   } finally {
     rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('orderBoards, reorderBoardGroup, and moveBoardInGroup handle custom order, new boards, paused groups, and no-ops', () => {
+  const boards = parseBoards([
+    { slug: 'alpha', status: 'active', counts: { doing: 2, review: 0 } },
+    { slug: 'beta', status: 'active', counts: { doing: 1, review: 0 } },
+    { slug: 'gamma', status: 'active', counts: { doing: 0, review: 0 } },
+    { slug: 'delta', status: 'active', counts: { doing: 0, review: 0 } },
+    { slug: 'paused-a', status: 'paused', counts: { doing: 0, review: 0 } },
+    { slug: 'paused-b', status: 'paused', counts: { doing: 0, review: 0 } }
+  ])
+
+  const active = boards.filter((b) => b.status === 'active')
+  assert.deepEqual(
+    orderBoards(active, []).map((b) => b.slug),
+    ['alpha', 'beta', 'delta', 'gamma']
+  )
+
+  // Custom order pins known slugs first and appends new boards in default order
+  assert.deepEqual(
+    orderBoards(active, ['gamma', 'alpha']).map((b) => b.slug),
+    ['gamma', 'alpha', 'beta', 'delta']
+  )
+
+  // Drag gamma before beta in active group (default: alpha, beta, delta, gamma)
+  const afterActiveDrag = reorderBoardGroup(boards, [], 'active', 'gamma', 'beta', 'before')
+  assert.deepEqual(afterActiveDrag, ['alpha', 'gamma', 'beta', 'delta'])
+
+  // No-op drag (gamma is already immediately after alpha) returns null
+  assert.equal(
+    reorderBoardGroup(boards, afterActiveDrag!, 'active', 'gamma', 'alpha', 'after'),
+    null
+  )
+  // Self-drop returns null
+  assert.equal(
+    reorderBoardGroup(boards, afterActiveDrag!, 'active', 'beta', 'beta', 'before'),
+    null
+  )
+
+  // Dragging paused-b before paused-a preserves active order
+  const afterPausedDrag = reorderBoardGroup(
+    boards,
+    afterActiveDrag!,
+    'paused',
+    'paused-b',
+    'paused-a',
+    'before'
+  )
+  assert.deepEqual(afterPausedDrag, ['alpha', 'gamma', 'beta', 'delta', 'paused-b', 'paused-a'])
+
+  // Subsequent active drag preserves paused order and transiently absent slugs
+  const withStale = [...afterPausedDrag!, 'archived-later']
+  const afterSecondActive = reorderBoardGroup(boards, withStale, 'active', 'alpha', 'delta', 'after')
+  assert.deepEqual(afterSecondActive, [
+    'gamma',
+    'beta',
+    'delta',
+    'alpha',
+    'paused-b',
+    'paused-a',
+    'archived-later'
+  ])
+
+  // Keyboard move helper
+  assert.equal(moveBoardInGroup(boards, afterActiveDrag!, 'active', 'alpha', -1), null)
+  assert.equal(moveBoardInGroup(boards, afterActiveDrag!, 'active', 'delta', 1), null)
+  assert.deepEqual(moveBoardInGroup(boards, afterActiveDrag!, 'active', 'gamma', -1), [
+    'gamma',
+    'alpha',
+    'beta',
+    'delta'
+  ])
+  assert.deepEqual(moveBoardInGroup(boards, afterActiveDrag!, 'active', 'alpha', 1), [
+    'gamma',
+    'alpha',
+    'beta',
+    'delta'
+  ])
+})
+
+test('worker loads, persists, broadcasts, validates, and resets boardOrder in local storage', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-order-'))
+  try {
+    const { runner } = makeMockCli()
+    const host = mockHost({
+      storage: {
+        boardOrder: ['dotfiles', 'board-feedback', 'bad slug', 'agent-board', 'dotfiles']
+      },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const worker = await mountWorker(
+      { default: createWorker({ runner, home: tmp, disableTimer: true }) },
+      { host }
+    )
+
+    // Initial snapshot sanitizes stored boardOrder
+    const snap = (await worker.request('fleet.snapshot', { force: true })) as FleetStatePayload
+    assert.deepEqual(snap.boardOrder, ['dotfiles', 'agent-board'])
+
+    // Saving a new order persists to storage and broadcasts fleet.updated
+    const postedBefore = worker.posts.length
+    const saveRes = (await worker.request('fleet.setBoardOrder', {
+      order: ['agent-board', 'dotfiles']
+    })) as ActionResult
+    assert.equal(saveRes.ok, true)
+    assert.deepEqual(host.data().storage.boardOrder, ['agent-board', 'dotfiles'])
+    const updatedAfterSave = worker.posts
+      .slice(postedBefore)
+      .filter((p) => p.event === 'fleet.updated')
+      .pop()
+    assert.ok(updatedAfterSave)
+    assert.deepEqual((updatedAfterSave.payload as FleetStatePayload).boardOrder, [
+      'agent-board',
+      'dotfiles'
+    ])
+
+    // Invalid input is rejected without mutating saved order
+    const invalidRes = (await worker.request('fleet.setBoardOrder', {
+      order: ['agent-board', '../escape']
+    })) as ActionResult
+    assert.equal(invalidRes.ok, false)
+    assert.deepEqual(host.data().storage.boardOrder, ['agent-board', 'dotfiles'])
+
+    const feedbackRes = (await worker.request('fleet.setBoardOrder', {
+      order: ['board-feedback']
+    })) as ActionResult
+    assert.equal(feedbackRes.ok, false)
+
+    // Empty array resets board order and deletes the storage key
+    const resetRes = (await worker.request('fleet.setBoardOrder', { order: [] })) as ActionResult
+    assert.equal(resetRes.ok, true)
+    assert.equal('boardOrder' in host.data().storage, false)
+    const snapAfterReset = (await worker.request('fleet.snapshot', {})) as FleetStatePayload
+    assert.deepEqual(snapAfterReset.boardOrder, [])
+
+    await worker.deactivate()
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('dashboard left rail and sidebar support drag-and-drop board reordering, poll deferral, filter disable, and reset', async () => {
+  const makeBoard = (slug: string, status: 'active' | 'paused' = 'active') => ({
+    slug,
+    title: slug,
+    goal: '',
+    kind: 'project',
+    status,
+    autopilot: true,
+    parallelTasks: 1,
+    usageStopAt: 90,
+    deployMode: 'manual',
+    goalReviewEverySecs: null,
+    homeDevices: [],
+    openAsks: 0,
+    repos: [],
+    counts: { open: 1, doing: 0, review: 0, blocked: 0, done: 0, dropped: 0, ready: 1, readyAuto: 1 }
+  })
+
+  const makePayload = (boardOrder: string[] = [], updatedAt = 1000): FleetStatePayload =>
+    makeUiSnapshot({
+      updatedAt,
+      boardOrder,
+      snapshot: {
+        ...makeUiSnapshot().snapshot,
+        boards: [
+          makeBoard('alpha', 'active'),
+          makeBoard('beta', 'active'),
+          makeBoard('gamma', 'active'),
+          makeBoard('paused-1', 'paused'),
+          makeBoard('paused-2', 'paused')
+        ]
+      }
+    })
+
+  let failNextSave = false
+  let persistedOrder: string[] = []
+
+  const ui = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return makePayload(persistedOrder, 1000)
+    if (method === 'fleet.setBoardOrder') {
+      if (failNextSave) {
+        failNextSave = false
+        return { ok: false, message: 'storage write failed' } satisfies ActionResult
+      }
+      persistedOrder = [...(input.order as string[])]
+      return { ok: true, message: 'Saved board order' } satisfies ActionResult
+    }
+    return {}
+  })
+
+  const activeBoardButtons = () =>
+    ui.doc.root.findAll(
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('data-board-group') === 'active'
+    )
+
+  const makeDragEvent = (clientY = 5) => ({
+    clientY,
+    preventDefault: () => {},
+    dataTransfer: { effectAllowed: '', dropEffect: '', setData: () => {} },
+    relatedTarget: null
+  })
+
+  try {
+    await flushMicrotasks()
+
+    assert.deepEqual(
+      activeBoardButtons().map((el) => el.getAttribute('data-board-slug')),
+      ['alpha', 'beta', 'gamma']
+    )
+    assert.ok(activeBoardButtons().every((el) => el.getAttribute('draggable') === 'true'))
+
+    // Drag gamma before alpha while a background fleet.updated arrives mid-drag
+    const buttons = activeBoardButtons()
+    buttons[2].dispatchEvent('dragstart', makeDragEvent())
+    assert.ok(buttons[2].className.includes('is-dragging'))
+
+    // Mid-drag poll must defer (must not wipe active drag classes)
+    ui.emit('fleet.updated', makePayload([], 2000))
+    assert.ok(buttons[2].className.includes('is-dragging'))
+
+    // Cross-group dragover onto paused board does not mark drop target
+    const pausedBtn = ui.doc.root.findAll(
+      (el) => el.getAttribute('data-board-slug') === 'paused-1'
+    )[0]
+    assert.ok(pausedBtn)
+    pausedBtn.dispatchEvent('dragover', makeDragEvent(5))
+    assert.ok(!pausedBtn.className.includes('drop-before'))
+
+    // Hover top half of alpha -> drop-before, then drop
+    buttons[0].dispatchEvent('dragover', makeDragEvent(5))
+    assert.ok(buttons[0].className.includes('drop-before'))
+    buttons[0].dispatchEvent('drop', makeDragEvent(5))
+    await flushMicrotasks()
+
+    assert.deepEqual(
+      activeBoardButtons().map((el) => el.getAttribute('data-board-slug')),
+      ['gamma', 'alpha', 'beta']
+    )
+    assert.deepEqual(persistedOrder, ['gamma', 'alpha', 'beta'])
+
+    // Filtering boards disables draggable attribute
+    const filterInput = ui.doc.getElementById('af-board-filter')
+    assert.ok(filterInput)
+    filterInput.value = 'a'
+    filterInput.dispatchEvent('input', { isComposing: false })
+    assert.ok(activeBoardButtons().every((el) => el.getAttribute('draggable') === null))
+
+    filterInput.value = ''
+    filterInput.dispatchEvent('input', { isComposing: false })
+    assert.ok(activeBoardButtons().every((el) => el.getAttribute('draggable') === 'true'))
+
+    // Alt+ArrowDown moves gamma down one slot
+    activeBoardButtons()[0].dispatchEvent('keydown', {
+      altKey: true,
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      key: 'ArrowDown',
+      preventDefault: () => {}
+    })
+    await flushMicrotasks()
+    assert.deepEqual(
+      activeBoardButtons().map((el) => el.getAttribute('data-board-slug')),
+      ['alpha', 'gamma', 'beta']
+    )
+
+    // Failed save reverts optimistic order and displays error banner
+    failNextSave = true
+    const btnsBeforeFail = activeBoardButtons()
+    btnsBeforeFail[2].dispatchEvent('dragstart', makeDragEvent())
+    btnsBeforeFail[0].dispatchEvent('dragover', makeDragEvent(5))
+    btnsBeforeFail[0].dispatchEvent('drop', makeDragEvent(5))
+    await flushMicrotasks()
+    assert.deepEqual(
+      activeBoardButtons().map((el) => el.getAttribute('data-board-slug')),
+      ['alpha', 'gamma', 'beta']
+    )
+    assert.ok(ui.doc.root.textContent.includes('storage write failed'))
+
+    // Clicking Reset restores default order
+    const resetBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('rail-reset-btn'))[0]
+    assert.ok(resetBtn)
+    resetBtn.click()
+    await flushMicrotasks()
+    assert.deepEqual(persistedOrder, [])
+    assert.deepEqual(
+      activeBoardButtons().map((el) => el.getAttribute('data-board-slug')),
+      ['alpha', 'beta', 'gamma']
+    )
+  } finally {
+    ui.cleanup()
+  }
+
+  // Sidebar Boards tab renders persisted order and supports drag-reorder
+  persistedOrder = ['gamma', 'alpha', 'beta']
+  const sb = mountUiHarness('sidebar', (method, input) => {
+    if (method === 'fleet.snapshot') return makePayload(persistedOrder, 1000)
+    if (method === 'fleet.setBoardOrder') {
+      persistedOrder = [...(input.order as string[])]
+      return { ok: true, message: 'Saved board order' } satisfies ActionResult
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+    const boardsTab = sb.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Boards')
+    assert.ok(boardsTab)
+    boardsTab.click()
+
+    const sbRows = () =>
+      sb.doc.root.findAll(
+        (el) => el.tagName === 'DIV' && el.getAttribute('data-board-group') === 'active'
+      )
+    assert.deepEqual(
+      sbRows().map((el) => el.getAttribute('data-board-slug')),
+      ['gamma', 'alpha', 'beta']
+    )
+
+    // Drag gamma after beta (bottom half -> clientY = 25 on height 30)
+    const rows = sbRows()
+    rows[0].dispatchEvent('dragstart', makeDragEvent())
+    rows[2].dispatchEvent('dragover', makeDragEvent(25))
+    assert.ok(rows[2].className.includes('drop-after'))
+    rows[2].dispatchEvent('drop', makeDragEvent(25))
+    await flushMicrotasks()
+
+    assert.deepEqual(
+      sbRows().map((el) => el.getAttribute('data-board-slug')),
+      ['alpha', 'beta', 'gamma']
+    )
+    assert.deepEqual(persistedOrder, ['alpha', 'beta', 'gamma'])
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('overlapping failed boardOrder saves revert to last confirmed order, ignore stale reset toast, keep paused after active in Search dropdown, and clear drag on forced render', async () => {
+  const makeBoard = (slug: string, status: 'active' | 'paused' = 'active') => ({
+    slug,
+    title: slug,
+    goal: '',
+    kind: 'project',
+    status,
+    autopilot: true,
+    parallelTasks: 1,
+    usageStopAt: 90,
+    deployMode: 'manual',
+    goalReviewEverySecs: null,
+    homeDevices: [],
+    openAsks: 0,
+    repos: [],
+    counts: { open: 1, doing: 0, review: 0, blocked: 0, done: 0, dropped: 0, ready: 1, readyAuto: 1 }
+  })
+
+  const makePayload = (boardOrder: string[] = [], updatedAt = 1000): FleetStatePayload =>
+    makeUiSnapshot({
+      updatedAt,
+      boardOrder,
+      snapshot: {
+        ...makeUiSnapshot().snapshot,
+        boards: [
+          makeBoard('alpha', 'active'),
+          makeBoard('beta', 'active'),
+          makeBoard('gamma', 'active'),
+          makeBoard('paused-1', 'paused'),
+          makeBoard('paused-2', 'paused')
+        ]
+      }
+    })
+
+  const pendingSaves: { order: string[]; resolve: (res: ActionResult) => void }[] = []
+
+  const ui = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return makePayload(['alpha', 'beta', 'gamma'], 1000)
+    if (method === 'fleet.setBoardOrder') {
+      return new Promise<ActionResult>((resolve) => {
+        pendingSaves.push({ order: [...(input.order as string[])], resolve })
+      })
+    }
+    return {}
+  })
+
+  const activeBoardButtons = () =>
+    ui.doc.root.findAll(
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('data-board-group') === 'active'
+    )
+
+  try {
+    await flushMicrotasks()
+
+    // Two rapid keyboard reorders while both saves are in flight and fail:
+    // must roll back to confirmed ['alpha', 'beta', 'gamma'], not intermediate ['beta', 'alpha', 'gamma']
+    activeBoardButtons()[0].dispatchEvent('keydown', {
+      altKey: true,
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      key: 'ArrowDown',
+      preventDefault: () => {}
+    })
+    activeBoardButtons()[1].dispatchEvent('keydown', {
+      altKey: true,
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      key: 'ArrowDown',
+      preventDefault: () => {}
+    })
+    assert.equal(pendingSaves.length, 2)
+    pendingSaves[0].resolve({ ok: false, message: 'fail 1' })
+    pendingSaves[1].resolve({ ok: false, message: 'fail 2' })
+    await flushMicrotasks()
+    assert.deepEqual(
+      activeBoardButtons().map((el) => el.getAttribute('data-board-slug')),
+      ['alpha', 'beta', 'gamma']
+    )
+
+    // Superseded Reset must NOT show "Reset board order to default" toast after a newer save supersedes it
+    pendingSaves.length = 0
+    const resetBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('rail-reset-btn'))[0]
+    assert.ok(resetBtn)
+    resetBtn.click()
+    activeBoardButtons()[0].dispatchEvent('keydown', {
+      altKey: true,
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      key: 'ArrowDown',
+      preventDefault: () => {}
+    })
+    assert.equal(pendingSaves.length, 2)
+    pendingSaves[0].resolve({ ok: true, message: 'Reset board order to default' })
+    pendingSaves[1].resolve({ ok: true, message: 'Saved board order' })
+    await flushMicrotasks()
+    assert.ok(!ui.doc.root.textContent.includes('Reset board order to default'))
+    assert.deepEqual(
+      activeBoardButtons().map((el) => el.getAttribute('data-board-slug')),
+      ['beta', 'alpha', 'gamma']
+    )
+
+    // Reordering only paused boards keeps active boards ahead of paused boards in Search All dropdown
+    ui.emit('fleet.updated', makePayload(['paused-2', 'paused-1'], 2000))
+    const searchBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('Search All'))
+    assert.ok(searchBtn)
+    searchBtn.click()
+    const optionValues = ui.doc.root
+      .findAll((el) => el.tagName === 'OPTION')
+      .map((el) => el.getAttribute('value'))
+    assert.deepEqual(optionValues, ['', 'alpha', 'beta', 'gamma', 'paused-2', 'paused-1'])
+
+    // Forced re-render mid-drag (e.g. focusScope) clears activeDrag so future fleet.updated polls are never wedged
+    activeBoardButtons()[0].dispatchEvent('dragstart', {
+      clientY: 5,
+      preventDefault: () => {},
+      dataTransfer: { effectAllowed: '', dropEffect: '', setData: () => {} }
+    })
+    ui.emit('fleet.focusScope', { scope: 'all' })
+    ui.emit('fleet.updated', makePayload(['gamma', 'alpha', 'beta'], 3000))
+    assert.deepEqual(
+      activeBoardButtons().map((el) => el.getAttribute('data-board-slug')),
+      ['gamma', 'alpha', 'beta']
+    )
+  } finally {
+    ui.cleanup()
   }
 })
