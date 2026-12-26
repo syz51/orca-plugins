@@ -16,6 +16,7 @@ import {
   type CliRunner
 } from './board-cli'
 import type { ActionResult, BoardDetailPayload, FleetStatePayload, TaskDetailPayload } from './protocol'
+import { cleanAskQuestion, cleanRunTitle, humanRunRole, partitionFleetWork } from './ui/present'
 import { createWorker } from './worker'
 
 function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
@@ -469,4 +470,80 @@ test('openDashboard ignores remote workspaces and reports missing Home folder', 
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
+})
+
+test('present helpers deduplicate live runs from waiting tasks and clean titles/asks', () => {
+  const runs = parseRuns([
+    {
+      id: 'run-live-1',
+      board: 'agent-board',
+      task_id: 'agent-board-1086',
+      title: 'work agent-board-1086 Reconcile all locally installed interactive hosts',
+      kind: 'worker',
+      device: 'sunmacbook-air',
+      state: 'running',
+      started_at: '2026-12-26T13:40:00Z'
+    },
+    {
+      id: 'run-done-1',
+      board: 'agent-desktop',
+      task_id: 'agent-desktop-146',
+      title: 'work agent-desktop-146 Proposal: Fix OmniVoice cold-start latency',
+      kind: 'worker',
+      device: 'sunmacbook-air',
+      state: 'succeeded',
+      started_at: '2026-12-26T13:20:00Z',
+      updated_at: '2026-12-26T13:35:00Z'
+    }
+  ])
+  const tasks = [
+    {
+      id: 'agent-board-1086',
+      board: 'agent-board',
+      title: 'Reconcile all locally installed interactive hosts',
+      status: 'doing',
+      priority: 'p2',
+      size: 's',
+      auto: true,
+      ready: false,
+      ownerHandle: 'antigravity:ed41',
+      blockers: [],
+      blockedReason: null,
+      prUrl: null,
+      updatedAt: '2026-12-26T13:40:13Z'
+    },
+    {
+      id: 'agent-desktop-146',
+      board: 'agent-desktop',
+      title: 'Proposal: Fix OmniVoice cold-start latency',
+      status: 'review',
+      priority: 'p1',
+      size: 'm',
+      auto: true,
+      ready: false,
+      ownerHandle: 'antigravity:0b47',
+      blockers: [],
+      blockedReason: null,
+      prUrl: 'https://github.com/syz51/agent-desktop/pull/122',
+      updatedAt: '2026-12-26T13:47:13Z'
+    }
+  ]
+
+  const part = partitionFleetWork(runs, tasks)
+  assert.equal(part.liveItems.length, 1)
+  assert.equal(part.liveItems[0].roleLabel, 'Coding')
+  assert.equal(part.liveItems[0].title, 'Reconcile all locally installed interactive hosts')
+  assert.equal(part.waitingTasks.length, 1)
+  assert.equal(part.waitingTasks[0].task.id, 'agent-desktop-146')
+  assert.equal(part.waitingTasks[0].title, 'Fix OmniVoice cold-start latency')
+  assert.equal(part.waitingTasks[0].reasonLabel, 'In review · PR ready')
+  assert.equal(part.recentRuns.length, 1)
+  assert.equal(cleanRunTitle(runs[1], null), 'Fix OmniVoice cold-start latency')
+  assert.equal(humanRunRole('review').label, 'Reviewing')
+
+  const q = cleanAskQuestion('What it is: Rotate EMAIL_DB_PASSWORD.\n\n  Indented line.\nMore context here.', false)
+  assert.equal(q.headline, 'Rotate EMAIL_DB_PASSWORD.')
+  assert.equal(q.truncated, false)
+  const qExp = cleanAskQuestion('What it is: Rotate EMAIL_DB_PASSWORD.\n\n  Indented line.\n\nSecond paragraph.', true)
+  assert.equal(qExp.detail, '  Indented line.\n\nSecond paragraph.')
 })
