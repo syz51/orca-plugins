@@ -276,6 +276,7 @@ declare module 'orca/host' {
     'fleet.togglePause': { input: { board: string; pause: boolean }; output: ActionResult }
     'fleet.openWorkspace': { input: { board: string }; output: ActionResult }
     'fleet.openDashboard': { input: { scope?: string }; output: ActionResult }
+    'fleet.toggleDashboard': { input: Record<string, never>; output: ActionResult }
   }
 
   interface PluginPanelEvents {

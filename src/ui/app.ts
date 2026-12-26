@@ -349,6 +349,18 @@ export function bootFleetApp(surface: SurfaceMode): void {
   })
 
   document.addEventListener('keydown', (ev) => {
+    if (
+      !ev.isComposing &&
+      ev.ctrlKey &&
+      !ev.metaKey &&
+      !ev.altKey &&
+      !ev.shiftKey &&
+      (ev.code === 'Space' || ev.key === ' ')
+    ) {
+      ev.preventDefault()
+      void orca.plugin.request('fleet.toggleDashboard', {}).catch(() => undefined)
+      return
+    }
     if (ev.key === 'Escape') {
       if (state.activeRunLogId) {
         closeRunLogs()
