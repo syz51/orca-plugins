@@ -94,6 +94,12 @@ test('agent-fleet.openDashboard and fleet.toggleDashboard toggle between previou
     assert.equal(activeWorkspaceId, 'ws-home')
     assert.deepEqual(openedWorkspaces, ['ws-home'])
 
+    // 2b. Transient empty workspace.list during refresh while on Home must not clobber remembered ws-ab
+    const origList = workspaces.slice()
+    workspaces.length = 0
+    await worker.request('fleet.refresh', {})
+    workspaces.push(...origList)
+
     // 3. Pressing Ctrl+Space again (from iframe) after debounce returns to ws-ab
     clock += 500
     const backRes = (await worker.request('fleet.toggleDashboard', {})) as ActionResult

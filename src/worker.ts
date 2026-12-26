@@ -138,7 +138,7 @@ export function createWorker(
       workspaceId: string | undefined,
       homeId: string | undefined
     ): Promise<void> => {
-      if (!workspaceId || workspaceId === homeId) return
+      if (!workspaceId || !homeId || workspaceId === homeId) return
       if (lastNonFleetWorkspaceId === workspaceId) return
       lastNonFleetWorkspaceId = workspaceId
       await orca.storage.set('lastNonFleetWorkspaceId', workspaceId).catch(() => undefined)
@@ -215,23 +215,18 @@ export function createWorker(
       return inFlight
     }
 
-    const openDashboardTab = async (scope?: string): Promise<ActionResult> => {
-      try {
-        const [ctx, { workspaces }] = await Promise.all([
-          orca.host.call('workspace.readContext').catch(() => null),
-          orca.host.call('workspace.list')
-        ])
-        const homeWs = findHomeWorkspace(workspaces)
-
-        if (!homeWs) {
-          return {
-            ok: false,
-            message: 'No Home workspace found. Use tab bar + → Agent Fleet Dashboard in any workspace.'
-          }
+    const openHomeDashboard = async (
+      homeWs: { id: string; path: string } | undefined,
+      scope?: string
+    ): Promise<ActionResult> => {
+      if (!homeWs) {
+        return {
+          ok: false,
+          message: 'No Home workspace found. Use tab bar + → Agent Fleet Dashboard in any workspace.'
         }
+      }
 
-        await rememberPreviousWorkspace(ctx?.workspaceId, homeWs.id)
-
+      try {
         const fleetFile = join(homeWs.path, 'Agent Fleet.fleet')
         if (!existsSync(homeWs.path)) mkdirSync(homeWs.path, { recursive: true })
         if (!existsSync(fleetFile)) {
@@ -257,6 +252,24 @@ export function createWorker(
         if (scope) {
           await orca.storage.delete('requestedScope').catch(() => undefined)
         }
+        const msg = err instanceof Error ? err.message : String(err)
+        return {
+          ok: false,
+          message: `Open via tab bar + → Agent Fleet Dashboard (${msg})`
+        }
+      }
+    }
+
+    const openDashboardTab = async (scope?: string): Promise<ActionResult> => {
+      try {
+        const [ctx, { workspaces }] = await Promise.all([
+          orca.host.call('workspace.readContext').catch(() => null),
+          orca.host.call('workspace.list')
+        ])
+        const homeWs = findHomeWorkspace(workspaces)
+        await rememberPreviousWorkspace(ctx?.workspaceId, homeWs?.id)
+        return await openHomeDashboard(homeWs, scope)
+      } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         return {
           ok: false,
@@ -298,7 +311,7 @@ export function createWorker(
         }
 
         await rememberPreviousWorkspace(ctx?.workspaceId, homeWs?.id)
-        return await openDashboardTab()
+        return await openHomeDashboard(homeWs)
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         return { ok: false, message: `Could not toggle Agent Fleet (${msg})` }

@@ -351,6 +351,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
   document.addEventListener('keydown', (ev) => {
     if (
       !ev.isComposing &&
+      !ev.repeat &&
       ev.ctrlKey &&
       !ev.metaKey &&
       !ev.altKey &&
@@ -358,7 +359,13 @@ export function bootFleetApp(surface: SurfaceMode): void {
       (ev.code === 'Space' || ev.key === ' ')
     ) {
       ev.preventDefault()
-      void orca.plugin.request('fleet.toggleDashboard', {}).catch(() => undefined)
+      void (orca.plugin.request('fleet.toggleDashboard', {}) as Promise<ActionResult>)
+        .then((res) => {
+          if (res && !res.ok && res.message) showToast('err', res.message)
+        })
+        .catch((err) => {
+          showToast('err', err instanceof Error ? err.message : String(err))
+        })
       return
     }
     if (ev.key === 'Escape') {
