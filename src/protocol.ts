@@ -283,6 +283,6 @@ declare module 'orca/host' {
 
   interface PluginPanelEvents {
     'fleet.updated': FleetStatePayload
-    'fleet.focusScope': { scope: string }
+    'fleet.focusScope': { scope: string; surface?: 'dashboard' | 'sidebar' | 'all' }
   }
 }
