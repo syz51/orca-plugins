@@ -1,0 +1,161 @@
+{
+  "manifestVersion": 2,
+  "id": "agent-fleet",
+  "name": "Agent Fleet",
+  "version": "0.1.0",
+  "description": "Zero-fork Agent Board fleet cockpit for Orca: full-window dashboard tab, compact sidebar, board zoom, inline ask replies, worker steer/cancel/surface, and live status bar.",
+  "license": "MIT",
+  "repository": "https://github.com/syz51/orca-plugins",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "customEditors": [
+      {
+        "id": "fleet-dashboard",
+        "title": "Agent Fleet",
+        "extensions": [
+          ".fleet"
+        ],
+        "entry": "src/ui/dashboard.html",
+        "priority": "default",
+        "contentKind": "text",
+        "frame": "isolated"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "new-fleet-dashboard",
+        "title": "Agent Fleet Dashboard",
+        "extension": ".fleet",
+        "template": "assets/default.fleet"
+      }
+    ],
+    "panels": [
+      {
+        "id": "fleet-sidebar",
+        "title": "Agent Fleet",
+        "icon": "activity",
+        "entry": "src/ui/sidebar.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "fleet",
+        "text": "Fleet",
+        "icon": "activity",
+        "tone": "neutral",
+        "tooltip": "Agent Fleet — click to open full dashboard",
+        "alignment": "right",
+        "command": "agent-fleet.openDashboard"
+      },
+      {
+        "id": "quota",
+        "text": "Quota",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "Antigravity quota — click to inspect fleet & quota",
+        "alignment": "right",
+        "command": "agent-fleet.openQuota"
+      }
+    ],
+    "commands": [
+      {
+        "id": "agent-fleet.openDashboard",
+        "title": "Agent Fleet: Open Full Dashboard",
+        "when": "global"
+      },
+      {
+        "id": "agent-fleet.openQuota",
+        "title": "Agent Fleet: Open Quota & Devices",
+        "when": "global"
+      },
+      {
+        "id": "agent-fleet.refresh",
+        "title": "Agent Fleet: Refresh Now",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "agent-fleet.openDashboard",
+        "key": "Mod+Shift+F",
+        "when": "global"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "boardBin",
+        "title": "Board CLI binary",
+        "description": "Path to the board CLI binary (~ expands to your home directory).",
+        "type": "string",
+        "default": "~/.cargo/bin/board"
+      },
+      {
+        "key": "boardUserHome",
+        "title": "Board user-token home",
+        "description": "Optional BOARD_HOME holding a user token for answering asks inline.",
+        "type": "string",
+        "default": "~/.local/share/agent-board-user"
+      },
+      {
+        "key": "boardWebUrl",
+        "title": "Board Web URL override",
+        "description": "Leave empty to auto-detect from ~/.local/share/agent-board/config.toml.",
+        "type": "string",
+        "default": "",
+        "placeholder": "Auto-detected from board config"
+      },
+      {
+        "key": "pollIntervalSec",
+        "title": "Refresh interval (seconds)",
+        "description": "How often the worker refreshes active runs, asks, boards, and quota.",
+        "type": "integer",
+        "default": 8,
+        "minimum": 3,
+        "maximum": 60
+      },
+      {
+        "key": "notifyOnNewAsk",
+        "title": "Desktop notification on new ask",
+        "description": "Show an Orca notification when a new open ask appears.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "autoFollowWorkspace",
+        "title": "Auto-follow focused workspace",
+        "description": "Automatically zoom to the matching board when switching Orca workspaces.",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

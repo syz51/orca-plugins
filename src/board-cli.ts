@@ -1,0 +1,450 @@
+import { execFile } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import type {
+  FleetAsk,
+  FleetBoard,
+  FleetDevice,
+  FleetRun,
+  FleetSnapshot,
+  FleetTask,
+  FleetUsage
+} from './protocol'
+
+const execFileAsync = promisify(execFile)
+
+export interface CliExecResult {
+  stdout: string
+  stderr: string
+}
+
+export type CliRunner = (
+  bin: string,
+  args: string[],
+  options: { env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal }
+) => Promise<CliExecResult>
+
+export const defaultCliRunner: CliRunner = async (bin, args, options) => {
+  const { stdout, stderr } = await execFileAsync(bin, args, {
+    env: options.env,
+    timeout: options.timeoutMs,
+    maxBuffer: 8 * 1024 * 1024,
+    signal: options.signal
+  })
+  return { stdout, stderr }
+}
+
+export function expandHome(inputPath: string, home = homedir()): string {
+  const trimmed = inputPath.trim()
+  if (trimmed === '~') return home
+  if (trimmed.startsWith('~/')) return join(home, trimmed.slice(2))
+  return trimmed
+}
+
+export function detectBoardWebUrl(home = homedir()): string | null {
+  const candidates = [
+    join(home, '.local', 'share', 'agent-board', 'config.toml'),
+    join(home, '.config', 'board', 'config.toml')
+  ]
+  for (const cfg of candidates) {
+    if (!existsSync(cfg)) continue
+    try {
+      const raw = readFileSync(cfg, 'utf8')
+      const m = raw.match(/^\s*server\s*=\s*"([^"]+)"/m)
+      if (m && /^https?:\/\//i.test(m[1])) {
+        return m[1].replace(/\/+$/, '')
+      }
+    } catch {
+      // Ignore unreadable config file; user can set boardWebUrl override.
+    }
+  }
+  return null
+}
+
+export function hasBoardUserToken(userHomePath: string, home = homedir()): boolean {
+  const resolved = expandHome(userHomePath, home)
+  if (!resolved) return false
+  return existsSync(join(resolved, 'token'))
+}
+
+function asObj(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+function asStr(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback
+}
+
+function asOptStr(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+function asNum(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+function asOptNum(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function asStrArr(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((x): x is string => typeof x === 'string') : []
+}
+
+export function parseRuns(raw: unknown): FleetRun[] {
+  if (!Array.isArray(raw)) return []
+  return raw.map((item) => {
+    const o = asObj(item)
+    const rawLocks = Array.isArray(o.conflict_locks) ? o.conflict_locks : []
+    const locks = rawLocks
+      .map((l) => asStr(asObj(l).key))
+      .filter((k) => k.length > 0 && !k.endsWith(':write'))
+    return {
+      id: asStr(o.id),
+      board: asOptStr(o.board),
+      taskId: asOptStr(o.task_id),
+      title: asStr(o.title, asStr(o.id)),
+      kind: asStr(o.kind, 'worker'),
+      origin: asStr(o.origin, 'managed'),
+      runner: asStr(o.runner, 'acp'),
+      device: asStr(o.device, 'unknown'),
+      state: asStr(o.state, 'unknown'),
+      startedAt: asOptStr(o.started_at) ?? asOptStr(o.created_at),
+      updatedAt: asOptStr(o.updated_at),
+      cwd: asOptStr(o.cwd),
+      attachHint: asOptStr(o.attach_hint),
+      locks
+    }
+  })
+}
+
+export function parseAsks(raw: unknown): FleetAsk[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((item) => {
+      const o = asObj(item)
+      return {
+        id: asNum(o.id),
+        board: asStr(o.board),
+        task: asOptStr(o.task),
+        kind: asStr(o.kind, 'decision'),
+        status: asStr(o.status, 'open'),
+        question: asStr(o.question),
+        options: asStrArr(o.options),
+        agent: asStr(o.agent),
+        createdAt: asStr(o.created_at)
+      }
+    })
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+}
+
+export function parseBoards(raw: unknown): FleetBoard[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((item) => {
+      const o = asObj(item)
+      const c = asObj(o.counts)
+      return {
+        slug: asStr(o.slug),
+        title: asStr(o.title, asStr(o.slug)),
+        status: asStr(o.status, 'active'),
+        autopilot: Boolean(o.autopilot),
+        parallelTasks: asNum(o.parallel_tasks, 1),
+        openAsks: asNum(o.open_asks, 0),
+        repos: asStrArr(o.repos),
+        counts: {
+          open: asNum(c.open),
+          doing: asNum(c.doing),
+          review: asNum(c.review),
+          blocked: asNum(c.blocked),
+          done: asNum(c.done),
+          ready: asNum(c.ready),
+          readyAuto: asNum(c.ready_auto)
+        }
+      }
+    })
+    .filter((b) => b.slug.length > 0 && b.slug !== 'board-feedback')
+    .sort((a, b) => {
+      const aActive = a.status === 'active' ? 0 : 1
+      const bActive = b.status === 'active' ? 0 : 1
+      if (aActive !== bActive) return aActive - bActive
+      const aHot = a.counts.doing + a.counts.review + a.openAsks
+      const bHot = b.counts.doing + b.counts.review + b.openAsks
+      if (aHot !== bHot) return bHot - aHot
+      return a.slug.localeCompare(b.slug)
+    })
+}
+
+export function parseTasks(raw: unknown): FleetTask[] {
+  if (!Array.isArray(raw)) return []
+  return raw.map((item) => {
+    const o = asObj(item)
+    return {
+      id: asStr(o.id),
+      board: asStr(o.board),
+      title: asStr(o.title),
+      status: asStr(o.status, 'open'),
+      priority: asStr(o.effective_priority, asStr(o.priority, 'p3')),
+      size: asOptStr(o.size),
+      auto: Boolean(o.auto),
+      ready: Boolean(o.ready),
+      ownerHandle: asOptStr(o.owner_handle) ?? asOptStr(o.owner),
+      blockers: asStrArr(o.blockers),
+      blockedReason: asOptStr(o.blocked_reason),
+      prUrl: asOptStr(o.pr_url),
+      updatedAt: asStr(o.updated_at)
+    }
+  })
+}
+
+export function parseUsage(raw: unknown): FleetUsage | null {
+  const o = asObj(raw)
+  if (!o.five_hour && !o.seven_day) return null
+  const fh = asObj(o.five_hour)
+  const sd = asObj(o.seven_day)
+  return {
+    device: asOptStr(o.device),
+    readAt: asOptStr(o.read_at),
+    fiveHour:
+      typeof fh.percent === 'number' && typeof fh.resets_at === 'string'
+        ? { percent: fh.percent, resetsAt: fh.resets_at }
+        : null,
+    sevenDay:
+      typeof sd.percent === 'number' && typeof sd.resets_at === 'string'
+        ? { percent: sd.percent, resetsAt: sd.resets_at }
+        : null
+  }
+}
+
+export function parseDevices(raw: unknown): FleetDevice[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((item) => {
+      const o = asObj(item)
+      const cap = asObj(o.capacity)
+      const rawTaints = Array.isArray(o.taints) ? o.taints : []
+      const taints = rawTaints
+        .map((t) => {
+          const to = asObj(t)
+          return `${asStr(to.key)}=${asStr(to.value)}`
+        })
+        .filter((s) => s !== '=')
+      return {
+        name: asStr(o.name),
+        role: asStr(o.role, 'runner'),
+        status: asStr(o.status, 'offline'),
+        preference: asNum(o.preference, 0),
+        runners: asStrArr(o.runners),
+        capabilities: asStrArr(o.capabilities),
+        freeUnits: asOptNum(o.free_units) ?? asOptNum(cap.free_units),
+        totalUnits:
+          asOptNum(o.total_units) ?? asOptNum(cap.weight_units) ?? asOptNum(cap.total_units),
+        telemetryAt: asOptStr(o.telemetry_at),
+        taints
+      }
+    })
+    .filter((d) => d.name.length > 0 && !d.name.endsWith('-approver') && d.name !== 'mcp-http')
+    .sort((a, b) => {
+      const aRun = a.role === 'runner' ? 0 : 1
+      const bRun = b.role === 'runner' ? 0 : 1
+      if (aRun !== bRun) return aRun - bRun
+      return b.preference - a.preference || a.name.localeCompare(b.name)
+    })
+}
+
+export function matchBoardForWorkspace(
+  workspacePath: string | null | undefined,
+  workspaceName: string | null | undefined,
+  boards: FleetBoard[]
+): string | null {
+  const candidates = new Set<string>()
+  if (workspacePath) {
+    const clean = workspacePath.replace(/\/+$/, '')
+    const base = clean.split('/').pop()
+    if (base) candidates.add(base.toLowerCase())
+    if (clean.endsWith('/.config')) candidates.add('dotfiles')
+  }
+  if (workspaceName) {
+    candidates.add(workspaceName.toLowerCase())
+  }
+  if (candidates.size === 0) return null
+
+  for (const board of boards) {
+    if (candidates.has(board.slug.toLowerCase())) return board.slug
+    for (const repo of board.repos) {
+      const repoName = repo.split('/').pop()?.toLowerCase()
+      if (repoName && candidates.has(repoName)) return board.slug
+    }
+  }
+  return null
+}
+
+export function formatCountdown(isoDate: string | null | undefined, nowMs = Date.now()): string {
+  if (!isoDate) return ''
+  const target = Date.parse(isoDate)
+  if (!Number.isFinite(target)) return ''
+  const diffSec = Math.max(0, Math.floor((target - nowMs) / 1000))
+  if (diffSec < 60) return '<1m'
+  const hours = Math.floor(diffSec / 3600)
+  const mins = Math.floor((diffSec % 3600) / 60)
+  if (hours >= 24) {
+    const days = Math.floor(hours / 24)
+    return `${days}d${hours % 24}h`
+  }
+  if (hours > 0) return `${hours}h${mins > 0 ? `${mins}m` : ''}`
+  return `${mins}m`
+}
+
+export interface StatusBarPresentation {
+  fleet: { text: string; tone: 'neutral' | 'accent' | 'warning' | 'danger'; tooltip: string }
+  quota: { text: string; tone: 'neutral' | 'accent' | 'warning' | 'danger'; tooltip: string }
+}
+
+export function computeStatusBar(
+  snapshot: FleetSnapshot | null,
+  error: string | null,
+  nowMs = Date.now()
+): StatusBarPresentation {
+  if (error || !snapshot) {
+    return {
+      fleet: {
+        text: 'Fleet offline',
+        tone: 'danger',
+        tooltip: error ? `Agent Fleet error: ${error.slice(0, 180)}` : 'Board server unreachable'
+      },
+      quota: {
+        text: 'Quota --',
+        tone: 'neutral',
+        tooltip: 'Waiting for board usage reading'
+      }
+    }
+  }
+
+  const running = snapshot.runs.filter((r) => r.state === 'running' || r.state === 'queued')
+  const openAsks = snapshot.asks.length
+  const parts: string[] = []
+  if (running.length > 0) parts.push(`${running.length} active`)
+  if (openAsks > 0) parts.push(`${openAsks} ${openAsks === 1 ? 'ask' : 'asks'}`)
+  const fleetText = parts.length > 0 ? parts.join(' · ') : 'Fleet idle'
+
+  let fleetTone: 'neutral' | 'accent' | 'warning' | 'danger' = 'neutral'
+  if (openAsks > 0) fleetTone = 'warning'
+  else if (running.length > 0) fleetTone = 'accent'
+
+  const doingTotal = snapshot.boards.reduce((s, b) => s + b.counts.doing, 0)
+  const reviewTotal = snapshot.boards.reduce((s, b) => s + b.counts.review, 0)
+  const fleetTooltip = `Agent Fleet: ${running.length} active runs, ${doingTotal} doing, ${reviewTotal} review, ${openAsks} open asks`
+
+  const u = snapshot.usage
+  if (!u || (!u.fiveHour && !u.sevenDay)) {
+    return {
+      fleet: { text: fleetText, tone: fleetTone, tooltip: fleetTooltip },
+      quota: { text: 'Quota --', tone: 'neutral', tooltip: 'No Antigravity usage reading yet' }
+    }
+  }
+
+  const fhPct = u.fiveHour ? Math.round(u.fiveHour.percent) : null
+  const sdPct = u.sevenDay ? Math.round(u.sevenDay.percent) : null
+  const showFiveHour = fhPct !== null && (fhPct >= 50 || sdPct === null)
+  const primaryPct = showFiveHour ? fhPct! : sdPct!
+  const primaryReset = showFiveHour
+    ? formatCountdown(u.fiveHour?.resetsAt, nowMs)
+    : formatCountdown(u.sevenDay?.resetsAt, nowMs)
+  const primaryLabel = showFiveHour ? '5h' : 'wk'
+
+  let quotaTone: 'neutral' | 'accent' | 'warning' | 'danger' = 'neutral'
+  if (primaryPct >= 90) quotaTone = 'danger'
+  else if (primaryPct >= 75) quotaTone = 'warning'
+
+  const quotaText = `${primaryPct}% ${primaryLabel}${primaryReset ? ` · ${primaryReset}` : ''}`
+  const quotaTooltip = [
+    u.fiveHour ? `5h: ${Math.round(u.fiveHour.percent)}% (resets ${formatCountdown(u.fiveHour.resetsAt, nowMs)})` : null,
+    u.sevenDay ? `7d: ${Math.round(u.sevenDay.percent)}% (resets ${formatCountdown(u.sevenDay.resetsAt, nowMs)})` : null
+  ]
+    .filter(Boolean)
+    .join(' · ')
+
+  return {
+    fleet: { text: fleetText, tone: fleetTone, tooltip: fleetTooltip },
+    quota: { text: quotaText, tone: quotaTone, tooltip: quotaTooltip }
+  }
+}
+
+export class BoardClient {
+  constructor(
+    private readonly runner: CliRunner = defaultCliRunner,
+    private readonly home: string = homedir()
+  ) {}
+
+  async runJson(
+    binPath: string,
+    args: string[],
+    opts: { boardHome?: string; timeoutMs?: number; signal?: AbortSignal } = {}
+  ): Promise<unknown> {
+    const bin = expandHome(binPath || '~/.cargo/bin/board', this.home)
+    const env: NodeJS.ProcessEnv = { ...process.env }
+    if (opts.boardHome) {
+      env.BOARD_HOME = expandHome(opts.boardHome, this.home)
+    }
+    const { stdout } = await this.runner(bin, [...args, '--json'], {
+      env,
+      timeoutMs: opts.timeoutMs ?? 15000,
+      signal: opts.signal
+    })
+    const trimmed = stdout.trim()
+    if (!trimmed) return null
+    return JSON.parse(trimmed)
+  }
+
+  async fetchSnapshot(binPath: string, signal?: AbortSignal): Promise<FleetSnapshot> {
+    const [runsRaw, asksRaw, boardsRaw, activeTasksRaw, usageRaw, devicesRaw] = await Promise.all([
+      this.runJson(binPath, ['runs', '--limit', '30'], { signal }),
+      this.runJson(binPath, ['asks', '--status', 'open', '--limit', '40'], { signal }),
+      this.runJson(binPath, ['boards'], { signal }),
+      this.runJson(binPath, ['ls', '--status', 'doing,review', '--limit', '40'], { signal }).catch(() => []),
+      this.runJson(binPath, ['usage'], { signal }).catch(() => null),
+      this.runJson(binPath, ['devices'], { signal }).catch(() => [])
+    ])
+    return {
+      runs: parseRuns(runsRaw),
+      asks: parseAsks(asksRaw),
+      boards: parseBoards(boardsRaw),
+      activeTasks: parseTasks(activeTasksRaw),
+      usage: parseUsage(usageRaw),
+      devices: parseDevices(devicesRaw)
+    }
+  }
+
+  async fetchBoardDetail(
+    binPath: string,
+    board: string,
+    signal?: AbortSignal
+  ): Promise<{ tasks: FleetTask[]; recentDone: FleetTask[] }> {
+    const [activeBlockedRaw, readyRaw, doneRaw] = await Promise.all([
+      this.runJson(binPath, ['ls', '--board', board, '--status', 'doing,review,blocked', '--limit', '40'], {
+        signal
+      }),
+      this.runJson(binPath, ['ls', '--board', board, '--ready', '--limit', '40'], {
+        signal
+      }).catch(() => []),
+      this.runJson(binPath, ['ls', '--board', board, '--status', 'done', '--limit', '8'], {
+        signal
+      }).catch(() => [])
+    ])
+    const seen = new Set<string>()
+    const merged: FleetTask[] = []
+    for (const task of [...parseTasks(activeBlockedRaw), ...parseTasks(readyRaw)]) {
+      if (seen.has(task.id)) continue
+      seen.add(task.id)
+      merged.push(task)
+    }
+    return {
+      tasks: merged,
+      recentDone: parseTasks(doneRaw)
+    }
+  }
+}

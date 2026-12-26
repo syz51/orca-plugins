@@ -1,0 +1,423 @@
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type { OrcaWorkerApi } from 'orca/worker'
+import {
+  BoardClient,
+  computeStatusBar,
+  detectBoardWebUrl,
+  expandHome,
+  hasBoardUserToken,
+  matchBoardForWorkspace,
+  type CliRunner
+} from './board-cli'
+import type { ActionResult, FleetSnapshot, FleetStatePayload } from './protocol'
+
+const EMPTY_SNAPSHOT: FleetSnapshot = {
+  runs: [],
+  asks: [],
+  boards: [],
+  activeTasks: [],
+  usage: null,
+  devices: []
+}
+
+interface PluginSettings {
+  boardBin: string
+  boardUserHome: string
+  boardWebUrl: string
+  pollIntervalSec: number
+  notifyOnNewAsk: boolean
+  autoFollowWorkspace: boolean
+}
+
+const DEFAULT_SETTINGS: PluginSettings = {
+  boardBin: '~/.cargo/bin/board',
+  boardUserHome: '~/.local/share/agent-board-user',
+  boardWebUrl: '',
+  pollIntervalSec: 8,
+  notifyOnNewAsk: false,
+  autoFollowWorkspace: false
+}
+
+let activeStop: (() => void) | null = null
+
+export function createWorker(opts: { runner?: CliRunner; home?: string; disableTimer?: boolean } = {}) {
+  return function activateWorker(orca: OrcaWorkerApi): void {
+    const home = opts.home ?? homedir()
+    const client = new BoardClient(opts.runner, home)
+
+    let settings: PluginSettings = { ...DEFAULT_SETTINGS }
+    let snapshot: FleetSnapshot = EMPTY_SNAPSHOT
+    let updatedAt = 0
+    let lastError: string | null = null
+    let focusedBoard: string | null = null
+    let seenAskIds: Set<number> | null = null
+    let pollTimer: ReturnType<typeof setInterval> | null = null
+    let inFlight: Promise<FleetStatePayload> | null = null
+    let disposed = false
+
+    const resolveWebUrl = (): string | null => {
+      const explicit = settings.boardWebUrl.trim().replace(/\/+$/, '')
+      if (explicit && /^https?:\/\//i.test(explicit)) return explicit
+      return detectBoardWebUrl(home)
+    }
+
+    const buildState = (): FleetStatePayload => ({
+      snapshot,
+      focusedBoard,
+      webUrl: resolveWebUrl(),
+      updatedAt,
+      error: lastError,
+      canAnswerAsks: hasBoardUserToken(settings.boardUserHome, home),
+      autoFollowWorkspace: settings.autoFollowWorkspace
+    })
+
+    const loadSettings = async (): Promise<void> => {
+      try {
+        const raw = await orca.settings.get()
+        settings = {
+          boardBin: typeof raw.boardBin === 'string' && raw.boardBin.trim() ? raw.boardBin : DEFAULT_SETTINGS.boardBin,
+          boardUserHome:
+            typeof raw.boardUserHome === 'string' ? raw.boardUserHome : DEFAULT_SETTINGS.boardUserHome,
+          boardWebUrl: typeof raw.boardWebUrl === 'string' ? raw.boardWebUrl : DEFAULT_SETTINGS.boardWebUrl,
+          pollIntervalSec:
+            typeof raw.pollIntervalSec === 'number' && raw.pollIntervalSec >= 3 && raw.pollIntervalSec <= 60
+              ? Math.floor(raw.pollIntervalSec)
+              : DEFAULT_SETTINGS.pollIntervalSec,
+          notifyOnNewAsk: Boolean(raw.notifyOnNewAsk),
+          autoFollowWorkspace: Boolean(raw.autoFollowWorkspace)
+        }
+      } catch {
+        settings = { ...DEFAULT_SETTINGS }
+      }
+    }
+
+    const syncFocusedWorkspace = async (): Promise<void> => {
+      try {
+        const ctx = await orca.host.call('workspace.readContext')
+        if (!ctx) {
+          focusedBoard = null
+          return
+        }
+        const wsList = await orca.host.call('workspace.list').catch(() => ({ workspaces: [], truncated: false }))
+        const matchedWs = ctx.workspaceId
+          ? wsList.workspaces.find((w) => w.id === ctx.workspaceId)
+          : undefined
+        focusedBoard = matchBoardForWorkspace(
+          matchedWs?.path,
+          matchedWs?.project ?? ctx.displayName,
+          snapshot.boards
+        )
+      } catch {
+        // Ignore transient workspace read errors
+      }
+    }
+
+    const updateStatusBar = async (): Promise<void> => {
+      const bar = computeStatusBar(updatedAt > 0 ? snapshot : null, lastError)
+      await Promise.all([
+        orca.host.call('statusBar.update', { id: 'fleet', ...bar.fleet }).catch(() => undefined),
+        orca.host.call('statusBar.update', { id: 'quota', ...bar.quota }).catch(() => undefined)
+      ])
+    }
+
+    const refresh = async (signal?: AbortSignal): Promise<FleetStatePayload> => {
+      if (inFlight) return inFlight
+      inFlight = (async () => {
+        try {
+          const next = await client.fetchSnapshot(settings.boardBin, signal)
+          const prevAsks = seenAskIds
+          snapshot = next
+          updatedAt = Date.now()
+          lastError = null
+          seenAskIds = new Set(next.asks.map((a) => a.id))
+
+          if (settings.notifyOnNewAsk && prevAsks) {
+            const added = next.asks.filter((a) => !prevAsks.has(a.id))
+            if (added.length > 0) {
+              const first = added[0]
+              void orca.host
+                .call('notifications.show', {
+                  title: `Board ask #${first.id} (${first.board})`,
+                  body: first.question.slice(0, 140)
+                })
+                .catch(() => undefined)
+            }
+          }
+          await syncFocusedWorkspace()
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : String(err)
+          orca.log(`refresh failed: ${lastError}`)
+        } finally {
+          inFlight = null
+        }
+        await updateStatusBar()
+        const payload = buildState()
+        orca.panels.post('fleet.updated', payload)
+        return payload
+      })()
+      return inFlight
+    }
+
+    const openDashboardTab = async (scope?: string): Promise<ActionResult> => {
+      if (scope) {
+        await orca.storage.set('requestedScope', scope).catch(() => undefined)
+      }
+      try {
+        const { workspaces } = await orca.host.call('workspace.list')
+        const isLocal = (hostId: string | null) => hostId === 'local' || hostId === null
+        const homeWs =
+          workspaces.find(
+            (w) =>
+              isLocal(w.hostId) &&
+              (w.path.endsWith('/orca/projects/Home') ||
+                w.name === 'Home' ||
+                w.name === 'My Workspace' ||
+                w.project === 'Home')
+          ) ?? workspaces.find((w) => isLocal(w.hostId) && w.kind === 'folder')
+
+        if (!homeWs) {
+          return {
+            ok: false,
+            message: 'No Home workspace found. Use tab bar + → Agent Fleet Dashboard in any workspace.'
+          }
+        }
+
+        const fleetFile = join(homeWs.path, 'Agent Fleet.fleet')
+        if (!existsSync(homeWs.path)) mkdirSync(homeWs.path, { recursive: true })
+        if (!existsSync(fleetFile)) {
+          writeFileSync(fleetFile, JSON.stringify({ scope: scope ?? 'all' }) + '\n', 'utf8')
+        }
+
+        await orca.host.call('workspace.open', { workspaceId: homeWs.id })
+        await orca.host.call('editor.open', {
+          workspaceId: homeWs.id,
+          path: 'Agent Fleet.fleet'
+        })
+        if (scope) {
+          orca.panels.post('fleet.focusScope', { scope })
+        }
+        return { ok: true, message: 'Opened Agent Fleet Dashboard' }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return {
+          ok: false,
+          message: `Open via tab bar + → Agent Fleet Dashboard (${msg})`
+        }
+      }
+    }
+
+    const restartTimer = (): void => {
+      if (pollTimer) {
+        clearInterval(pollTimer)
+        pollTimer = null
+      }
+      if (opts.disableTimer || disposed) return
+      pollTimer = setInterval(() => {
+        if (!disposed) void refresh()
+      }, settings.pollIntervalSec * 1000)
+    }
+
+    orca.panels.handle('fleet.snapshot', async (input, { signal }) => {
+      if (input?.force || updatedAt === 0) {
+        return refresh(signal)
+      }
+      return buildState()
+    })
+
+    orca.panels.handle('fleet.refresh', async (_input, { signal }) => refresh(signal))
+
+    orca.panels.handle('fleet.boardDetail', async ({ board }, { signal }) => {
+      if (!board || !/^[a-zA-Z0-9_-]+$/.test(board)) {
+        return { board: board ?? '', tasks: [], recentDone: [], error: 'Invalid board slug' }
+      }
+      try {
+        const { tasks, recentDone } = await client.fetchBoardDetail(settings.boardBin, board, signal)
+        return { board, tasks, recentDone, error: null }
+      } catch (err) {
+        return {
+          board,
+          tasks: [],
+          recentDone: [],
+          error: err instanceof Error ? err.message : String(err)
+        }
+      }
+    })
+
+    orca.panels.handle('fleet.surface', async ({ taskId, askId, device }, { signal }) => {
+      if (!taskId || !/^[a-zA-Z0-9_-]+$/.test(taskId)) {
+        return { ok: false, message: 'Invalid task ID' }
+      }
+      const args = ['task', 'surface', taskId]
+      if (typeof askId === 'number' && Number.isInteger(askId) && askId > 0) {
+        args.push('--ask-id', String(askId))
+      }
+      if (device && /^[a-zA-Z0-9._-]+$/.test(device)) {
+        args.push('--device', device)
+      }
+      try {
+        const out = (await client.runJson(settings.boardBin, args, {
+          timeoutMs: 30000,
+          signal
+        })) as Record<string, unknown> | null
+        void refresh()
+        return {
+          ok: true,
+          message: `Surfaced ${taskId} in ${typeof out?.host_kind === 'string' ? out.host_kind : 'Orca'}`,
+          detail: out ?? undefined
+        }
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) }
+      }
+    })
+
+    orca.panels.handle('fleet.steer', async ({ runId, message }, { signal }) => {
+      const trimmed = message?.trim() ?? ''
+      if (!runId || !trimmed) return { ok: false, message: 'Run ID and message are required' }
+      try {
+        const out = (await client.runJson(settings.boardBin, ['steer', runId, trimmed], {
+          signal
+        })) as Record<string, unknown> | null
+        void refresh()
+        return { ok: true, message: `Sent steer to ${runId}`, detail: out ?? undefined }
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) }
+      }
+    })
+
+    orca.panels.handle('fleet.cancel', async ({ runId, reason }, { signal }) => {
+      if (!runId) return { ok: false, message: 'Run ID is required' }
+      const args = ['cancel', runId]
+      if (reason && reason.trim()) args.push('--reason', reason.trim())
+      try {
+        const out = (await client.runJson(settings.boardBin, args, { signal })) as Record<
+          string,
+          unknown
+        > | null
+        void refresh()
+        return { ok: true, message: `Cancelled ${runId}`, detail: out ?? undefined }
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) }
+      }
+    })
+
+    orca.panels.handle('fleet.answerAsk', async ({ askId, answer }, { signal }) => {
+      const trimmed = answer?.trim() ?? ''
+      if (!Number.isInteger(askId) || askId <= 0 || !trimmed) {
+        return { ok: false, message: 'Ask ID and answer are required' }
+      }
+      const userHome = expandHome(settings.boardUserHome, home)
+      const useUserHome = hasBoardUserToken(settings.boardUserHome, home) ? userHome : undefined
+      try {
+        const out = (await client.runJson(settings.boardBin, ['answer', String(askId), trimmed], {
+          boardHome: useUserHome,
+          signal
+        })) as Record<string, unknown> | null
+        await refresh()
+        return { ok: true, message: `Answered ask #${askId}`, detail: out ?? undefined }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return { ok: false, message: msg }
+      }
+    })
+
+    orca.panels.handle('fleet.togglePause', async ({ board, pause }, { signal }) => {
+      if (!board || !/^[a-zA-Z0-9_-]+$/.test(board)) {
+        return { ok: false, message: 'Invalid board slug' }
+      }
+      try {
+        await client.runJson(settings.boardBin, [pause ? 'pause' : 'resume', board], { signal })
+        await refresh()
+        return { ok: true, message: `${pause ? 'Paused' : 'Resumed'} ${board}` }
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) }
+      }
+    })
+
+    orca.panels.handle('fleet.openWorkspace', async ({ board }) => {
+      const targetBoard = snapshot.boards.find((b) => b.slug === board)
+      if (!targetBoard) return { ok: false, message: `Board ${board} not found` }
+      const { workspaces } = await orca.host.call('workspace.list')
+      const repoNames = new Set(
+        [
+          targetBoard.slug.toLowerCase(),
+          ...targetBoard.repos.map((r) => r.split('/').pop()?.toLowerCase() ?? '')
+        ].filter(Boolean)
+      )
+      const localMatch = workspaces.find(
+        (w) =>
+          w.hostId === 'local' &&
+          (repoNames.has((w.project ?? '').toLowerCase()) ||
+            repoNames.has(w.name.toLowerCase()) ||
+            (targetBoard.slug === 'dotfiles' && w.path.endsWith('/.config')))
+      )
+      const anyMatch =
+        localMatch ??
+        workspaces.find(
+          (w) =>
+            repoNames.has((w.project ?? '').toLowerCase()) || repoNames.has(w.name.toLowerCase())
+        )
+      if (!anyMatch) {
+        return { ok: false, message: `No Orca workspace registered for ${board}` }
+      }
+      await orca.host.call('workspace.open', { workspaceId: anyMatch.id })
+      return { ok: true, message: `Opened ${anyMatch.project ?? anyMatch.name}` }
+    })
+
+    orca.panels.handle('fleet.openDashboard', async (input) => openDashboardTab(input?.scope))
+
+    orca.commands.register('agent-fleet.openDashboard', async () => {
+      const res = await openDashboardTab()
+      return res.message
+    })
+
+    orca.commands.register('agent-fleet.openQuota', async () => {
+      const res = await openDashboardTab('fleet')
+      return res.message
+    })
+
+    orca.commands.register('agent-fleet.refresh', async () => {
+      const state = await refresh()
+      return state.error ? `Refresh failed: ${state.error}` : 'Agent Fleet refreshed'
+    })
+
+    orca.events.on('workspace.changed', async () => {
+      await syncFocusedWorkspace()
+      const payload = buildState()
+      orca.panels.post('fleet.updated', payload)
+      if (settings.autoFollowWorkspace && focusedBoard) {
+        orca.panels.post('fleet.focusScope', { scope: focusedBoard })
+      }
+    })
+
+    orca.settings.onDidChange(() => {
+      void loadSettings().then(() => {
+        restartTimer()
+        return refresh()
+      })
+    })
+
+    activeStop = () => {
+      disposed = true
+      if (pollTimer) {
+        clearInterval(pollTimer)
+        pollTimer = null
+      }
+    }
+
+    void loadSettings().then(() => {
+      restartTimer()
+      return refresh()
+    })
+  }
+}
+
+export default createWorker()
+
+export function deactivate(): void {
+  if (activeStop) {
+    activeStop()
+    activeStop = null
+  }
+}

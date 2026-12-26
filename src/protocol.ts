@@ -1,0 +1,145 @@
+export interface FleetRun {
+  id: string
+  board: string | null
+  taskId: string | null
+  title: string
+  kind: string
+  origin: string
+  runner: string
+  device: string
+  state: string
+  startedAt: string | null
+  updatedAt: string | null
+  cwd: string | null
+  attachHint: string | null
+  locks: string[]
+}
+
+export interface FleetAsk {
+  id: number
+  board: string
+  task: string | null
+  kind: string
+  status: string
+  question: string
+  options: string[]
+  agent: string
+  createdAt: string
+}
+
+export interface FleetBoardCounts {
+  open: number
+  doing: number
+  review: number
+  blocked: number
+  done: number
+  ready: number
+  readyAuto: number
+}
+
+export interface FleetBoard {
+  slug: string
+  title: string
+  status: string
+  autopilot: boolean
+  parallelTasks: number
+  openAsks: number
+  repos: string[]
+  counts: FleetBoardCounts
+}
+
+export interface FleetTask {
+  id: string
+  board: string
+  title: string
+  status: string
+  priority: string
+  size: string | null
+  auto: boolean
+  ready: boolean
+  ownerHandle: string | null
+  blockers: string[]
+  blockedReason: string | null
+  prUrl: string | null
+  updatedAt: string
+}
+
+export interface FleetUsageWindow {
+  percent: number
+  resetsAt: string
+}
+
+export interface FleetUsage {
+  device: string | null
+  readAt: string | null
+  fiveHour: FleetUsageWindow | null
+  sevenDay: FleetUsageWindow | null
+}
+
+export interface FleetDevice {
+  name: string
+  role: string
+  status: string
+  preference: number
+  runners: string[]
+  capabilities: string[]
+  freeUnits: number | null
+  totalUnits: number | null
+  telemetryAt: string | null
+  taints: string[]
+}
+
+export interface FleetSnapshot {
+  runs: FleetRun[]
+  asks: FleetAsk[]
+  boards: FleetBoard[]
+  activeTasks: FleetTask[]
+  usage: FleetUsage | null
+  devices: FleetDevice[]
+}
+
+export interface FleetStatePayload {
+  snapshot: FleetSnapshot
+  focusedBoard: string | null
+  webUrl: string | null
+  updatedAt: number
+  error: string | null
+  canAnswerAsks: boolean
+  autoFollowWorkspace: boolean
+}
+
+export interface BoardDetailPayload {
+  board: string
+  tasks: FleetTask[]
+  recentDone: FleetTask[]
+  error: string | null
+}
+
+export interface ActionResult {
+  ok: boolean
+  message: string
+  detail?: Record<string, unknown>
+}
+
+declare module 'orca/host' {
+  interface PluginRequests {
+    'fleet.snapshot': { input: { force?: boolean }; output: FleetStatePayload }
+    'fleet.boardDetail': { input: { board: string }; output: BoardDetailPayload }
+    'fleet.refresh': { input: Record<string, never>; output: FleetStatePayload }
+    'fleet.surface': {
+      input: { taskId: string; askId?: number; device?: string }
+      output: ActionResult
+    }
+    'fleet.steer': { input: { runId: string; message: string }; output: ActionResult }
+    'fleet.cancel': { input: { runId: string; reason?: string }; output: ActionResult }
+    'fleet.answerAsk': { input: { askId: number; answer: string }; output: ActionResult }
+    'fleet.togglePause': { input: { board: string; pause: boolean }; output: ActionResult }
+    'fleet.openWorkspace': { input: { board: string }; output: ActionResult }
+    'fleet.openDashboard': { input: { scope?: string }; output: ActionResult }
+  }
+
+  interface PluginPanelEvents {
+    'fleet.updated': FleetStatePayload
+    'fleet.focusScope': { scope: string }
+  }
+}
