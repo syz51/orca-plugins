@@ -147,6 +147,7 @@ export interface FleetStatePayload {
   error: string | null
   canAnswerAsks: boolean
   autoFollowWorkspace: boolean
+  boardOrder: string[]
 }
 
 export interface BoardDetailPayload {
@@ -274,6 +275,7 @@ declare module 'orca/host' {
     'fleet.cancel': { input: { runId: string; reason?: string }; output: ActionResult }
     'fleet.answerAsk': { input: { askId: number; answer: string }; output: ActionResult }
     'fleet.togglePause': { input: { board: string; pause: boolean }; output: ActionResult }
+    'fleet.setBoardOrder': { input: { order: string[] }; output: ActionResult }
     'fleet.openWorkspace': { input: { board: string }; output: ActionResult }
     'fleet.openDashboard': { input: { scope?: string }; output: ActionResult }
     'fleet.toggleDashboard': { input: Record<string, never>; output: ActionResult }

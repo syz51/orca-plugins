@@ -20,8 +20,11 @@ import {
   cleanRunTitle,
   humanRunRole,
   isLiveRunState,
+  moveBoardInGroup,
+  orderBoards,
   partitionBoardTiers,
   partitionFleetWork,
+  reorderBoardGroup,
   stripStaleProposalPrefix,
   taskTierBadge,
   type LiveWorkItem,
@@ -79,6 +82,7 @@ interface UiState {
   loadingTaskId: string | null
   noteDrafts: Record<string, string>
   // Actions & interactive UI state
+  boardOrder: string[]
   busyAction: string | null
   toast: { kind: 'ok' | 'err'; text: string } | null
   openSteerRunId: string | null
@@ -247,9 +251,9 @@ function renderSnippetNode(snippet: string): HTMLElement {
   return box
 }
 
-export function bootFleetApp(surface: SurfaceMode): void {
+export function bootFleetApp(surface: SurfaceMode): () => void {
   const rootEl = document.getElementById('app')
-  if (!rootEl) return
+  if (!rootEl) return () => {}
   const root: HTMLElement = rootEl
 
   const state: UiState = {
@@ -288,6 +292,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
     taskRunsCache: {},
     loadingTaskId: null,
     noteDrafts: {},
+    boardOrder: [],
     busyAction: null,
     toast: null,
     openSteerRunId: null,
@@ -303,6 +308,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
   let toastTimer: ReturnType<typeof setTimeout> | null = null
   let cancelConfirmTimer: ReturnType<typeof setTimeout> | null = null
   let clockTimer: ReturnType<typeof setInterval> | null = null
+  let disposed = false
   let searchSeq = 0
   let pendingRender = false
   let manualRefreshCount = 0
@@ -314,11 +320,228 @@ export function bootFleetApp(surface: SurfaceMode): void {
   const asksLoadSeq = new Map<AskFilterStatus, number>()
   let inFlightRunsLoad: Promise<void> | null = null
   let runsLoadSeq = 0
+  let boardOrderSaveSeq = 0
+  let boardOrderAckedSeq = 0
+  let activeDrag: {
+    slug: string
+    group: 'active' | 'paused'
+    sourceEl: HTMLElement | null
+  } | null = null
+  let currentDropTarget: {
+    el: HTMLElement
+    slug: string
+    position: 'before' | 'after'
+  } | null = null
+
+  function addClass(node: HTMLElement | null | undefined, cls: string): void {
+    if (!node) return
+    if (node.classList) {
+      node.classList.add(cls)
+      return
+    }
+    const parts = node.className.split(/\s+/).filter(Boolean)
+    if (!parts.includes(cls)) {
+      parts.push(cls)
+      node.className = parts.join(' ')
+    }
+  }
+
+  function removeClass(node: HTMLElement | null | undefined, cls: string): void {
+    if (!node) return
+    if (node.classList) {
+      node.classList.remove(cls)
+      return
+    }
+    node.className = node.className
+      .split(/\s+/)
+      .filter((c) => c && c !== cls)
+      .join(' ')
+  }
+
+  function isDeferringRender(): boolean {
+    return isTypingInField() || activeDrag !== null
+  }
+
+  function flushDeferredRender(): void {
+    if (isDeferringRender()) return
+    if (state.pendingData) {
+      const next = state.pendingData
+      state.pendingData = null
+      pendingRender = false
+      applyIncomingData(next, { refreshActiveDetail: true })
+    } else if (pendingRender) {
+      pendingRender = false
+      render()
+    }
+  }
+
+  function clearDropIndicator(): void {
+    if (!currentDropTarget) return
+    removeClass(currentDropTarget.el, 'drop-before')
+    removeClass(currentDropTarget.el, 'drop-after')
+    currentDropTarget = null
+  }
+
+  function endBoardDrag(flush = true): void {
+    clearDropIndicator()
+    if (activeDrag) {
+      removeClass(activeDrag.sourceEl, 'is-dragging')
+      activeDrag = null
+    }
+    if (flush) flushDeferredRender()
+  }
+
+  function computeDropPosition(ev: Event, node: HTMLElement): 'before' | 'after' {
+    const rect = typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null
+    const clientY = typeof (ev as DragEvent).clientY === 'number' ? (ev as DragEvent).clientY : 0
+    if (rect && rect.height > 0 && clientY >= rect.top + rect.height / 2) {
+      return 'after'
+    }
+    return 'before'
+  }
+
+  async function saveBoardOrder(
+    nextOrder: string[],
+    opts: { notifyReset?: boolean; focusSlug?: string } = {}
+  ): Promise<void> {
+    const prevOrder = state.boardOrder
+    const seq = ++boardOrderSaveSeq
+    state.boardOrder = nextOrder
+    render()
+    if (opts.focusSlug) {
+      const focusTarget = root.querySelector<HTMLElement>(`[data-board-slug="${opts.focusSlug}"]`)
+      if (focusTarget && typeof focusTarget.focus === 'function') {
+        focusTarget.focus()
+      }
+    }
+    try {
+      const res = (await orca.plugin.request('fleet.setBoardOrder', {
+        order: nextOrder
+      })) as ActionResult
+      if (seq === boardOrderSaveSeq) {
+        boardOrderAckedSeq = seq
+      }
+      if (!res.ok) {
+        if (seq === boardOrderSaveSeq) {
+          state.boardOrder = prevOrder
+          showToast('err', res.message || 'Could not save board order')
+        }
+        return
+      }
+      if (seq === boardOrderSaveSeq && state.data) {
+        state.data = { ...state.data, boardOrder: nextOrder }
+      }
+      if (opts.notifyReset) {
+        showToast('ok', res.message || 'Reset board order to default')
+      }
+    } catch (err) {
+      if (seq === boardOrderSaveSeq) {
+        boardOrderAckedSeq = seq
+        state.boardOrder = prevOrder
+        showToast('err', err instanceof Error ? err.message : String(err))
+      }
+    }
+  }
+
+  function attachBoardDragHandlers(
+    node: HTMLElement,
+    board: FleetBoard,
+    group: 'active' | 'paused',
+    canDrag: boolean
+  ): void {
+    node.setAttribute('data-board-slug', board.slug)
+    node.setAttribute('data-board-group', group)
+    if (!canDrag) return
+
+    node.setAttribute('draggable', 'true')
+    addClass(node, 'draggable-board')
+
+    node.addEventListener('dragstart', (ev) => {
+      activeDrag = { slug: board.slug, group, sourceEl: node }
+      addClass(node, 'is-dragging')
+      const dt = (ev as DragEvent).dataTransfer
+      if (dt) {
+        dt.effectAllowed = 'move'
+        try {
+          dt.setData('text/plain', board.slug)
+        } catch {
+          // Some environments restrict setData
+        }
+      }
+    })
+
+    node.addEventListener('dragover', (ev) => {
+      if (!activeDrag || activeDrag.group !== group || activeDrag.slug === board.slug) {
+        if (currentDropTarget?.el === node) clearDropIndicator()
+        return
+      }
+      ev.preventDefault()
+      const dt = (ev as DragEvent).dataTransfer
+      if (dt) dt.dropEffect = 'move'
+      const position = computeDropPosition(ev, node)
+      if (currentDropTarget?.el !== node || currentDropTarget.position !== position) {
+        clearDropIndicator()
+        addClass(node, position === 'before' ? 'drop-before' : 'drop-after')
+        currentDropTarget = { el: node, slug: board.slug, position }
+      }
+    })
+
+    node.addEventListener('dragleave', (ev) => {
+      const related = (ev as DragEvent).relatedTarget as Node | null
+      if (related && typeof node.contains === 'function' && node.contains(related)) return
+      if (currentDropTarget?.el === node) clearDropIndicator()
+    })
+
+    node.addEventListener('drop', (ev) => {
+      if (!activeDrag || activeDrag.group !== group) return
+      ev.preventDefault()
+      const fromSlug = activeDrag.slug
+      const position =
+        currentDropTarget?.el === node ? currentDropTarget.position : computeDropPosition(ev, node)
+      endBoardDrag(false)
+      const boards = state.pendingData?.snapshot.boards ?? state.data?.snapshot.boards ?? []
+      const nextOrder = reorderBoardGroup(
+        boards,
+        state.boardOrder,
+        group,
+        fromSlug,
+        board.slug,
+        position
+      )
+      if (nextOrder) {
+        void saveBoardOrder(nextOrder)
+      }
+      flushDeferredRender()
+    })
+
+    node.addEventListener('dragend', () => {
+      endBoardDrag()
+    })
+
+    node.addEventListener('keydown', (ev) => {
+      const ke = ev as KeyboardEvent
+      if (!ke.altKey || ke.metaKey || ke.ctrlKey || ke.shiftKey) return
+      if (ke.key !== 'ArrowUp' && ke.key !== 'ArrowDown') return
+      ke.preventDefault()
+      const boards = state.data?.snapshot.boards ?? []
+      const nextOrder = moveBoardInGroup(
+        boards,
+        state.boardOrder,
+        group,
+        board.slug,
+        ke.key === 'ArrowUp' ? -1 : 1
+      )
+      if (nextOrder) {
+        void saveBoardOrder(nextOrder, { focusSlug: board.slug })
+      }
+    })
+  }
 
   function allKnownBoards(): FleetBoard[] {
     const snap = state.data?.snapshot
     if (!snap) return []
-    return snap.feedbackBoard ? [...snap.boards, snap.feedbackBoard] : snap.boards
+    const ordered = orderBoards(snap.boards, state.boardOrder)
+    return snap.feedbackBoard ? [...ordered, snap.feedbackBoard] : ordered
   }
 
   function findBoardBySlug(slug: string): FleetBoard | null {
@@ -404,17 +627,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
 
   document.addEventListener('focusout', () => {
     setTimeout(() => {
-      if (!isTypingInField()) {
-        if (state.pendingData) {
-          const next = state.pendingData
-          state.pendingData = null
-          pendingRender = false
-          applyIncomingData(next, { refreshActiveDetail: true })
-        } else if (pendingRender) {
-          pendingRender = false
-          render()
-        }
-      }
+      flushDeferredRender()
     }, 50)
   })
 
@@ -422,6 +635,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
     state.toast = { kind, text }
     if (toastTimer) clearTimeout(toastTimer)
     toastTimer = setTimeout(() => {
+      if (disposed) return
       state.toast = null
       render()
     }, 3500)
@@ -435,7 +649,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
   }
 
   function renderAfterFetch(silent: boolean): void {
-    if (silent && isTypingInField()) {
+    if (silent && isDeferringRender()) {
       pendingRender = true
       return
     }
@@ -707,7 +921,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
           if (!manualRefreshSawUpdated && typeof res.updatedAt === 'number' && res.updatedAt > 0) {
             lastManualRefreshUpdatedAt = res.updatedAt
           }
-          if (isTypingInField()) {
+          if (isDeferringRender()) {
             state.pendingData = res
           } else if (!state.data || res.updatedAt >= state.data.updatedAt) {
             applyIncomingData(res, { refreshActiveDetail: false })
@@ -3019,8 +3233,14 @@ export function bootFleetApp(surface: SurfaceMode): void {
     const snap = state.data?.snapshot
     const asks = snap?.asks ?? []
     const boards = snap?.boards ?? []
-    const activeBoards = boards.filter((b) => b.status === 'active')
-    const pausedBoards = boards.filter((b) => b.status !== 'active')
+    const activeBoards = orderBoards(
+      boards.filter((b) => b.status === 'active'),
+      state.boardOrder
+    )
+    const pausedBoards = orderBoards(
+      boards.filter((b) => b.status !== 'active'),
+      state.boardOrder
+    )
     const { liveItems, waitingTasks, recentRuns } = partitionFleetWork(
       snap?.runs ?? [],
       snap?.activeTasks ?? []
@@ -3125,7 +3345,25 @@ export function bootFleetApp(surface: SurfaceMode): void {
       )
     )
 
-    rail.appendChild(el('div', { className: 'rail-hdr' }, `Boards (${activeBoards.length})`))
+    rail.appendChild(
+      el(
+        'div',
+        { className: 'rail-hdr rail-hdr-row' },
+        el('span', {}, `Boards (${activeBoards.length})`),
+        state.boardOrder.length > 0
+          ? el(
+              'button',
+              {
+                className: 'rail-reset-btn',
+                type: 'button',
+                title: 'Reset board order to default activity sort',
+                onClick: () => void saveBoardOrder([], { notifyReset: true })
+              },
+              'Reset'
+            )
+          : null
+      )
+    )
     const boardSearch = el('input', {
       className: 'rail-search',
       id: 'af-board-filter',
@@ -3144,7 +3382,11 @@ export function bootFleetApp(surface: SurfaceMode): void {
     rail.appendChild(boardSearch)
 
     const bf = state.boardFilter.trim().toLowerCase()
-    const renderBoardNavItem = (b: FleetBoard) => {
+    const renderBoardNavItem = (
+      b: FleetBoard,
+      dragGroup: 'active' | 'paused' | null,
+      canDrag: boolean
+    ) => {
       const hot = b.counts.doing + b.counts.review
       const paused = b.status !== 'active'
       const dotClass = paused
@@ -3154,14 +3396,21 @@ export function bootFleetApp(surface: SurfaceMode): void {
           : hot > 0
             ? 'dot-blue'
             : 'dot-green'
-      return el(
+      const btn = el(
         'button',
         {
           className: `nav-item${state.scope === b.slug ? ' active' : ''}${paused ? ' paused' : ''}`,
           type: 'button',
+          title: canDrag ? 'Drag to reorder (or Alt+↑/↓)' : undefined,
           onClick: () => selectScope(b.slug)
         },
-        el('span', { className: 'nav-left' }, el('span', { className: `dot ${dotClass}` }), el('span', { className: 'nav-name' }, b.slug)),
+        el(
+          'span',
+          { className: 'nav-left' },
+          canDrag ? el('span', { className: 'drag-grip', 'aria-hidden': 'true' }, '⋮⋮') : null,
+          el('span', { className: `dot ${dotClass}` }),
+          el('span', { className: 'nav-name' }, b.slug)
+        ),
         b.openAsks > 0
           ? el('span', { className: 'pill pill-warn mono' }, String(b.openAsks))
           : hot > 0
@@ -3170,15 +3419,21 @@ export function bootFleetApp(surface: SurfaceMode): void {
               ? el('span', { className: 'pill pill-muted mono' }, String(b.counts.ready))
               : null
       )
+      if (dragGroup) {
+        attachBoardDragHandlers(btn, b, dragGroup, canDrag)
+      }
+      return btn
     }
 
+    const canDragActive = !bf && activeBoards.length > 1
     for (const b of activeBoards) {
       if (bf && !b.slug.toLowerCase().includes(bf)) continue
-      rail.appendChild(renderBoardNavItem(b))
+      rail.appendChild(renderBoardNavItem(b, 'active', canDragActive))
     }
 
     const matchingPaused = pausedBoards.filter((b) => !bf || b.slug.toLowerCase().includes(bf))
     if (matchingPaused.length > 0) {
+      const canDragPaused = !bf && pausedBoards.length > 1
       const pausedOpen =
         Boolean(bf) ||
         matchingPaused.some((b) => b.slug === state.scope) ||
@@ -3194,14 +3449,14 @@ export function bootFleetApp(surface: SurfaceMode): void {
             }
           },
           el('summary', {}, el('span', {}, `Paused (${matchingPaused.length})`), el('span', { className: 'mono' }, '▾')),
-          ...matchingPaused.map(renderBoardNavItem)
+          ...matchingPaused.map((b) => renderBoardNavItem(b, 'paused', canDragPaused))
         )
       )
     }
 
     if (snap?.feedbackBoard && (!bf || 'board-feedback'.includes(bf) || 'feedback'.includes(bf))) {
       rail.appendChild(el('div', { className: 'rail-hdr' }, 'System'))
-      rail.appendChild(renderBoardNavItem(snap.feedbackBoard))
+      rail.appendChild(renderBoardNavItem(snap.feedbackBoard, null, false))
     }
 
     // Top Command Bar
@@ -3492,8 +3747,14 @@ export function bootFleetApp(surface: SurfaceMode): void {
     const snap = state.data?.snapshot
     const asks = snap?.asks ?? []
     const boards = snap?.boards ?? []
-    const activeBoards = boards.filter((b) => b.status === 'active')
-    const pausedBoards = boards.filter((b) => b.status !== 'active')
+    const activeBoards = orderBoards(
+      boards.filter((b) => b.status === 'active'),
+      state.boardOrder
+    )
+    const pausedBoards = orderBoards(
+      boards.filter((b) => b.status !== 'active'),
+      state.boardOrder
+    )
     const { liveItems, waitingTasks, recentRuns } = partitionFleetWork(
       snap?.runs ?? [],
       snap?.activeTasks ?? []
@@ -3698,7 +3959,11 @@ export function bootFleetApp(surface: SurfaceMode): void {
       })
       body.appendChild(sbSearch)
 
-      const renderBoardCard = (b: FleetBoard) => {
+      const renderBoardCard = (
+        b: FleetBoard,
+        dragGroup: 'active' | 'paused' | null,
+        canDrag: boolean
+      ) => {
         const paused = b.status !== 'active'
         const counts = el('div', { className: 'board-counts mono' })
         if (b.counts.doing > 0) counts.appendChild(el('span', { style: 'color:var(--af-blue);font-weight:600;' }, `${b.counts.doing} doing`))
@@ -3709,15 +3974,17 @@ export function bootFleetApp(surface: SurfaceMode): void {
           counts.appendChild(el('span', {}, `${b.counts.open} open`))
         }
 
-        return el(
+        const row = el(
           'div',
           {
             className: `board-row${paused ? ' paused' : ''}`,
+            title: canDrag ? 'Drag to reorder' : undefined,
             onClick: () => selectScope(b.slug)
           },
           el(
             'div',
             { className: 'board-row-left' },
+            canDrag ? el('span', { className: 'drag-grip', 'aria-hidden': 'true' }, '⋮⋮') : null,
             el('span', { className: `dot ${paused ? 'dot-muted' : b.openAsks > 0 ? 'dot-peach' : 'dot-green'}` }),
             el('div', {}, el('div', { style: 'font-weight:600;' }, b.slug), counts)
           ),
@@ -3741,10 +4008,36 @@ export function bootFleetApp(surface: SurfaceMode): void {
               )
             : null
         )
+        if (dragGroup) {
+          attachBoardDragHandlers(row, b, dragGroup, canDrag)
+        }
+        return row
       }
 
-      for (const b of activeBoards) body.appendChild(renderBoardCard(b))
+      if (state.boardOrder.length > 0) {
+        body.appendChild(
+          el(
+            'div',
+            { className: 'sec-hdr' },
+            el('span', {}, `Boards (${activeBoards.length})`),
+            el(
+              'button',
+              {
+                className: 'rail-reset-btn',
+                type: 'button',
+                title: 'Reset board order to default activity sort',
+                onClick: () => void saveBoardOrder([], { notifyReset: true })
+              },
+              'Reset order'
+            )
+          )
+        )
+      }
+
+      const canDragActiveSb = activeBoards.length > 1
+      for (const b of activeBoards) body.appendChild(renderBoardCard(b, 'active', canDragActiveSb))
       if (pausedBoards.length > 0) {
+        const canDragPausedSb = pausedBoards.length > 1
         body.appendChild(
           el(
             'details',
@@ -3756,13 +4049,17 @@ export function bootFleetApp(surface: SurfaceMode): void {
               }
             },
             el('summary', {}, el('span', {}, `Paused (${pausedBoards.length})`), el('span', { className: 'mono' }, '▾')),
-            el('div', { className: 'col-stack', style: 'margin-top:6px;' }, ...pausedBoards.map(renderBoardCard))
+            el(
+              'div',
+              { className: 'col-stack', style: 'margin-top:6px;' },
+              ...pausedBoards.map((b) => renderBoardCard(b, 'paused', canDragPausedSb))
+            )
           )
         )
       }
       if (snap.feedbackBoard) {
         body.appendChild(el('div', { className: 'sec-hdr' }, el('span', {}, 'System')))
-        body.appendChild(renderBoardCard(snap.feedbackBoard))
+        body.appendChild(renderBoardCard(snap.feedbackBoard, null, false))
       }
     } else {
       body.appendChild(renderFullQuotaCards())
@@ -3821,6 +4118,9 @@ export function bootFleetApp(surface: SurfaceMode): void {
     opts: { refreshActiveDetail?: boolean } = {}
   ): void {
     state.data = payload
+    if (boardOrderSaveSeq === boardOrderAckedSeq) {
+      state.boardOrder = Array.isArray(payload.boardOrder) ? [...payload.boardOrder] : []
+    }
     let autoFollowed = false
     if (
       state.data.autoFollowWorkspace &&
@@ -3847,7 +4147,7 @@ export function bootFleetApp(surface: SurfaceMode): void {
 
   orca.plugin.on('fleet.updated', (payload) => {
     const incoming = payload as FleetStatePayload
-    if (isTypingInField()) {
+    if (isDeferringRender()) {
       state.pendingData = incoming
       return
     }
@@ -3913,4 +4213,17 @@ export function bootFleetApp(surface: SurfaceMode): void {
       showToast('err', err instanceof Error ? err.message : String(err))
     }
   })()
+
+  return () => {
+    disposed = true
+    stopClock()
+    if (toastTimer) {
+      clearTimeout(toastTimer)
+      toastTimer = null
+    }
+    if (cancelConfirmTimer) {
+      clearTimeout(cancelConfirmTimer)
+      cancelConfirmTimer = null
+    }
+  }
 }

@@ -34,6 +34,39 @@ interface PluginSettings {
 }
 
 const RUN_ID_RE = /^[a-zA-Z0-9:._-]+$/
+const BOARD_SLUG_RE = /^[a-zA-Z0-9_-]+$/
+const BOARD_ORDER_STORAGE_KEY = 'boardOrder'
+const MAX_BOARD_ORDER_ITEMS = 500
+
+function sanitizeStoredBoardOrder(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    if (!BOARD_SLUG_RE.test(item) || item === 'board-feedback' || seen.has(item)) continue
+    seen.add(item)
+    out.push(item)
+    if (out.length >= MAX_BOARD_ORDER_ITEMS) break
+  }
+  return out
+}
+
+function validateBoardOrderInput(raw: unknown): string[] | null {
+  if (!Array.isArray(raw) || raw.length > MAX_BOARD_ORDER_ITEMS) return null
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || !BOARD_SLUG_RE.test(item) || item === 'board-feedback') {
+      return null
+    }
+    if (!seen.has(item)) {
+      seen.add(item)
+      out.push(item)
+    }
+  }
+  return out
+}
 
 const DEFAULT_SETTINGS: PluginSettings = {
   boardBin: '~/.cargo/bin/board',
@@ -61,6 +94,9 @@ export function createWorker(
     let updatedAt = 0
     let lastError: string | null = null
     let focusedBoard: string | null = null
+    let boardOrder: string[] = []
+    let boardOrderWriteChain: Promise<void> = Promise.resolve()
+    let boardOrderSeq = 0
     let lastNonFleetWorkspaceId: string | null = null
     let lastToggleAt = -TOGGLE_DEBOUNCE_MS
     let seenAskIds: Set<number> | null = null
@@ -81,8 +117,18 @@ export function createWorker(
       updatedAt,
       error: lastError,
       canAnswerAsks: hasBoardUserToken(settings.boardUserHome, home),
-      autoFollowWorkspace: settings.autoFollowWorkspace
+      autoFollowWorkspace: settings.autoFollowWorkspace,
+      boardOrder: [...boardOrder]
     })
+
+    const loadBoardOrder = async (): Promise<void> => {
+      try {
+        const raw = await orca.storage.get(BOARD_ORDER_STORAGE_KEY)
+        boardOrder = sanitizeStoredBoardOrder(raw)
+      } catch {
+        boardOrder = []
+      }
+    }
 
     const loadSettings = async (): Promise<void> => {
       try {
@@ -329,14 +375,20 @@ export function createWorker(
       }, settings.pollIntervalSec * 1000)
     }
 
+    const initPromise = Promise.all([loadSettings(), loadBoardOrder()]).then(() => undefined)
+
     orca.panels.handle('fleet.snapshot', async (input, { signal }) => {
+      await initPromise
       if (input?.force || updatedAt === 0) {
         return refresh(signal)
       }
       return buildState()
     })
 
-    orca.panels.handle('fleet.refresh', async (_input, { signal }) => refresh(signal))
+    orca.panels.handle('fleet.refresh', async (_input, { signal }) => {
+      await initPromise
+      return refresh(signal)
+    })
 
     orca.panels.handle('fleet.boardDetail', async ({ board }, { signal }) => {
       if (!board || !/^[a-zA-Z0-9_-]+$/.test(board)) {
@@ -559,7 +611,7 @@ export function createWorker(
     })
 
     orca.panels.handle('fleet.togglePause', async ({ board, pause }, { signal }) => {
-      if (!board || !/^[a-zA-Z0-9_-]+$/.test(board)) {
+      if (!board || !BOARD_SLUG_RE.test(board)) {
         return { ok: false, message: 'Invalid board slug' }
       }
       try {
@@ -567,6 +619,43 @@ export function createWorker(
         await refresh()
         return { ok: true, message: `${pause ? 'Paused' : 'Resumed'} ${board}` }
       } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) }
+      }
+    })
+
+    orca.panels.handle('fleet.setBoardOrder', async (input) => {
+      await initPromise
+      const validated = validateBoardOrderInput(input?.order)
+      if (!validated) {
+        return { ok: false, message: 'Invalid board order' }
+      }
+      const prevOrder = boardOrder
+      const seq = ++boardOrderSeq
+      boardOrder = validated
+
+      const persistPromise = boardOrderWriteChain.then(async () => {
+        if (seq !== boardOrderSeq) return
+        if (validated.length === 0) {
+          await orca.storage.delete(BOARD_ORDER_STORAGE_KEY)
+        } else {
+          await orca.storage.set(BOARD_ORDER_STORAGE_KEY, validated)
+        }
+      })
+      boardOrderWriteChain = persistPromise.catch(() => undefined)
+
+      try {
+        await persistPromise
+        if (seq === boardOrderSeq) {
+          orca.panels.post('fleet.updated', buildState())
+        }
+        return {
+          ok: true,
+          message: validated.length === 0 ? 'Reset board order to default' : 'Saved board order'
+        }
+      } catch (err) {
+        if (seq === boardOrderSeq) {
+          boardOrder = prevOrder
+        }
         return { ok: false, message: err instanceof Error ? err.message : String(err) }
       }
     })
@@ -645,7 +734,7 @@ export function createWorker(
       }
     }
 
-    void loadSettings().then(() => {
+    void initPromise.then(() => {
       restartTimer()
       return refresh()
     })
