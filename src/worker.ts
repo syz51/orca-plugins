@@ -161,13 +161,17 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
     }
 
     const openDashboardTab = async (scope?: string): Promise<ActionResult> => {
-      if (scope) {
-        await orca.storage.set('requestedScope', scope).catch(() => undefined)
-      }
       try {
         const { workspaces } = await orca.host.call('workspace.list')
         const isLocal = (hostId: string | null) => hostId === 'local' || hostId === null
-        const homeWs =
+        const fleetWs =
+          workspaces.find(
+            (w) =>
+              isLocal(w.hostId) &&
+              (w.path.endsWith('/orca/projects/Agent Fleet') ||
+                w.name === 'Agent Fleet' ||
+                w.project === 'Agent Fleet')
+          ) ??
           workspaces.find(
             (w) =>
               isLocal(w.hostId) &&
@@ -175,24 +179,31 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
                 w.name === 'Home' ||
                 w.name === 'My Workspace' ||
                 w.project === 'Home')
-          ) ?? workspaces.find((w) => isLocal(w.hostId) && w.kind === 'folder')
+          ) ??
+          workspaces.find((w) => isLocal(w.hostId) && w.kind === 'folder')
 
-        if (!homeWs) {
+        if (!fleetWs) {
           return {
             ok: false,
-            message: 'No Home workspace found. Use tab bar + → Agent Fleet Dashboard in any workspace.'
+            message: 'No Agent Fleet or Home workspace found. Use tab bar + → Agent Fleet Dashboard in any workspace.'
           }
         }
 
-        const fleetFile = join(homeWs.path, 'Agent Fleet.fleet')
-        if (!existsSync(homeWs.path)) mkdirSync(homeWs.path, { recursive: true })
+        const fleetFile = join(fleetWs.path, 'Agent Fleet.fleet')
+        if (!existsSync(fleetWs.path)) mkdirSync(fleetWs.path, { recursive: true })
         if (!existsSync(fleetFile)) {
-          writeFileSync(fleetFile, JSON.stringify({ scope: scope ?? 'all' }) + '\n', 'utf8')
+          writeFileSync(fleetFile, JSON.stringify({ scope: 'all' }) + '\n', 'utf8')
         }
 
-        await orca.host.call('workspace.open', { workspaceId: homeWs.id })
+        if (scope) {
+          await orca.storage.set('requestedScope', scope).catch(() => undefined)
+        } else {
+          await orca.storage.delete('requestedScope').catch(() => undefined)
+        }
+
+        await orca.host.call('workspace.open', { workspaceId: fleetWs.id })
         await orca.host.call('editor.open', {
-          workspaceId: homeWs.id,
+          workspaceId: fleetWs.id,
           path: 'Agent Fleet.fleet'
         })
         if (scope) {
@@ -200,6 +211,9 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
         }
         return { ok: true, message: 'Opened Agent Fleet Dashboard' }
       } catch (err) {
+        if (scope) {
+          await orca.storage.delete('requestedScope').catch(() => undefined)
+        }
         const msg = err instanceof Error ? err.message : String(err)
         return {
           ok: false,

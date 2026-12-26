@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -265,9 +265,12 @@ test('worker fetches snapshot, updates status bar, handles zoom and actions clea
   mkdirSync(join(tmp, '.local', 'share', 'agent-board-user'), { recursive: true })
   writeFileSync(join(tmp, '.local', 'share', 'agent-board-user', 'token'), 'demo-token\n', 'utf8')
   mkdirSync(join(tmp, 'orca', 'projects', 'Home'), { recursive: true })
+  mkdirSync(join(tmp, 'orca', 'projects', 'Agent Fleet'), { recursive: true })
 
   try {
     const { runner, calls } = makeMockCli()
+    const openedWorkspaces: string[] = []
+    const openedEditors: { workspaceId: string; path: string }[] = []
     const host = mockHost({
       settings: {
         boardBin: '/usr/local/bin/board',
@@ -296,6 +299,15 @@ test('worker fetches snapshot, updates status bar, handles zoom and actions clea
               hostId: 'local'
             },
             {
+              id: 'ws-fleet',
+              kind: 'folder',
+              name: 'Agent Fleet',
+              project: 'Agent Fleet',
+              path: join(tmp, 'orca', 'projects', 'Agent Fleet'),
+              branch: null,
+              hostId: 'local'
+            },
+            {
               id: 'ws-ab',
               kind: 'worktree',
               name: 'main',
@@ -307,8 +319,14 @@ test('worker fetches snapshot, updates status bar, handles zoom and actions clea
           ],
           truncated: false
         },
-        'workspace.open': { opened: true },
-        'editor.open': { opened: true },
+        'workspace.open': (params: { workspaceId: string }) => {
+          openedWorkspaces.push(params.workspaceId)
+          return { opened: true }
+        },
+        'editor.open': (params: { workspaceId: string; path: string }) => {
+          openedEditors.push(params)
+          return { opened: true }
+        },
         'statusBar.update': { ok: true }
       }
     })
@@ -355,6 +373,12 @@ test('worker fetches snapshot, updates status bar, handles zoom and actions clea
 
     const dash = (await worker.request('fleet.openDashboard', { scope: 'asks' })) as ActionResult
     assert.equal(dash.ok, true)
+    assert.deepEqual(openedWorkspaces, ['ws-fleet'])
+    assert.deepEqual(openedEditors, [{ workspaceId: 'ws-fleet', path: 'Agent Fleet.fleet' }])
+    assert.equal(
+      readFileSync(join(tmp, 'orca', 'projects', 'Agent Fleet', 'Agent Fleet.fleet'), 'utf8'),
+      '{"scope":"all"}\n'
+    )
 
     const td = (await worker.request('fleet.taskDetail', {
       taskId: 'agent-board-1078'
@@ -375,6 +399,73 @@ test('worker fetches snapshot, updates status bar, handles zoom and actions clea
     assert.equal(parseTaskDetail({}), null)
 
     assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('openDashboard falls back to local Home, ignores remote workspaces, and reports missing folder', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-fallback-'))
+  mkdirSync(join(tmp, 'orca', 'projects', 'Home'), { recursive: true })
+
+  try {
+    const { runner } = makeMockCli()
+    const opened: string[] = []
+    let workspaces: {
+      id: string
+      kind: 'folder' | 'worktree'
+      name: string
+      project: string
+      path: string
+      branch: string | null
+      hostId: string | null
+    }[] = [
+      {
+        id: 'ws-remote-fleet',
+        kind: 'folder',
+        name: 'Agent Fleet',
+        project: 'Agent Fleet',
+        path: '/Users/remote/orca/projects/Agent Fleet',
+        branch: null,
+        hostId: 'sunmacbook-air'
+      },
+      {
+        id: 'ws-home',
+        kind: 'folder',
+        name: 'Home',
+        project: 'Home',
+        path: join(tmp, 'orca', 'projects', 'Home'),
+        branch: null,
+        hostId: null
+      }
+    ]
+    const host = mockHost({
+      results: {
+        'workspace.list': () => ({ workspaces, truncated: false }),
+        'workspace.open': (params: { workspaceId: string }) => {
+          opened.push(params.workspaceId)
+          return { opened: true }
+        },
+        'editor.open': { opened: true },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const worker = await mountWorker(
+      { default: createWorker({ runner, home: tmp, disableTimer: true }) },
+      { host }
+    )
+
+    const fallbackRes = (await worker.request('fleet.openDashboard', {})) as ActionResult
+    assert.equal(fallbackRes.ok, true)
+    assert.deepEqual(opened, ['ws-home'])
+
+    workspaces = []
+    const missingRes = (await worker.request('fleet.openDashboard', { scope: 'fleet' })) as ActionResult
+    assert.equal(missingRes.ok, false)
+    assert.ok(missingRes.message.includes('No Agent Fleet or Home workspace found'))
+
     await worker.deactivate()
   } finally {
     rmSync(tmp, { recursive: true, force: true })
