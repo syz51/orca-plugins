@@ -1921,7 +1921,12 @@ export function bootFleetApp(surface: SurfaceMode): void {
 
   orca.plugin.on('fleet.focusScope', (payload) => {
     const next = (payload as { scope?: string })?.scope
-    if (next) selectScope(next)
+    if (next) {
+      if (mode === 'dashboard') {
+        void orca.storage.delete('requestedScope').catch(() => undefined)
+      }
+      selectScope(next)
+    }
   })
 
   orca.on('theme', () => render())

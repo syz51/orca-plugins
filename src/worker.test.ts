@@ -265,7 +265,6 @@ test('worker fetches snapshot, updates status bar, handles zoom and actions clea
   mkdirSync(join(tmp, '.local', 'share', 'agent-board-user'), { recursive: true })
   writeFileSync(join(tmp, '.local', 'share', 'agent-board-user', 'token'), 'demo-token\n', 'utf8')
   mkdirSync(join(tmp, 'orca', 'projects', 'Home'), { recursive: true })
-  mkdirSync(join(tmp, 'orca', 'projects', 'Agent Fleet'), { recursive: true })
 
   try {
     const { runner, calls } = makeMockCli()
@@ -295,15 +294,6 @@ test('worker fetches snapshot, updates status bar, handles zoom and actions clea
               name: 'Home',
               project: 'Home',
               path: join(tmp, 'orca', 'projects', 'Home'),
-              branch: null,
-              hostId: 'local'
-            },
-            {
-              id: 'ws-fleet',
-              kind: 'folder',
-              name: 'Agent Fleet',
-              project: 'Agent Fleet',
-              path: join(tmp, 'orca', 'projects', 'Agent Fleet'),
               branch: null,
               hostId: 'local'
             },
@@ -373,10 +363,10 @@ test('worker fetches snapshot, updates status bar, handles zoom and actions clea
 
     const dash = (await worker.request('fleet.openDashboard', { scope: 'asks' })) as ActionResult
     assert.equal(dash.ok, true)
-    assert.deepEqual(openedWorkspaces, ['ws-fleet'])
-    assert.deepEqual(openedEditors, [{ workspaceId: 'ws-fleet', path: 'Agent Fleet.fleet' }])
+    assert.deepEqual(openedWorkspaces, ['ws-home'])
+    assert.deepEqual(openedEditors, [{ workspaceId: 'ws-home', path: 'Agent Fleet.fleet' }])
     assert.equal(
-      readFileSync(join(tmp, 'orca', 'projects', 'Agent Fleet', 'Agent Fleet.fleet'), 'utf8'),
+      readFileSync(join(tmp, 'orca', 'projects', 'Home', 'Agent Fleet.fleet'), 'utf8'),
       '{"scope":"all"}\n'
     )
 
@@ -405,7 +395,7 @@ test('worker fetches snapshot, updates status bar, handles zoom and actions clea
   }
 })
 
-test('openDashboard falls back to local Home, ignores remote workspaces, and reports missing folder', async () => {
+test('openDashboard ignores remote workspaces and reports missing Home folder', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'af-fallback-'))
   mkdirSync(join(tmp, 'orca', 'projects', 'Home'), { recursive: true })
 
@@ -422,13 +412,22 @@ test('openDashboard falls back to local Home, ignores remote workspaces, and rep
       hostId: string | null
     }[] = [
       {
-        id: 'ws-remote-fleet',
+        id: 'ws-remote-home',
         kind: 'folder',
-        name: 'Agent Fleet',
-        project: 'Agent Fleet',
-        path: '/Users/remote/orca/projects/Agent Fleet',
+        name: 'Home',
+        project: 'Home',
+        path: '/Users/remote/orca/projects/Home',
         branch: null,
         hostId: 'sunmacbook-air'
+      },
+      {
+        id: 'ws-other',
+        kind: 'folder',
+        name: 'Scratch',
+        project: 'Scratch',
+        path: join(tmp, 'orca', 'projects', 'Scratch'),
+        branch: null,
+        hostId: 'local'
       },
       {
         id: 'ws-home',
@@ -464,7 +463,7 @@ test('openDashboard falls back to local Home, ignores remote workspaces, and rep
     workspaces = []
     const missingRes = (await worker.request('fleet.openDashboard', { scope: 'fleet' })) as ActionResult
     assert.equal(missingRes.ok, false)
-    assert.ok(missingRes.message.includes('No Agent Fleet or Home workspace found'))
+    assert.ok(missingRes.message.includes('No Home workspace found'))
 
     await worker.deactivate()
   } finally {
