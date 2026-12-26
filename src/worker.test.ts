@@ -3400,3 +3400,469 @@ test('dashboard ask card shows Web UI handoff when canAnswerAsks is false', asyn
     ui.cleanup()
   }
 })
+
+test('fleet.steer and fleet.cancel await initPromise, strip inherited agent env vars on local runs, and route cross-device runs via --user home', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-run-control-user-'))
+  mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
+  writeFileSync(
+    join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
+    'server = "https://board.example.test"\ndevice = "sunmacbook-air"\n',
+    'utf8'
+  )
+  const userHome = join(tmp, 'custom-user-home')
+  mkdirSync(userHome, { recursive: true })
+  writeFileSync(join(userHome, 'token'), 'full-user-token\n', 'utf8')
+  writeFileSync(
+    join(userHome, 'config.toml'),
+    'server = "https://board.example.test"\ndevice = "sunmacbook-air-user"\n',
+    'utf8'
+  )
+
+  const envBackup = {
+    BOARD_AGENT: process.env.BOARD_AGENT,
+    ORCA_AGENT_SESSION_ID: process.env.ORCA_AGENT_SESSION_ID,
+    T3CODE_THREAD_ID: process.env.T3CODE_THREAD_ID,
+    ANTIGRAVITY_CONVERSATION_ID: process.env.ANTIGRAVITY_CONVERSATION_ID,
+    BOARD_TOKEN: process.env.BOARD_TOKEN
+  }
+  process.env.BOARD_AGENT = 'antigravity:leaked-agent'
+  process.env.ORCA_AGENT_SESSION_ID = 'leaked-orca-session'
+  process.env.T3CODE_THREAD_ID = 'leaked-t3-thread'
+  process.env.ANTIGRAVITY_CONVERSATION_ID = 'leaked-agy-conv'
+  process.env.BOARD_TOKEN = 'ambient-token'
+
+  try {
+    const calls: {
+      bin: string
+      args: string[]
+      boardHome?: string
+      env: NodeJS.ProcessEnv
+    }[] = []
+    const runner: CliRunner = async (bin, args, options) => {
+      calls.push({ bin, args, boardHome: options.env.BOARD_HOME, env: options.env })
+      const cmd = args[0]
+      if (cmd === 'runs') {
+        return {
+          stdout: JSON.stringify([
+            {
+              id: 'run-local-1',
+              board: 'orca-plugins',
+              task_id: 'orca-plugins-13',
+              title: 'Local run',
+              kind: 'worker',
+              origin: 'managed',
+              runner: 'acp',
+              device: 'sunmacbook-air',
+              state: 'running'
+            },
+            {
+              id: 'run-remote-1',
+              board: 'orca-plugins',
+              task_id: 'orca-plugins-14',
+              title: 'Remote run on Pro',
+              kind: 'worker',
+              origin: 'managed',
+              runner: 'acp',
+              device: 'yizhemacbook-pro',
+              state: 'running'
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      if (cmd === 'steer' || cmd === 'cancel') {
+        const targetRun = args[args.indexOf('--') + 1]
+        if (targetRun === 'run-unlisted-remote' && options.env.BOARD_HOME !== userHome) {
+          throw new Error(
+            'board: forbidden: run run-unlisted-remote belongs to device yizhemacbook-pro'
+          )
+        }
+        return { stdout: JSON.stringify({ run_id: targetRun, ok: true }), stderr: '' }
+      }
+      if (cmd === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    // 1. Verify fleet.steer and fleet.cancel await initPromise before reading settings.boardBin
+    let resolveSettings!: (v: Record<string, unknown>) => void
+    const settingsReady = new Promise<Record<string, unknown>>((resolve) => {
+      resolveSettings = resolve
+    })
+    const handlers = new Map<
+      string,
+      (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+    >()
+    const fakeOrca = {
+      settings: {
+        get: () => settingsReady,
+        onDidChange: () => () => undefined
+      },
+      storage: {
+        get: async () => null,
+        set: async () => undefined,
+        delete: async () => undefined
+      },
+      host: {
+        call: async () => ({ workspaces: [], truncated: false })
+      },
+      panels: {
+        handle: (
+          name: string,
+          fn: (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+        ) => {
+          handlers.set(name, fn)
+        },
+        post: () => undefined
+      },
+      commands: { register: () => undefined },
+      events: { on: () => undefined },
+      log: () => undefined
+    }
+    createWorker({ runner, home: tmp, disableTimer: true })(fakeOrca as never)
+
+    const earlySteerPromise = handlers.get('fleet.steer')!(
+      { runId: 'run-local-1', message: 'check status' },
+      {}
+    ) as Promise<ActionResult>
+    const earlyCancelPromise = handlers.get('fleet.cancel')!(
+      { runId: 'run-local-1', reason: 'stop early' },
+      {}
+    ) as Promise<ActionResult>
+
+    // Neither call should have invoked the CLI before settings resolve
+    await Promise.resolve()
+    assert.equal(calls.filter((c) => c.args[0] === 'steer' || c.args[0] === 'cancel').length, 0)
+
+    resolveSettings({
+      boardBin: '/custom/bin/board',
+      boardUserHome: userHome,
+      boardWebUrl: 'https://board.example.test'
+    })
+
+    const [earlySteer, earlyCancel] = await Promise.all([earlySteerPromise, earlyCancelPromise])
+    assert.equal(earlySteer.ok, true)
+    assert.equal(earlyCancel.ok, true)
+    const earlySteerCall = calls.find((c) => c.args[0] === 'steer')
+    const earlyCancelCall = calls.find((c) => c.args[0] === 'cancel')
+    assert.equal(earlySteerCall?.bin, '/custom/bin/board')
+    assert.equal(earlyCancelCall?.bin, '/custom/bin/board')
+
+    // 2. Mount full worker and verify local isolation + proactive & reactive remote --user routing
+    calls.length = 0
+    const host = mockHost({
+      settings: {
+        boardBin: '/usr/local/bin/board',
+        boardUserHome: userHome,
+        boardWebUrl: 'https://board.example.test'
+      },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const worker = await mountWorker(
+      { default: createWorker({ runner, home: tmp, disableTimer: true }) },
+      { host }
+    )
+    await worker.request('fleet.snapshot', { force: true })
+    calls.length = 0
+
+    // Local steer & cancel: default token (no boardHome), agent env stripped
+    const localSteer = (await worker.request('fleet.steer', {
+      runId: 'run-local-1',
+      message: 'Keep going'
+    })) as ActionResult
+    assert.equal(localSteer.ok, true)
+    const localSteerCall = calls.find((c) => c.args[0] === 'steer')
+    assert.equal(localSteerCall?.boardHome, process.env.BOARD_HOME)
+    assert.notEqual(localSteerCall?.boardHome, userHome)
+    assert.equal(localSteerCall?.env.BOARD_AGENT, undefined)
+    assert.equal(localSteerCall?.env.ORCA_AGENT_SESSION_ID, undefined)
+    assert.equal(localSteerCall?.env.T3CODE_THREAD_ID, undefined)
+    assert.equal(localSteerCall?.env.ANTIGRAVITY_CONVERSATION_ID, undefined)
+
+    const localCancel = (await worker.request('fleet.cancel', {
+      runId: 'run-local-1',
+      reason: 'Done'
+    })) as ActionResult
+    assert.equal(localCancel.ok, true)
+    const localCancelCall = calls.find((c) => c.args[0] === 'cancel')
+    assert.equal(localCancelCall?.boardHome, process.env.BOARD_HOME)
+    assert.notEqual(localCancelCall?.boardHome, userHome)
+    assert.equal(localCancelCall?.env.BOARD_AGENT, undefined)
+    assert.equal(localCancelCall?.env.ORCA_AGENT_SESSION_ID, undefined)
+    assert.equal(localCancelCall?.env.T3CODE_THREAD_ID, undefined)
+    assert.equal(localCancelCall?.env.ANTIGRAVITY_CONVERSATION_ID, undefined)
+
+    // Known remote steer & cancel: routed proactively through boardHome: userHome with BOARD_TOKEN & agent env stripped
+    calls.length = 0
+    const remoteSteer = (await worker.request('fleet.steer', {
+      runId: 'run-remote-1',
+      message: 'Check Pro logs'
+    })) as ActionResult
+    assert.equal(remoteSteer.ok, true)
+    const remoteSteerCalls = calls.filter((c) => c.args[0] === 'steer')
+    assert.equal(remoteSteerCalls.length, 1)
+    assert.equal(remoteSteerCalls[0].boardHome, userHome)
+    assert.equal(remoteSteerCalls[0].env.BOARD_TOKEN, undefined)
+    assert.equal(remoteSteerCalls[0].env.BOARD_AGENT, undefined)
+    assert.equal(remoteSteerCalls[0].env.ANTIGRAVITY_CONVERSATION_ID, undefined)
+
+    calls.length = 0
+    const remoteCancel = (await worker.request('fleet.cancel', {
+      runId: 'run-remote-1',
+      reason: 'Stop Pro run'
+    })) as ActionResult
+    assert.equal(remoteCancel.ok, true)
+    const remoteCancelCalls = calls.filter((c) => c.args[0] === 'cancel')
+    assert.equal(remoteCancelCalls.length, 1)
+    assert.equal(remoteCancelCalls[0].boardHome, userHome)
+    assert.equal(remoteCancelCalls[0].env.BOARD_TOKEN, undefined)
+    assert.equal(remoteCancelCalls[0].env.BOARD_AGENT, undefined)
+
+    // Unlisted remote run (not in snapshot.runs): retries via --user home after cross-device 403
+    calls.length = 0
+    const unlistedSteer = (await worker.request('fleet.steer', {
+      runId: 'run-unlisted-remote',
+      message: 'Retry with user token'
+    })) as ActionResult
+    assert.equal(unlistedSteer.ok, true)
+    const unlistedSteerCalls = calls.filter((c) => c.args[0] === 'steer')
+    assert.equal(unlistedSteerCalls.length, 2)
+    assert.equal(unlistedSteerCalls[0].boardHome, process.env.BOARD_HOME)
+    assert.notEqual(unlistedSteerCalls[0].boardHome, userHome)
+    assert.equal(unlistedSteerCalls[1].boardHome, userHome)
+    assert.equal(unlistedSteerCalls[1].env.BOARD_TOKEN, undefined)
+    assert.equal(unlistedSteerCalls[1].env.BOARD_AGENT, undefined)
+
+    calls.length = 0
+    const unlistedCancel = (await worker.request('fleet.cancel', {
+      runId: 'run-unlisted-remote'
+    })) as ActionResult
+    assert.equal(unlistedCancel.ok, true)
+    const unlistedCancelCalls = calls.filter((c) => c.args[0] === 'cancel')
+    assert.equal(unlistedCancelCalls.length, 2)
+    assert.equal(unlistedCancelCalls[0].boardHome, process.env.BOARD_HOME)
+    assert.notEqual(unlistedCancelCalls[0].boardHome, userHome)
+    assert.equal(unlistedCancelCalls[1].boardHome, userHome)
+
+    await worker.deactivate()
+  } finally {
+    for (const [k, v] of Object.entries(envBackup)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('fleet.steer and fleet.cancel fall back from approver-only boardUserHome, record detectedApproverHomes, and format actionable cross-device errors', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-run-control-fallback-'))
+  mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
+  writeFileSync(
+    join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
+    'device = "sunmacbook-air"\n',
+    'utf8'
+  )
+
+  // Custom-named userHome whose server token is actually scoped --approver (no -approver suffix)
+  const disguisedApproverHome = join(tmp, 'disguised-approver')
+  mkdirSync(disguisedApproverHome, { recursive: true })
+  writeFileSync(join(disguisedApproverHome, 'token'), 'scoped-approver-tok\n', 'utf8')
+  writeFileSync(
+    join(disguisedApproverHome, 'config.toml'),
+    'device = "air-custom-key"\n',
+    'utf8'
+  )
+
+  try {
+    // 1. Disguised approver home on known remote run: falls back to default token and caches detectedApproverHomes
+    const calls1: { args: string[]; boardHome?: string }[] = []
+    let defaultSucceedsOnKnownRemote = false
+    const runner1: CliRunner = async (_bin, args, options) => {
+      calls1.push({ args, boardHome: options.env.BOARD_HOME })
+      const cmd = args[0]
+      if (cmd === 'runs') {
+        return {
+          stdout: JSON.stringify([
+            {
+              id: 'run-pro-1',
+              board: 'orca-plugins',
+              task_id: 'orca-plugins-13',
+              title: 'Pro run',
+              kind: 'worker',
+              origin: 'managed',
+              runner: 'acp',
+              device: 'yizhemacbook-pro',
+              state: 'running'
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      if (cmd === 'steer' || cmd === 'cancel') {
+        if (options.env.BOARD_HOME === disguisedApproverHome) {
+          const err = new Error('Command failed') as Error & { stderr?: string }
+          err.stderr = 'board: forbidden: approver tokens may only call approved-change endpoints\n'
+          throw err
+        }
+        const targetRun = args[args.indexOf('--') + 1]
+        if (targetRun === 'run-pro-1' && defaultSucceedsOnKnownRemote) {
+          return { stdout: JSON.stringify({ run_id: targetRun, ok: true }), stderr: '' }
+        }
+        throw new Error(
+          `board: forbidden: run ${targetRun} belongs to device yizhemacbook-pro\nnext: only the user or device yizhemacbook-pro may ${cmd} run ${targetRun}`
+        )
+      }
+      if (cmd === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    const host1 = mockHost({
+      settings: {
+        boardBin: '/usr/local/bin/board',
+        boardUserHome: disguisedApproverHome,
+        boardWebUrl: 'https://board.example.test'
+      },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const worker1 = await mountWorker(
+      { default: createWorker({ runner: runner1, home: tmp, disableTimer: true }) },
+      { host: host1 }
+    )
+    await worker1.request('fleet.snapshot', { force: true })
+    calls1.length = 0
+
+    // 1a. First steer tries disguisedApproverHome -> 403 approver -> records detectedApproverHomes -> falls back to default -> succeeds when allowed
+    defaultSucceedsOnKnownRemote = true
+    const fallbackOk = (await worker1.request('fleet.steer', {
+      runId: 'run-pro-1',
+      message: 'Fallback check'
+    })) as ActionResult
+    assert.equal(fallbackOk.ok, true)
+    const steerCalls1a = calls1.filter((c) => c.args[0] === 'steer')
+    assert.equal(steerCalls1a.length, 2)
+    assert.equal(steerCalls1a[0].boardHome, disguisedApproverHome)
+    assert.equal(steerCalls1a[1].boardHome, process.env.BOARD_HOME)
+    assert.notEqual(steerCalls1a[1].boardHome, disguisedApproverHome)
+
+    // 1b. Subsequent cancel skips disguisedApproverHome (cached in detectedApproverHomes) and formats actionable error with Web UI link
+    defaultSucceedsOnKnownRemote = false
+    calls1.length = 0
+    const cancelAfterDetect = (await worker1.request('fleet.cancel', {
+      runId: 'run-pro-1',
+      reason: 'Stop'
+    })) as ActionResult
+    assert.equal(cancelAfterDetect.ok, false)
+    assert.ok(cancelAfterDetect.message.includes('--approver'))
+    assert.ok(cancelAfterDetect.message.includes('--user'))
+    assert.ok(cancelAfterDetect.message.includes('yizhemacbook-pro'))
+    assert.ok(cancelAfterDetect.message.includes('https://board.example.test/runs/run-pro-1'))
+    const cancelCalls1b = calls1.filter((c) => c.args[0] === 'cancel')
+    assert.equal(cancelCalls1b.length, 1)
+    assert.equal(cancelCalls1b[0].boardHome, process.env.BOARD_HOME)
+    assert.notEqual(cancelCalls1b[0].boardHome, disguisedApproverHome)
+
+    await worker1.deactivate()
+
+    // 2. Unlisted remote run with disguised approver home: default 403 -> retry approver home -> caches approver -> returns actionable error without 2nd default call
+    const calls2: { args: string[]; boardHome?: string }[] = []
+    const runner2: CliRunner = async (_bin, args, options) => {
+      calls2.push({ args, boardHome: options.env.BOARD_HOME })
+      const cmd = args[0]
+      if (cmd === 'steer') {
+        if (options.env.BOARD_HOME === disguisedApproverHome) {
+          throw new Error('board: forbidden: approver tokens may only call approved-change endpoints')
+        }
+        throw new Error('board: forbidden: run run-unlisted-2 belongs to device yizhemacbook-pro')
+      }
+      if (cmd === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+    const worker2 = await mountWorker(
+      { default: createWorker({ runner: runner2, home: tmp, disableTimer: true }) },
+      { host: host1 }
+    )
+    calls2.length = 0
+    const unlistedApproverErr = (await worker2.request('fleet.steer', {
+      runId: 'run-unlisted-2',
+      message: 'Ping'
+    })) as ActionResult
+    assert.equal(unlistedApproverErr.ok, false)
+    assert.ok(unlistedApproverErr.message.includes('--approver'))
+    assert.ok(unlistedApproverErr.message.includes('https://board.example.test/runs/run-unlisted-2'))
+    assert.ok(unlistedApproverErr.message.includes('yizhemacbook-pro'))
+    const steerCalls2 = calls2.filter((c) => c.args[0] === 'steer')
+    assert.equal(steerCalls2.length, 2)
+    assert.equal(steerCalls2[0].boardHome, process.env.BOARD_HOME)
+    assert.notEqual(steerCalls2[0].boardHome, disguisedApproverHome)
+    assert.equal(steerCalls2[1].boardHome, disguisedApproverHome)
+
+    // Repeat call skips disguisedApproverHome
+    calls2.length = 0
+    const repeatErr = (await worker2.request('fleet.steer', {
+      runId: 'run-unlisted-2',
+      message: 'Ping again'
+    })) as ActionResult
+    assert.equal(repeatErr.ok, false)
+    assert.equal(calls2.filter((c) => c.args[0] === 'steer').length, 1)
+    assert.equal(calls2.filter((c) => c.args[0] === 'steer')[0].boardHome, process.env.BOARD_HOME)
+    assert.notEqual(
+      calls2.filter((c) => c.args[0] === 'steer')[0].boardHome,
+      disguisedApproverHome
+    )
+    await worker2.deactivate()
+
+    // 3. No --user token AND no boardWebUrl configured: actionable error points to owning device and Board Web UI without broken URL, while non-cross-device errors pass through verbatim
+    const noTokenRunner: CliRunner = async (_bin, args) => {
+      if (args[0] === 'steer') {
+        throw new Error('board: forbidden: run run-pro-9 belongs to device yizhemacbook-pro')
+      }
+      if (args[0] === 'cancel') {
+        throw new Error('board: conflict: run run-local-done is already finished')
+      }
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+    const hostNoTokenNoWeb = mockHost({
+      settings: {
+        boardBin: '/usr/local/bin/board',
+        boardUserHome: join(tmp, 'missing-user-home'),
+        boardWebUrl: ''
+      },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const worker3 = await mountWorker(
+      { default: createWorker({ runner: noTokenRunner, home: tmp, disableTimer: true }) },
+      { host: hostNoTokenNoWeb }
+    )
+    const noWebErr = (await worker3.request('fleet.steer', {
+      runId: 'run-pro-9',
+      message: 'Check'
+    })) as ActionResult
+    assert.equal(noWebErr.ok, false)
+    assert.ok(noWebErr.message.includes('--user'))
+    assert.ok(noWebErr.message.includes('yizhemacbook-pro'))
+    assert.ok(noWebErr.message.includes('Board Web UI'))
+    assert.ok(!noWebErr.message.includes('undefined'))
+
+    const nonCrossErr = (await worker3.request('fleet.cancel', {
+      runId: 'run-local-done'
+    })) as ActionResult
+    assert.equal(nonCrossErr.ok, false)
+    assert.equal(nonCrossErr.message, 'board: conflict: run run-local-done is already finished')
+
+    await worker3.deactivate()
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
