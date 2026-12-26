@@ -30,14 +30,83 @@ export type CliRunner = (
   options: { env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal }
 ) => Promise<CliExecResult>
 
+const DEVICE_NAME_RE = /^[a-zA-Z0-9._-]+$/
+
+function readBufferOrString(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value instanceof Uint8Array) return new TextDecoder('utf-8').decode(value)
+  return ''
+}
+
+function cleanCliLines(raw: string): string {
+  const lines = raw
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  if (lines.length === 0) return ''
+  const strippedFirst = lines[0].replace(/^board:\s*/i, '')
+  if (strippedFirst.length > 0) {
+    lines[0] = strippedFirst
+  }
+  return lines.join('\n')
+}
+
+export function extractCliErrorMessage(
+  err: unknown,
+  timeoutMs?: number,
+  aborted?: boolean
+): string {
+  const e = asObj(err)
+  if (aborted || e.name === 'AbortError' || e.code === 'ABORT_ERR') {
+    return 'Request cancelled'
+  }
+
+  const stderrClean = cleanCliLines(readBufferOrString(e.stderr))
+  if (stderrClean) return stderrClean
+
+  if (
+    e.code === 'ETIMEDOUT' ||
+    (e.killed === true && (e.signal === 'SIGTERM' || e.signal === 'SIGKILL'))
+  ) {
+    if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      return `Command timed out after ${Math.round(timeoutMs / 1000)}s`
+    }
+    return 'Command timed out'
+  }
+
+  const rawMessage = err instanceof Error ? err.message : String(err)
+  if (rawMessage.startsWith('Command failed:')) {
+    const rest = rawMessage.split('\n').slice(1).join('\n')
+    const cleaned = cleanCliLines(rest)
+    if (cleaned) return cleaned
+  }
+  return rawMessage.trim() || 'Board CLI command failed'
+}
+
+export function isSurfaceConflictError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err)
+  return (
+    /\bversion_conflict\b/i.test(msg) ||
+    /\bactive_surface_conflict\b/i.test(msg) ||
+    /already\s+(?:actively\s+)?surfaced/i.test(msg) ||
+    /ownership\s+transitioned\s+during\s+surfacing/i.test(msg)
+  )
+}
+
 export const defaultCliRunner: CliRunner = async (bin, args, options) => {
-  const { stdout, stderr } = await execFileAsync(bin, args, {
-    env: options.env,
-    timeout: options.timeoutMs,
-    maxBuffer: 12 * 1024 * 1024,
-    signal: options.signal
-  })
-  return { stdout, stderr }
+  try {
+    const { stdout, stderr } = await execFileAsync(bin, args, {
+      env: options.env,
+      timeout: options.timeoutMs,
+      maxBuffer: 12 * 1024 * 1024,
+      signal: options.signal
+    })
+    return { stdout, stderr }
+  } catch (err) {
+    const message = extractCliErrorMessage(err, options.timeoutMs, options.signal?.aborted)
+    throw new Error(message, { cause: err })
+  }
 }
 
 export function expandHome(inputPath: string, home = homedir()): string {
@@ -47,21 +116,55 @@ export function expandHome(inputPath: string, home = homedir()): string {
   return trimmed
 }
 
-export function detectBoardWebUrl(home = homedir()): string | null {
-  const candidates = [
+function boardConfigCandidates(home: string): string[] {
+  return [
     join(home, '.local', 'share', 'agent-board', 'config.toml'),
     join(home, '.config', 'board', 'config.toml')
   ]
-  for (const cfg of candidates) {
+}
+
+function readTopLevelTomlString(raw: string, key: string): string | null {
+  const keyRe = new RegExp(`^\\s*${key}\\s*=\\s*(?:"([^"\\r\\n]+)"|'([^'\\r\\n]+)')\\s*(?:#.*)?$`)
+  for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    if (trimmed.startsWith('[')) break
+    const m = line.match(keyRe)
+    if (m) {
+      const value = (m[1] ?? m[2] ?? '').trim()
+      if (value) return value
+    }
+  }
+  return null
+}
+
+export function detectBoardWebUrl(home = homedir()): string | null {
+  for (const cfg of boardConfigCandidates(home)) {
     if (!existsSync(cfg)) continue
     try {
       const raw = readFileSync(cfg, 'utf8')
-      const m = raw.match(/^\s*server\s*=\s*"([^"]+)"/m)
-      if (m && /^https?:\/\//i.test(m[1])) {
-        return m[1].replace(/\/+$/, '')
+      const value = readTopLevelTomlString(raw, 'server')
+      if (value && /^https?:\/\//i.test(value)) {
+        return value.replace(/\/+$/, '')
       }
     } catch {
       // Ignore unreadable config file; user can set boardWebUrl override.
+    }
+  }
+  return null
+}
+
+export function detectBoardDevice(home = homedir()): string | null {
+  for (const cfg of boardConfigCandidates(home)) {
+    if (!existsSync(cfg)) continue
+    try {
+      const raw = readFileSync(cfg, 'utf8')
+      const value = readTopLevelTomlString(raw, 'device')
+      if (value && DEVICE_NAME_RE.test(value)) {
+        return value
+      }
+    } catch {
+      // Ignore unreadable config file.
     }
   }
   return null
