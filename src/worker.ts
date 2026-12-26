@@ -44,11 +44,16 @@ const DEFAULT_SETTINGS: PluginSettings = {
   autoFollowWorkspace: false
 }
 
+const TOGGLE_DEBOUNCE_MS = 350
+
 let activeStop: (() => void) | null = null
 
-export function createWorker(opts: { runner?: CliRunner; home?: string; disableTimer?: boolean } = {}) {
+export function createWorker(
+  opts: { runner?: CliRunner; home?: string; disableTimer?: boolean; now?: () => number } = {}
+) {
   return function activateWorker(orca: OrcaWorkerApi): void {
     const home = opts.home ?? homedir()
+    const now = opts.now ?? Date.now
     const client = new BoardClient(opts.runner, home)
 
     let settings: PluginSettings = { ...DEFAULT_SETTINGS }
@@ -56,6 +61,8 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
     let updatedAt = 0
     let lastError: string | null = null
     let focusedBoard: string | null = null
+    let lastNonFleetWorkspaceId: string | null = null
+    let lastToggleAt = -TOGGLE_DEBOUNCE_MS
     let seenAskIds: Set<number> | null = null
     let pollTimer: ReturnType<typeof setInterval> | null = null
     let inFlight: Promise<FleetStatePayload> | null = null
@@ -102,6 +109,41 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
       }
     }
 
+    const findHomeWorkspace = <
+      T extends {
+        id: string
+        kind: string
+        name: string
+        project?: string | null
+        path: string
+        hostId: string | null
+      }
+    >(
+      workspaces: readonly T[]
+    ): T | undefined => {
+      const isLocal = (hostId: string | null) => hostId === 'local' || hostId === null
+      return (
+        workspaces.find(
+          (w) =>
+            isLocal(w.hostId) &&
+            (w.path.endsWith('/orca/projects/Home') ||
+              w.name === 'Home' ||
+              w.name === 'My Workspace' ||
+              w.project === 'Home')
+        ) ?? workspaces.find((w) => isLocal(w.hostId) && w.kind === 'folder')
+      )
+    }
+
+    const rememberPreviousWorkspace = async (
+      workspaceId: string | undefined,
+      homeId: string | undefined
+    ): Promise<void> => {
+      if (!workspaceId || !homeId || workspaceId === homeId) return
+      if (lastNonFleetWorkspaceId === workspaceId) return
+      lastNonFleetWorkspaceId = workspaceId
+      await orca.storage.set('lastNonFleetWorkspaceId', workspaceId).catch(() => undefined)
+    }
+
     const syncFocusedWorkspace = async (): Promise<void> => {
       try {
         const ctx = await orca.host.call('workspace.readContext')
@@ -112,6 +154,8 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
         const wsList = await orca.host
           .call('workspace.list')
           .catch(() => ({ workspaces: [], truncated: false }))
+        const homeWs = findHomeWorkspace(wsList.workspaces)
+        await rememberPreviousWorkspace(ctx.workspaceId, homeWs?.id)
         const matchedWs = ctx.workspaceId
           ? wsList.workspaces.find((w) => w.id === ctx.workspaceId)
           : undefined
@@ -171,27 +215,18 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
       return inFlight
     }
 
-    const openDashboardTab = async (scope?: string): Promise<ActionResult> => {
-      try {
-        const { workspaces } = await orca.host.call('workspace.list')
-        const isLocal = (hostId: string | null) => hostId === 'local' || hostId === null
-        const homeWs =
-          workspaces.find(
-            (w) =>
-              isLocal(w.hostId) &&
-              (w.path.endsWith('/orca/projects/Home') ||
-                w.name === 'Home' ||
-                w.name === 'My Workspace' ||
-                w.project === 'Home')
-          ) ?? workspaces.find((w) => isLocal(w.hostId) && w.kind === 'folder')
-
-        if (!homeWs) {
-          return {
-            ok: false,
-            message: 'No Home workspace found. Use tab bar + → Agent Fleet Dashboard in any workspace.'
-          }
+    const openHomeDashboard = async (
+      homeWs: { id: string; path: string } | undefined,
+      scope?: string
+    ): Promise<ActionResult> => {
+      if (!homeWs) {
+        return {
+          ok: false,
+          message: 'No Home workspace found. Use tab bar + → Agent Fleet Dashboard in any workspace.'
         }
+      }
 
+      try {
         const fleetFile = join(homeWs.path, 'Agent Fleet.fleet')
         if (!existsSync(homeWs.path)) mkdirSync(homeWs.path, { recursive: true })
         if (!existsSync(fleetFile)) {
@@ -222,6 +257,64 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
           ok: false,
           message: `Open via tab bar + → Agent Fleet Dashboard (${msg})`
         }
+      }
+    }
+
+    const openDashboardTab = async (scope?: string): Promise<ActionResult> => {
+      try {
+        const [ctx, { workspaces }] = await Promise.all([
+          orca.host.call('workspace.readContext').catch(() => null),
+          orca.host.call('workspace.list')
+        ])
+        const homeWs = findHomeWorkspace(workspaces)
+        await rememberPreviousWorkspace(ctx?.workspaceId, homeWs?.id)
+        return await openHomeDashboard(homeWs, scope)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return {
+          ok: false,
+          message: `Open via tab bar + → Agent Fleet Dashboard (${msg})`
+        }
+      }
+    }
+
+    const toggleDashboard = async (): Promise<ActionResult> => {
+      const nowMs = now()
+      if (nowMs - lastToggleAt < TOGGLE_DEBOUNCE_MS) {
+        return { ok: true, message: 'Agent Fleet' }
+      }
+      lastToggleAt = nowMs
+
+      try {
+        const [ctx, { workspaces }] = await Promise.all([
+          orca.host.call('workspace.readContext').catch(() => null),
+          orca.host.call('workspace.list')
+        ])
+        const homeWs = findHomeWorkspace(workspaces)
+
+        if (homeWs && ctx?.workspaceId === homeWs.id) {
+          let targetId = lastNonFleetWorkspaceId
+          if (!targetId) {
+            const stored = await orca.storage.get('lastNonFleetWorkspaceId').catch(() => null)
+            if (typeof stored === 'string' && stored) targetId = stored
+          }
+          if (targetId && targetId !== homeWs.id && workspaces.some((w) => w.id === targetId)) {
+            try {
+              await orca.host.call('workspace.open', { workspaceId: targetId })
+              return { ok: true, message: 'Returned to previous workspace' }
+            } catch {
+              // Fall through to workspace history back
+            }
+          }
+          await orca.host.call('commands.run', { action: 'worktree.history.back' })
+          return { ok: true, message: 'Returned to previous workspace' }
+        }
+
+        await rememberPreviousWorkspace(ctx?.workspaceId, homeWs?.id)
+        return await openHomeDashboard(homeWs)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return { ok: false, message: `Could not toggle Agent Fleet (${msg})` }
       }
     }
 
@@ -511,9 +604,10 @@ export function createWorker(opts: { runner?: CliRunner; home?: string; disableT
     })
 
     orca.panels.handle('fleet.openDashboard', async (input) => openDashboardTab(input?.scope))
+    orca.panels.handle('fleet.toggleDashboard', async () => toggleDashboard())
 
     orca.commands.register('agent-fleet.openDashboard', async () => {
-      const res = await openDashboardTab()
+      const res = await toggleDashboard()
       return res.message
     })
 

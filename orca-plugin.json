@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agent-fleet",
   "name": "Agent Fleet",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Zero-fork Agent Board fleet cockpit for Orca: full-window dashboard, Up Next/Proposals/Backlog/Icebox/Closed board tiers, fleet-wide search, run logs, file leases, inline ask replies, worker steer/cancel/surface, and live status bar.",
   "license": "MIT",
   "repository": "https://github.com/syz51/orca-plugins",
@@ -50,7 +50,7 @@
         "text": "Fleet",
         "icon": "activity",
         "tone": "neutral",
-        "tooltip": "Agent Fleet — click to open full dashboard",
+        "tooltip": "Agent Fleet — click to toggle full dashboard",
         "alignment": "right",
         "command": "agent-fleet.openDashboard"
       },
@@ -67,7 +67,7 @@
     "commands": [
       {
         "id": "agent-fleet.openDashboard",
-        "title": "Agent Fleet: Open Full Dashboard",
+        "title": "Agent Fleet: Toggle Full Dashboard",
         "when": "global"
       },
       {
