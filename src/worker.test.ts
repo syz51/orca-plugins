@@ -1,6 +1,7 @@
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import {
   computeStatusBar,
@@ -907,4 +908,79 @@ test('worker supports global search (merging icebox), ask history, runs, run log
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
+})
+
+test('dashboard CSS locks viewport shell, fixed left rail width, and stable scrollbar gutters across boards', () => {
+  const cssPath = fileURLToPath(new URL('./ui/styles.css', import.meta.url))
+  const css = readFileSync(cssPath, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+
+  const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const findRule = (source: string, selector: string): { body: string; index: number } | null => {
+    const re = new RegExp(`(?:^|[}\\s])${escapeRe(selector)}\\s*\\{([^{}]*)\\}`, 'm')
+    const match = re.exec(source)
+    return match ? { body: match[1], index: match.index } : null
+  }
+  const hasDecl = (body: string, prop: string, val: string): boolean => {
+    const re = new RegExp(`${escapeRe(prop)}\\s*:\\s*${escapeRe(val)}\\s*(?:;|$)`)
+    return re.test(body)
+  }
+
+  const htmlBody = findRule(css, 'html, body')
+  assert.ok(htmlBody, 'html, body rule should exist')
+  assert.ok(hasDecl(htmlBody.body, 'height', '100%'))
+  assert.ok(hasDecl(htmlBody.body, 'overflow', 'hidden'))
+
+  const app = findRule(css, '#app')
+  assert.ok(app, '#app rule should bind viewport height so .app-root height:100% resolves')
+  assert.ok(hasDecl(app.body, 'width', '100%'))
+  assert.ok(hasDecl(app.body, 'height', '100%'))
+  assert.ok(hasDecl(app.body, 'overflow', 'hidden'))
+
+  const layout = findRule(css, '.dashboard-layout')
+  assert.ok(layout, '.dashboard-layout rule should exist')
+  assert.ok(hasDecl(layout.body, 'grid-template-columns', '220px minmax(0, 1fr)'))
+  assert.ok(hasDecl(layout.body, 'grid-template-rows', 'minmax(0, 1fr)'))
+  assert.ok(hasDecl(layout.body, 'overflow', 'hidden'))
+
+  const rail = findRule(css, '.rail')
+  assert.ok(rail, '.rail rule should exist')
+  assert.ok(hasDecl(rail.body, 'width', '220px'))
+  assert.ok(hasDecl(rail.body, 'min-width', '220px'))
+  assert.ok(hasDecl(rail.body, 'max-width', '220px'))
+  assert.ok(hasDecl(rail.body, 'min-height', '0'))
+  assert.ok(hasDecl(rail.body, 'overflow-y', 'auto'))
+  assert.ok(hasDecl(rail.body, 'overflow-x', 'hidden'))
+  assert.ok(hasDecl(rail.body, 'scrollbar-gutter', 'stable'))
+
+  const railChildren = findRule(css, '.rail > *')
+  assert.ok(railChildren, '.rail > * should prevent vertical flex shrinking when scrolling')
+  assert.ok(hasDecl(railChildren.body, 'flex-shrink', '0'))
+
+  const narrowMediaMatch = /@media\s*\(\s*max-width:\s*720px\s*\)\s*\{([\s\S]*?)\n\}/.exec(css)
+  assert.ok(narrowMediaMatch, '@media (max-width: 720px) override should exist')
+  assert.ok(
+    narrowMediaMatch.index > rail.index,
+    '@media (max-width: 720px) must appear after base .rail so narrow width override wins'
+  )
+  const narrowRail = findRule(narrowMediaMatch[1], '.rail')
+  assert.ok(narrowRail, 'narrow .rail override should exist')
+  assert.ok(hasDecl(narrowRail.body, 'width', '100%'))
+  assert.ok(hasDecl(narrowRail.body, 'min-width', '0'))
+  assert.ok(hasDecl(narrowRail.body, 'max-width', 'none'))
+
+  for (const sel of ['.main-canvas', '.sidebar-canvas', '.detail-body']) {
+    const rule = findRule(css, sel)
+    assert.ok(rule, `${sel} rule should exist`)
+    assert.ok(hasDecl(rule.body, 'min-height', '0'))
+    assert.ok(hasDecl(rule.body, 'overflow-y', 'auto'))
+    assert.ok(hasDecl(rule.body, 'overflow-x', 'hidden'))
+    assert.ok(hasDecl(rule.body, 'scrollbar-gutter', 'stable'))
+    const childrenRule = findRule(css, `${sel} > *`)
+    assert.ok(childrenRule && hasDecl(childrenRule.body, 'flex-shrink', '0'))
+  }
+
+  const cols2 = findRule(css, '.cols-2')
+  assert.ok(cols2, '.cols-2 rule should exist')
+  assert.ok(hasDecl(cols2.body, 'grid-template-columns', 'minmax(0, 1.25fr) minmax(0, 0.95fr)'))
+  assert.ok(hasDecl(cols2.body, 'min-width', '0'))
 })
