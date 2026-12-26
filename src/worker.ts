@@ -304,6 +304,16 @@ function isUserOnlyError(err: unknown): boolean {
   return /only the user may do this/i.test(extractErrorText(err))
 }
 
+function extractCrossDeviceOwner(err: unknown): string | null {
+  const text = extractErrorText(err)
+  const m =
+    text.match(/\brun\s+\S+\s+belongs\s+to\s+device\s+([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*)/i) ??
+    text.match(
+      /\bonly\s+the\s+user\s+or\s+device\s+([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*)\s+may\s+(?:steer|cancel)\b/i
+    )
+  return m ? m[1] : null
+}
+
 let activeStop: (() => void) | null = null
 
 export function createWorker(
@@ -977,38 +987,129 @@ export function createWorker(
       }
     })
 
+    const formatCrossDeviceRunControlError = (
+      action: 'steer' | 'cancel',
+      runId: string,
+      ownerDevice: string
+    ): string => {
+      const webUrl = resolveWebUrl()
+      const authMode = resolveAnswerAuthMode()
+      const userHomeLabel = settings.boardUserHome.trim() || 'boardUserHome'
+      const prefix =
+        authMode === 'approver'
+          ? `Cannot ${action} ${runId} on ${ownerDevice}: ${userHomeLabel} has a scoped --approver token, and cross-device ${action} requires a --user token.`
+          : `Cannot ${action} ${runId} on ${ownerDevice}: cross-device ${action} requires a --user token in ${userHomeLabel}.`
+      if (webUrl) {
+        return `${prefix} Use Board Web UI (${webUrl}/runs/${runId}) or ${action} from ${ownerDevice}.`
+      }
+      return `${prefix} ${action === 'steer' ? 'Steer' : 'Cancel'} from ${ownerDevice} or use the Board Web UI.`
+    }
+
+    const runControlCommand = async (
+      action: 'steer' | 'cancel',
+      runId: string,
+      args: string[],
+      positionalArgs: string[],
+      signal?: AbortSignal
+    ): Promise<ActionResult> => {
+      const gen = authGeneration
+      const userHome = expandHome(settings.boardUserHome, home)
+      const authMode = resolveAnswerAuthMode()
+      const localDevice = detectBoardDevice(home)
+      const knownRun = snapshot.runs.find((r) => r.id === runId)
+      const knownRunDevice =
+        knownRun?.device && knownRun.device !== 'unknown' ? knownRun.device : null
+      const isKnownRemote = Boolean(localDevice && knownRunDevice && knownRunDevice !== localDevice)
+
+      const execDefault = () =>
+        client.runJson(settings.boardBin, args, {
+          isolateAgentEnv: true,
+          positionalArgs,
+          signal
+        }) as Promise<Record<string, unknown> | null>
+
+      const execUser = () =>
+        client.runJson(settings.boardBin, args, {
+          boardHome: userHome,
+          isolateAgentEnv: true,
+          positionalArgs,
+          signal
+        }) as Promise<Record<string, unknown> | null>
+
+      const okResult = (out: Record<string, unknown> | null): ActionResult => {
+        void refresh()
+        return {
+          ok: true,
+          message: action === 'steer' ? `Sent steer to ${runId}` : `Cancelled ${runId}`,
+          detail: out ?? undefined
+        }
+      }
+
+      try {
+        if (isKnownRemote && authMode === 'user' && userHome) {
+          try {
+            const out = await execUser()
+            return okResult(out)
+          } catch (err) {
+            if (isApproverOnlyError(err)) {
+              if (authGeneration === gen) detectedApproverHomes.add(userHome)
+              const out = await execDefault()
+              return okResult(out)
+            }
+            throw err
+          }
+        }
+
+        try {
+          const out = await execDefault()
+          return okResult(out)
+        } catch (err) {
+          const ownerDevice = extractCrossDeviceOwner(err)
+          if (ownerDevice && authMode === 'user' && userHome) {
+            try {
+              const out = await execUser()
+              return okResult(out)
+            } catch (userErr) {
+              if (isApproverOnlyError(userErr)) {
+                if (authGeneration === gen) detectedApproverHomes.add(userHome)
+                return {
+                  ok: false,
+                  message: formatCrossDeviceRunControlError(action, runId, ownerDevice)
+                }
+              }
+              throw userErr
+            }
+          }
+          throw err
+        }
+      } catch (err) {
+        const ownerDevice = extractCrossDeviceOwner(err)
+        if (ownerDevice) {
+          return {
+            ok: false,
+            message: formatCrossDeviceRunControlError(action, runId, ownerDevice)
+          }
+        }
+        return { ok: false, message: err instanceof Error ? err.message : String(err) }
+      }
+    }
+
     orca.panels.handle('fleet.steer', async ({ runId, message }, { signal }) => {
+      await initPromise
       const trimmed = message?.trim() ?? ''
       if (!runId || !trimmed) return { ok: false, message: 'Run ID and message are required' }
       if (!RUN_ID_RE.test(runId)) return { ok: false, message: 'Invalid run ID' }
-      try {
-        const out = (await client.runJson(settings.boardBin, ['steer'], {
-          positionalArgs: [runId, trimmed],
-          signal
-        })) as Record<string, unknown> | null
-        void refresh()
-        return { ok: true, message: `Sent steer to ${runId}`, detail: out ?? undefined }
-      } catch (err) {
-        return { ok: false, message: err instanceof Error ? err.message : String(err) }
-      }
+      return runControlCommand('steer', runId, ['steer'], [runId, trimmed], signal)
     })
 
     orca.panels.handle('fleet.cancel', async ({ runId, reason }, { signal }) => {
+      await initPromise
       if (!runId) return { ok: false, message: 'Run ID is required' }
       if (!RUN_ID_RE.test(runId)) return { ok: false, message: 'Invalid run ID' }
       const args = ['cancel']
       const trimmedReason = reason?.trim()
       if (trimmedReason) args.push(`--reason=${trimmedReason}`)
-      try {
-        const out = (await client.runJson(settings.boardBin, args, {
-          positionalArgs: [runId],
-          signal
-        })) as Record<string, unknown> | null
-        void refresh()
-        return { ok: true, message: `Cancelled ${runId}`, detail: out ?? undefined }
-      } catch (err) {
-        return { ok: false, message: err instanceof Error ? err.message : String(err) }
-      }
+      return runControlCommand('cancel', runId, args, [runId], signal)
     })
 
     const answerAskWithApprover = async (
