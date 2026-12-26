@@ -286,13 +286,6 @@ export function parseUsage(raw: unknown): FleetUsage | null {
       typeof sd.percent === 'number' && typeof sd.resets_at === 'string'
         ? { percent: sd.percent, resetsAt: sd.resets_at }
         : null
-  async fetchTaskDetail(
-    binPath: string,
-    taskId: string,
-    signal?: AbortSignal
-  ): Promise<FleetTaskDetail | null> {
-    const raw = await this.runJson(binPath, ['show', taskId], { signal })
-    return parseTaskDetail(raw)
   }
 }
 
@@ -447,13 +440,6 @@ export function computeStatusBar(
   return {
     fleet: { text: fleetText, tone: fleetTone, tooltip: fleetTooltip },
     quota: { text: quotaText, tone: quotaTone, tooltip: quotaTooltip }
-  async fetchTaskDetail(
-    binPath: string,
-    taskId: string,
-    signal?: AbortSignal
-  ): Promise<FleetTaskDetail | null> {
-    const raw = await this.runJson(binPath, ['show', taskId], { signal })
-    return parseTaskDetail(raw)
   }
 }
 
@@ -529,6 +515,8 @@ export class BoardClient {
       tasks: merged,
       recentDone: parseTasks(doneRaw)
     }
+  }
+
   async fetchTaskDetail(
     binPath: string,
     taskId: string,
