@@ -51,7 +51,6 @@ interface UiState {
   boardFilter: string
   queueFilter: string
   queuePriority: string // '' | 'p1' | 'p2' | 'p3'
-  queueAutoOnly: boolean
   // Global search
   searchQuery: string
   searchBoard: string // '' = all boards
@@ -266,7 +265,6 @@ export function bootFleetApp(surface: SurfaceMode): void {
     boardFilter: '',
     queueFilter: '',
     queuePriority: '',
-    queueAutoOnly: false,
     searchQuery: '',
     searchBoard: '',
     searchIncludeIcebox: true,
@@ -407,7 +405,9 @@ export function bootFleetApp(surface: SurfaceMode): void {
       if (res.ok && state.activeTaskId) {
         void fetchTaskDetail(state.activeTaskId)
       }
-      if (res.ok && state.scope === 'asks' && state.asksFilter !== 'open') {
+      const viewingAsks =
+        state.scope === 'asks' || (state.surface === 'sidebar' && state.sidebarTab === 'asks')
+      if (res.ok && viewingAsks && state.asksFilter !== 'open') {
         void loadAsks(state.asksFilter)
       }
     } catch (err) {
@@ -452,13 +452,13 @@ export function bootFleetApp(surface: SurfaceMode): void {
       state.prevScopeBeforeSearch = state.scope
       state.scope = 'search'
     }
+    const reqId = ++searchSeq
     if (!trimmed) {
       state.searchResult = null
       state.searching = false
       render()
       return
     }
-    const reqId = ++searchSeq
     state.searching = true
     render()
     try {
@@ -1498,6 +1498,9 @@ export function bootFleetApp(surface: SurfaceMode): void {
     const run =
       (state.runsList?.runs ?? []).find((r) => r.id === runId) ??
       (state.data?.snapshot.runs ?? []).find((r) => r.id === runId) ??
+      Object.values(state.taskRunsCache)
+        .flat()
+        .find((r) => r.id === runId) ??
       null
 
     const header = el(
@@ -1506,6 +1509,9 @@ export function bootFleetApp(surface: SurfaceMode): void {
       el(
         'div',
         { className: 'badges' },
+        state.surface === 'sidebar'
+          ? el('button', { className: 'btn', type: 'button', onClick: closeRunLogs }, '← Back')
+          : null,
         el('span', { className: 'mono', style: 'font-weight:650;' }, `Run Logs · ${runId.slice(0, 18)}`)
       ),
       el(
@@ -1513,7 +1519,9 @@ export function bootFleetApp(surface: SurfaceMode): void {
         { className: 'btn-group' },
         el('button', { className: 'btn', type: 'button', onClick: () => void copyText(runId, 'run ID') }, 'Copy ID'),
         el('button', { className: 'btn mono', type: 'button', onClick: () => void fetchRunLogs(runId) }, '↻'),
-        el('button', { className: 'btn', type: 'button', onClick: closeRunLogs }, '✕')
+        state.surface === 'dashboard'
+          ? el('button', { className: 'btn', type: 'button', onClick: closeRunLogs }, '✕')
+          : null
       )
     )
 
@@ -1606,7 +1614,10 @@ export function bootFleetApp(surface: SurfaceMode): void {
 
     return el(
       'div',
-      { className: 'detail-drawer', onClick: (ev) => ev.stopPropagation() },
+      {
+        className: state.surface === 'dashboard' ? 'detail-drawer' : 'app-root',
+        onClick: (ev) => ev.stopPropagation()
+      },
       header,
       body
     )
@@ -2030,22 +2041,21 @@ export function bootFleetApp(surface: SurfaceMode): void {
 
     const activeTab: BoardTierTab = state.boardTab[board.slug] ?? 'up-next'
     const query = state.queueFilter.trim().toLowerCase()
-    const matchesLocalFilter = (t: FleetTask, applyAuto = false): boolean => {
+    const matchesLocalFilter = (t: FleetTask): boolean => {
       if (state.queuePriority && t.priority !== state.queuePriority) return false
-      if (applyAuto && state.queueAutoOnly && !t.auto) return false
       if (query && !t.title.toLowerCase().includes(query) && !t.id.toLowerCase().includes(query)) {
         return false
       }
       return true
     }
 
-    const upNextFiltered = tiers.upNext.filter((t) => matchesLocalFilter(t))
-    const proposalsFiltered = tiers.proposals.filter((t) => matchesLocalFilter(t))
-    const backlogReadyFiltered = tiers.backlogReady.filter((t) => matchesLocalFilter(t, true))
-    const waitingFiltered = tiers.waiting.filter((t) => matchesLocalFilter(t, true))
-    const iceboxFiltered = tiers.icebox.filter((t) => matchesLocalFilter(t))
-    const doneFiltered = tiers.done.filter((t) => matchesLocalFilter(t))
-    const droppedFiltered = tiers.dropped.filter((t) => matchesLocalFilter(t))
+    const upNextFiltered = tiers.upNext.filter(matchesLocalFilter)
+    const proposalsFiltered = tiers.proposals.filter(matchesLocalFilter)
+    const backlogReadyFiltered = tiers.backlogReady.filter(matchesLocalFilter)
+    const waitingFiltered = tiers.waiting.filter(matchesLocalFilter)
+    const iceboxFiltered = tiers.icebox.filter(matchesLocalFilter)
+    const doneFiltered = tiers.done.filter(matchesLocalFilter)
+    const droppedFiltered = tiers.dropped.filter(matchesLocalFilter)
 
     const backlogCount = tiers.backlogReady.length + tiers.waiting.length
     const closedCount = tiers.done.length + tiers.dropped.length
@@ -2174,20 +2184,6 @@ export function bootFleetApp(surface: SurfaceMode): void {
             p ? p.toUpperCase() : 'All'
           )
         ),
-        activeTab === 'backlog'
-          ? el(
-              'button',
-              {
-                className: `filter-pill${state.queueAutoOnly ? ' active' : ''}`,
-                type: 'button',
-                onClick: () => {
-                  state.queueAutoOnly = !state.queueAutoOnly
-                  render()
-                }
-              },
-              'Auto'
-            )
-          : null,
         state.queueFilter.trim()
           ? el(
               'button',
@@ -2663,6 +2659,10 @@ export function bootFleetApp(surface: SurfaceMode): void {
     textInput.addEventListener('input', (ev) => {
       state.runFilterText = textInput.value
       if (!(ev as InputEvent).isComposing) render()
+    })
+    textInput.addEventListener('compositionend', () => {
+      state.runFilterText = textInput.value
+      render()
     })
 
     stack.appendChild(

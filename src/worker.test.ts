@@ -643,6 +643,19 @@ test('partitionBoardTiers separates Up Next Top-20, Proposals, Backlog, Icebox, 
       updated_at: '2026-12-26T10:00:00Z'
     },
     {
+      id: 'ab-104',
+      board: 'ab',
+      title: 'Proposal: Already accepted autopilot work',
+      status: 'open',
+      effective_priority: 'p1',
+      auto: true,
+      ready: true,
+      is_proposal: true,
+      proposal: false,
+      updated_at: '2026-12-26T12:00:00Z',
+      created_at: '2026-12-26T10:00:00Z'
+    },
+    {
       id: 'ab-103',
       board: 'ab',
       title: 'Blocked item',
@@ -681,12 +694,14 @@ test('partitionBoardTiers separates Up Next Top-20, Proposals, Backlog, Icebox, 
 
   const tiers = partitionBoardTiers(mixed, icebox, done, dropped)
   assert.equal(tiers.upNext.length, 20)
-  assert.equal(tiers.backlogReady.length, 3)
-  assert.equal(tiers.totalReadyAuto, 23)
-  // Expedited task ab-22 beats non-expedited p1 ab-23
+  assert.equal(tiers.backlogReady.length, 4)
+  assert.equal(tiers.totalReadyAuto, 24)
+  // Expedited task ab-22 beats non-expedited p1 ab-23 and accepted proposal ab-104 (proposal:false, is_proposal:true)
   assert.equal(tiers.upNext[0].id, 'ab-22')
   assert.equal(tiers.upNext[1].id, 'ab-23')
-  // Proposals sorted by priority first (p1 ab-101 before p2 ab-100)
+  assert.equal(tiers.upNext[2].id, 'ab-104')
+  assert.equal(taskTierBadge(tiers.upNext[2]).label, 'Ready')
+  // Proposals sorted by priority first (p1 ab-101 before p2 ab-100); accepted ab-104 is NOT in proposals
   assert.deepEqual(
     tiers.proposals.map((t) => t.id),
     ['ab-101', 'ab-100']
@@ -875,6 +890,13 @@ test('worker supports global search (merging icebox), ask history, runs, run log
       logs.events.map((e) => e.seq),
       [1, 2]
     )
+
+    const boardDet = (await worker.request('fleet.boardDetail', {
+      board: 'agent-board'
+    })) as BoardDetailPayload
+    assert.equal(boardDet.error, null)
+    assert.ok(calls.some((c) => c.includes('--status') && c.includes('done') && c.includes('--since') && c.includes('30d')))
+    assert.ok(calls.some((c) => c.includes('--status') && c.includes('dropped') && c.includes('--since') && c.includes('30d')))
 
     assert.equal(parseFeedbackBoard([{ slug: 'board-feedback', status: 'active' }])?.slug, 'board-feedback')
     assert.equal(parseLeases([{ id: 1, glob: 'a.rs', repo: 'r', agent: 'a' }]).length, 1)

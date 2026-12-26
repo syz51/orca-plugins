@@ -219,7 +219,7 @@ export function parseTasks(raw: unknown): FleetTask[] {
       size: asOptStr(o.size),
       auto: Boolean(o.auto),
       ready: Boolean(o.ready),
-      isProposal: Boolean(o.is_proposal ?? o.proposal),
+      isProposal: typeof o.proposal === 'boolean' ? o.proposal : Boolean(o.is_proposal),
       expedited: Boolean(o.expedited),
       rank: asOptNum(o.rank),
       reportCount,
@@ -327,7 +327,7 @@ export function parseTaskDetail(raw: unknown): FleetTaskDetail | null {
     size: asOptStr(t.size),
     auto: Boolean(t.auto),
     ready: Boolean(t.ready),
-    isProposal: Boolean(t.is_proposal ?? t.proposal),
+    isProposal: typeof t.proposal === 'boolean' ? t.proposal : Boolean(t.is_proposal),
     expedited: Boolean(t.expedited),
     rank: asOptNum(t.rank),
     reportCount,
@@ -593,12 +593,16 @@ export class BoardClient {
       this.runJson(binPath, ['ls', '--board', board, '--icebox', '--limit', '500'], {
         signal
       }).catch(() => []),
-      this.runJson(binPath, ['ls', '--board', board, '--status', 'done', '--limit', '50'], {
-        signal
-      }).catch(() => []),
-      this.runJson(binPath, ['ls', '--board', board, '--status', 'dropped', '--limit', '30'], {
-        signal
-      }).catch(() => [])
+      this.runJson(
+        binPath,
+        ['ls', '--board', board, '--status', 'done', '--since', '30d', '--limit', '200'],
+        { signal }
+      ).catch(() => []),
+      this.runJson(
+        binPath,
+        ['ls', '--board', board, '--status', 'dropped', '--since', '30d', '--limit', '100'],
+        { signal }
+      ).catch(() => [])
     ])
     return {
       tasks: parseTasks(openRaw),
