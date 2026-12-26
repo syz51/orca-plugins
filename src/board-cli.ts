@@ -154,26 +154,86 @@ export function detectBoardWebUrl(home = homedir()): string | null {
   return null
 }
 
-export function detectBoardDevice(home = homedir()): string | null {
-  for (const cfg of boardConfigCandidates(home)) {
-    if (!existsSync(cfg)) continue
-    try {
-      const raw = readFileSync(cfg, 'utf8')
-      const value = readTopLevelTomlString(raw, 'device')
-      if (value && DEVICE_NAME_RE.test(value)) {
-        return value
-      }
-    } catch {
-      // Ignore unreadable config file.
+export type BoardUserAuthMode = 'user' | 'approver' | 'none'
+
+export const APPROVAL_SAID_MAX_CHARS = 500
+
+const AGENT_SESSION_ENV_VARS = [
+  'T3CODE_THREAD_ID',
+  'ORCA_AGENT_SESSION_ID',
+  'BOARD_AGENT',
+  'BOARD_PARENT_AGENT',
+  'CLAUDE_CODE_SESSION_ID',
+  'OPENCODE_SESSION_ID',
+  'ANTIGRAVITY_CONVERSATION_ID',
+  'ACP_SESSION_ID',
+  'PI_SESSION_ID',
+  'HERDER_SESSION_ID'
+] as const
+
+function readBoardConfigField(configPath: string, key: string): string | null {
+  if (!existsSync(configPath)) return null
+  try {
+    return readTopLevelTomlString(readFileSync(configPath, 'utf8'), key)
+  } catch {
+    return null
+  }
+}
+
+export function detectBoardDevice(home = homedir(), boardHome?: string): string | null {
+  const candidates: string[] = []
+  const explicitHome =
+    boardHome?.trim() || (home === homedir() ? process.env.BOARD_HOME?.trim() : undefined)
+  if (explicitHome) {
+    candidates.push(join(expandHome(explicitHome, home), 'config.toml'))
+  }
+  candidates.push(...boardConfigCandidates(home))
+  for (const cfg of candidates) {
+    const value = readBoardConfigField(cfg, 'device')
+    if (value && DEVICE_NAME_RE.test(value)) {
+      return value
     }
   }
   return null
 }
 
-export function hasBoardUserToken(userHomePath: string, home = homedir()): boolean {
+export function resolvePluginAgentId(home = homedir(), boardHome?: string): string {
+  const device = detectBoardDevice(home, boardHome)
+  if (!device) return 'script:orca-agent-fleet'
+  const safe = device.replace(/[^A-Za-z0-9._-]/g, '-').replace(/^-+|-+$/g, '')
+  return safe ? `script:orca-agent-fleet-${safe}` : 'script:orca-agent-fleet'
+}
+
+export function detectBoardUserAuthMode(
+  userHomePath: string,
+  home = homedir()
+): BoardUserAuthMode {
   const resolved = expandHome(userHomePath, home)
-  if (!resolved) return false
-  return existsSync(join(resolved, 'token'))
+  if (!resolved) return 'none'
+  const tokenPath = join(resolved, 'token')
+  if (!existsSync(tokenPath)) return 'none'
+  try {
+    if (!readFileSync(tokenPath, 'utf8').trim()) return 'none'
+  } catch {
+    return 'none'
+  }
+  const device = readBoardConfigField(join(resolved, 'config.toml'), 'device')
+  if (device && /(?:^|-)approver$/i.test(device)) {
+    return 'approver'
+  }
+  return 'user'
+}
+
+export function hasBoardUserToken(userHomePath: string, home = homedir()): boolean {
+  return detectBoardUserAuthMode(userHomePath, home) === 'user'
+}
+
+export function truncateApprovalSaid(text: string, maxChars = APPROVAL_SAID_MAX_CHARS): string {
+  const trimmed = text.trim()
+  const chars = Array.from(trimmed)
+  if (chars.length <= maxChars) return trimmed
+  if (maxChars <= 1) return chars.slice(0, Math.max(0, maxChars)).join('')
+  return `${chars.slice(0, maxChars - 1).join('')}…`
 }
 
 function asObj(value: unknown): Record<string, unknown> {
@@ -641,6 +701,8 @@ export class BoardClient {
     args: string[],
     opts: {
       boardHome?: string
+      boardUserHome?: string
+      isolateAgentEnv?: boolean
       timeoutMs?: number
       signal?: AbortSignal
       positionalArgs?: string[]
@@ -650,6 +712,15 @@ export class BoardClient {
     const env: NodeJS.ProcessEnv = { ...process.env }
     if (opts.boardHome) {
       env.BOARD_HOME = expandHome(opts.boardHome, this.home)
+      delete env.BOARD_TOKEN
+    }
+    if (opts.boardUserHome) {
+      env.BOARD_USER_HOME = expandHome(opts.boardUserHome, this.home)
+    }
+    if (opts.isolateAgentEnv) {
+      for (const key of AGENT_SESSION_ENV_VARS) {
+        delete env[key]
+      }
     }
     const sepIdx = args.indexOf('--')
     const optionArgs = sepIdx === -1 ? args : args.slice(0, sepIdx)
