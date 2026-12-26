@@ -44,13 +44,21 @@ html.light {
 html, body {
   margin: 0;
   padding: 0;
+  width: 100%;
   height: 100%;
+  overflow: hidden;
   background: var(--af-bg);
   color: var(--af-fg);
   font-family: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "Inter", sans-serif);
   font-size: 13px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
 }
 
 .mono {
@@ -67,6 +75,7 @@ html, body {
 .app-root {
   display: flex;
   flex-direction: column;
+  width: 100%;
   height: 100%;
   min-height: 0;
   overflow: hidden;
@@ -75,32 +84,47 @@ html, body {
 .dashboard-layout {
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  width: 100%;
   flex: 1;
   min-height: 0;
   overflow: hidden;
 }
 
-@media (max-width: 720px) {
-  .dashboard-layout {
-    grid-template-columns: 1fr;
-    grid-template-rows: auto 1fr;
-  }
-  .rail {
-    border-right: none !important;
-    border-bottom: 1px solid var(--af-border);
-    max-height: 180px;
-  }
-}
-
 /* Left Rail */
 .rail {
+  width: 220px;
+  min-width: 220px;
+  max-width: 220px;
+  min-height: 0;
   background: var(--af-rail);
   border-right: 1px solid var(--af-border);
   padding: 12px 10px 16px;
   overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.rail > * {
+  flex-shrink: 0;
+}
+
+@media (max-width: 720px) {
+  .dashboard-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .rail {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    border-right: none;
+    border-bottom: 1px solid var(--af-border);
+    max-height: 180px;
+  }
 }
 
 .rail-brand {
@@ -158,6 +182,7 @@ html, body {
   justify-content: space-between;
   gap: 6px;
   width: 100%;
+  min-width: 0;
   border: 1px solid transparent;
   background: transparent;
   color: var(--af-muted);
@@ -344,20 +369,37 @@ html, body {
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
   padding: 18px 20px 28px;
   display: flex;
   flex-direction: column;
   gap: 16px;
 }
 
+.main-canvas > * {
+  flex-shrink: 0;
+}
+
 .sidebar-canvas {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
   padding: 10px 10px 18px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.sidebar-canvas > * {
+  flex-shrink: 0;
+}
+
+.sidebar-canvas > .text-input {
+  flex: 0 0 auto;
 }
 
 /* 2-Column Content Grid */
@@ -366,11 +408,13 @@ html, body {
   grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.95fr);
   gap: 20px;
   align-items: start;
+  min-width: 0;
+  width: 100%;
 }
 
 @media (max-width: 900px) {
   .cols-2 {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -409,6 +453,7 @@ html, body {
 
 /* Cards */
 .card {
+  min-width: 0;
   background: var(--af-surface);
   border: 1px solid var(--af-border);
   border-radius: var(--af-radius);
@@ -489,6 +534,7 @@ html, body {
 .compact-list {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   border: 1px solid var(--af-border);
   border-radius: var(--af-radius);
   background: var(--af-surface);
@@ -500,6 +546,7 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
   padding: 8px 12px;
   border-bottom: 1px solid color-mix(in srgb, var(--af-border) 65%, transparent);
   cursor: pointer;
@@ -1066,12 +1113,19 @@ html, body {
 
 .detail-body {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
   padding: 16px 18px 28px;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.detail-body > * {
+  flex-shrink: 0;
 }
 
 .detail-title {
