@@ -771,10 +771,11 @@ html, body {
   flex-shrink: 0;
 }
 
-.pill-blue  { background: color-mix(in srgb, var(--af-blue) 20%, transparent); color: var(--af-blue); }
-.pill-mauve { background: color-mix(in srgb, var(--af-mauve) 20%, transparent); color: var(--af-mauve); }
-.pill-warn  { background: color-mix(in srgb, var(--af-peach) 22%, transparent); color: var(--af-peach); }
-.pill-muted { background: color-mix(in srgb, var(--af-muted) 15%, transparent); color: var(--af-muted); }
+.pill-blue   { background: color-mix(in srgb, var(--af-blue) 20%, transparent); color: var(--af-blue); }
+.pill-mauve  { background: color-mix(in srgb, var(--af-mauve) 20%, transparent); color: var(--af-mauve); }
+.pill-warn   { background: color-mix(in srgb, var(--af-peach) 22%, transparent); color: var(--af-peach); }
+.pill-danger { background: color-mix(in srgb, var(--af-red) 22%, transparent); color: var(--af-red); }
+.pill-muted  { background: color-mix(in srgb, var(--af-muted) 15%, transparent); color: var(--af-muted); }
 
 /* Buttons & Inputs */
 .btn-group {
@@ -840,6 +841,46 @@ html, body {
 
 .btn-danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--af-red) 15%, transparent);
+}
+
+.btn-secret {
+  background: color-mix(in srgb, var(--af-red) 20%, transparent);
+  border-color: color-mix(in srgb, var(--af-red) 55%, transparent);
+  color: var(--af-red);
+  font-weight: 640;
+}
+
+.btn-secret:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--af-red) 30%, transparent);
+  border-color: var(--af-red);
+}
+
+/* Secret Requested Cards */
+.secret-sec-hdr {
+  color: var(--af-red);
+}
+
+.secret-card {
+  background: color-mix(in srgb, var(--af-red) 9%, var(--af-surface));
+  border-color: color-mix(in srgb, var(--af-red) 42%, var(--af-border));
+}
+
+.secret-card .row-top {
+  align-items: flex-start;
+}
+
+.secret-reason {
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--af-fg);
+  opacity: 0.92;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.secret-safe-hint {
+  font-size: 11px;
+  color: var(--af-muted);
 }
 
 .actions {

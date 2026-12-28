@@ -22,6 +22,7 @@ import {
   parseLeases,
   parseRunLogs,
   parseRuns,
+  parseSecrets,
   parseTaskDetail,
   parseTasks,
   parseUsage,
@@ -101,6 +102,7 @@ function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
         created_at: '2026-12-26T10:00:00Z'
       }
     ],
+    secrets: [],
     boards: [
       {
         slug: 'agent-board',
@@ -306,6 +308,7 @@ test('computeStatusBar formats active runs, asks warning, and quota countdown', 
     {
       runs: parseRuns([{ id: 'r1', state: 'running', kind: 'worker', device: 'pro' }]),
       asks: parseAsks([{ id: 1, board: 'dotfiles', kind: 'action', question: 'Check', created_at: '2026-12-26T11:00:00Z' }]),
+      secrets: [],
       boards: parseBoards([{ slug: 'dotfiles', status: 'active', counts: { doing: 1, review: 0 } }]),
       feedbackBoard: null,
       activeTasks: [],
@@ -1212,6 +1215,7 @@ function makeUiSnapshot(overrides: Partial<FleetStatePayload> = {}): FleetStateP
         }
       ],
       asks: [],
+      secrets: [],
       boards: [
         {
           slug: 'agent-board',
@@ -4300,5 +4304,552 @@ test('sidebar Full button passes active tab, zoomed board, or all from Now/Board
     ])
   } finally {
     ui.cleanup()
+  }
+})
+
+test('parseSecrets keeps metadata only, rejects unsafe URLs and non-pending prompts, and computeStatusBar badges pending secrets', () => {
+  const secrets = parseSecrets([
+    {
+      request_id: 'sec-old',
+      device: 'sunmacbook-air',
+      agent: 'antigravity:a111',
+      label: 'SSH password for root@198.51.100.10',
+      reason: 'Verify Tailscale VPS',
+      fields: [
+        { name: 'password', label: 'SSH Password', optional: false },
+        { name: 'otp', label: '2FA Code', optional: true }
+      ],
+      url: 'https://console.example.test/login',
+      sudo_scope: 'root@vps',
+      ttl_secs: 900,
+      status: 'pending',
+      created_at: '2026-12-27T10:00:00Z',
+      expires_at: '2026-12-27T10:15:00Z',
+      web_url: 'https://board.example.ts.net/secrets/sec-old',
+      secret_value: 'must-never-be-kept'
+    },
+    {
+      request_id: 'sec-new',
+      device: 'yizhemacbook-pro',
+      label: 'API token',
+      reason: 'Deploy check',
+      status: 'pending',
+      created_at: '2026-12-27T10:05:00Z',
+      expires_at: '2026-12-27T10:20:00Z',
+      web_url: 'javascript:alert(1)',
+      url: 'file:///etc/passwd'
+    },
+    {
+      request_id: 'sec-saved',
+      device: 'sunmacbook-air',
+      label: 'Already saved',
+      reason: 'Done',
+      status: 'saved',
+      created_at: '2026-12-27T10:06:00Z',
+      expires_at: '2026-12-27T10:21:00Z',
+      web_url: 'https://board.example.ts.net/secrets/sec-saved'
+    }
+  ])
+
+  assert.equal(secrets.length, 2)
+  assert.equal(secrets[0].requestId, 'sec-new')
+  assert.equal(secrets[0].webUrl, null)
+  assert.equal(secrets[0].url, null)
+  assert.equal(secrets[1].requestId, 'sec-old')
+  assert.equal(secrets[1].webUrl, 'https://board.example.ts.net/secrets/sec-old')
+  assert.equal(secrets[1].fields.length, 2)
+  assert.equal(secrets[1].fields[1].optional, true)
+  assert.equal(secrets[1].sudoScope, 'root@vps')
+  assert.equal('secret_value' in (secrets[1] as unknown as Record<string, unknown>), false)
+  assert.equal(JSON.stringify(secrets).includes('must-never-be-kept'), false)
+
+  const now = Date.parse('2026-12-27T10:06:00Z')
+  const bar = computeStatusBar(
+    {
+      runs: parseRuns([{ id: 'r1', state: 'running', kind: 'worker', device: 'pro' }]),
+      asks: parseAsks([
+        { id: 1, board: 'dotfiles', kind: 'action', question: 'Check', created_at: '2026-12-27T10:00:00Z' }
+      ]),
+      secrets: [secrets[1]],
+      boards: parseBoards([{ slug: 'dotfiles', status: 'active', counts: { doing: 1, review: 0 } }]),
+      feedbackBoard: null,
+      activeTasks: [],
+      leases: [],
+      usage: null,
+      devices: []
+    },
+    null,
+    now
+  )
+  assert.equal(bar.fleet.text, '1 secret · 1 active · 1 ask')
+  assert.equal(bar.fleet.tone, 'danger')
+  assert.ok(bar.fleet.tooltip.includes('1 pending secret'))
+
+  const idleSecretsBar = computeStatusBar(
+    {
+      runs: [],
+      asks: [],
+      secrets,
+      boards: [],
+      feedbackBoard: null,
+      activeTasks: [],
+      leases: [],
+      usage: null,
+      devices: []
+    },
+    null,
+    now
+  )
+  assert.equal(idleSecretsBar.fleet.text, '2 secrets')
+  assert.equal(idleSecretsBar.fleet.tone, 'danger')
+  assert.ok(idleSecretsBar.fleet.tooltip.includes('2 pending secrets'))
+})
+
+test('worker polls board secrets --json with boardUserHome and isolateAgentEnv, deduplicates notifications, and badges status bar', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-secrets-poll-'))
+  const userHome = join(tmp, '.local', 'share', 'agent-board-user')
+  mkdirSync(userHome, { recursive: true })
+  writeFileSync(join(userHome, 'token'), 'user-token-abc\n', 'utf8')
+  writeFileSync(join(userHome, 'config.toml'), 'device = "operator"\n', 'utf8')
+
+  const envBackup = {
+    BOARD_TOKEN: process.env.BOARD_TOKEN,
+    BOARD_AGENT: process.env.BOARD_AGENT,
+    ORCA_AGENT_SESSION_ID: process.env.ORCA_AGENT_SESSION_ID,
+    T3CODE_THREAD_ID: process.env.T3CODE_THREAD_ID,
+    ANTIGRAVITY_CONVERSATION_ID: process.env.ANTIGRAVITY_CONVERSATION_ID
+  }
+  process.env.BOARD_TOKEN = 'inherited-device-token'
+  process.env.BOARD_AGENT = 'antigravity:inherited'
+  process.env.ORCA_AGENT_SESSION_ID = 'orca:inherited'
+  process.env.T3CODE_THREAD_ID = 't3:inherited'
+  process.env.ANTIGRAVITY_CONVERSATION_ID = 'conv:inherited'
+
+  try {
+    let currentSecrets: unknown = [
+      {
+        request_id: 'sec-remote-1',
+        device: 'sunmacbook-air',
+        agent: 'antigravity:b435',
+        label: 'SSH password for root@198.51.100.10',
+        reason: 'Verify remote VPS connectivity',
+        fields: [{ name: 'password', label: 'Password', optional: false }],
+        ttl_secs: 900,
+        status: 'pending',
+        created_at: '2026-12-27T12:00:00Z',
+        expires_at: '2026-12-27T12:15:00Z',
+        web_url: 'https://board.example.ts.net/secrets/sec-remote-1'
+      }
+    ]
+    const secretCalls: { args: string[]; env: NodeJS.ProcessEnv }[] = []
+    const runner: CliRunner = async (_bin, args, options) => {
+      const cmd = args[0]
+      if (cmd === 'secrets') {
+        secretCalls.push({ args, env: options.env })
+        if (currentSecrets instanceof Error) throw currentSecrets
+        return { stdout: JSON.stringify(currentSecrets), stderr: '' }
+      }
+      if (cmd === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    const notifications: { title: string; body?: string }[] = []
+    const statusUpdates: { id: string; text?: string; tone?: string; tooltip?: string }[] = []
+    const host = mockHost({
+      settings: {
+        boardBin: '/usr/local/bin/board',
+        boardUserHome: '~/.local/share/agent-board-user',
+        boardWebUrl: 'https://board.example.ts.net',
+        notifyOnNewAsk: false
+      },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'notifications.show': (params: { title: string; body?: string }) => {
+          notifications.push(params)
+          return { delivered: true }
+        },
+        'statusBar.update': (params: { id: string; text?: string; tone?: string; tooltip?: string }) => {
+          statusUpdates.push(params)
+          return { ok: true }
+        }
+      }
+    })
+
+    const worker = await mountWorker(
+      { default: createWorker({ runner, home: tmp, disableTimer: true }) },
+      { host }
+    )
+
+    // 1. First snapshot polls board secrets --json with isolated env and fires 1 immediate notification
+    const s1 = (await worker.request('fleet.snapshot', { force: true })) as FleetStatePayload
+    assert.equal(s1.error, null)
+    assert.equal(s1.snapshot.secrets.length, 1)
+    assert.equal(s1.snapshot.secrets[0].requestId, 'sec-remote-1')
+    assert.equal(s1.snapshot.secrets[0].webUrl, 'https://board.example.ts.net/secrets/sec-remote-1')
+
+    assert.ok(secretCalls.length >= 1)
+    const call = secretCalls[0]
+    assert.deepEqual(call.args, ['secrets', '--json'])
+    assert.equal(call.env.BOARD_HOME, userHome)
+    assert.equal(call.env.BOARD_TOKEN, undefined)
+    assert.equal(call.env.BOARD_AGENT, undefined)
+    assert.equal(call.env.ORCA_AGENT_SESSION_ID, undefined)
+    assert.equal(call.env.T3CODE_THREAD_ID, undefined)
+    assert.equal(call.env.ANTIGRAVITY_CONVERSATION_ID, undefined)
+
+    assert.equal(notifications.length, 1)
+    assert.ok(notifications[0].title.includes('sunmacbook-air'))
+    assert.ok((notifications[0].body ?? '').includes('SSH password for root@198.51.100.10'))
+
+    const fleetBar1 = statusUpdates.filter((u) => u.id === 'fleet').at(-1)
+    assert.equal(fleetBar1?.text, '1 secret')
+    assert.equal(fleetBar1?.tone, 'danger')
+
+    // 2. Repeat refresh with same pending secret deduplicates notifications.show
+    const s2 = (await worker.request('fleet.refresh', {})) as FleetStatePayload
+    assert.equal(s2.snapshot.secrets.length, 1)
+    assert.equal(notifications.length, 1)
+
+    // 3. Transient error followed by reappearance of sec-remote-1 does NOT re-notify
+    currentSecrets = new Error('temporary network hiccup')
+    const s3 = (await worker.request('fleet.refresh', {})) as FleetStatePayload
+    assert.equal(s3.error, null)
+    assert.equal(s3.snapshot.secrets.length, 0)
+    assert.equal(notifications.length, 1)
+
+    currentSecrets = [
+      {
+        request_id: 'sec-remote-1',
+        device: 'sunmacbook-air',
+        label: 'SSH password for root@198.51.100.10',
+        reason: 'Verify remote VPS connectivity',
+        status: 'pending',
+        created_at: '2026-12-27T12:00:00Z',
+        expires_at: '2026-12-27T12:15:00Z',
+        web_url: 'https://board.example.ts.net/secrets/sec-remote-1'
+      }
+    ]
+    await worker.request('fleet.refresh', {})
+    assert.equal(notifications.length, 1)
+
+    // 4. A second new pending secret fires exactly one new notification
+    currentSecrets = [
+      ...(currentSecrets as unknown[]),
+      {
+        request_id: 'sec-remote-2',
+        device: 'yizhemacbook-pro',
+        label: 'Sudo password',
+        reason: 'Install brew cask',
+        status: 'pending',
+        created_at: '2026-12-27T12:02:00Z',
+        expires_at: '2026-12-27T12:17:00Z',
+        web_url: 'https://board.example.ts.net/secrets/sec-remote-2'
+      }
+    ]
+    const s4 = (await worker.request('fleet.refresh', {})) as FleetStatePayload
+    assert.equal(s4.snapshot.secrets.length, 2)
+    assert.equal(notifications.length, 2)
+    assert.ok(notifications[1].title.includes('yizhemacbook-pro'))
+    assert.ok((notifications[1].body ?? '').includes('Sudo password'))
+
+    const fleetBar2 = statusUpdates.filter((u) => u.id === 'fleet').at(-1)
+    assert.equal(fleetBar2?.text, '2 secrets')
+    assert.equal(fleetBar2?.tone, 'danger')
+
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    for (const [k, v] of Object.entries(envBackup)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('worker gracefully falls back to empty secrets when board secrets subcommand is absent, unconfigured, or approver/non-user unauthorized', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-secrets-fallback-'))
+  const userHome = join(tmp, 'user-home')
+  mkdirSync(userHome, { recursive: true })
+  writeFileSync(join(userHome, 'token'), 'user-tok\n', 'utf8')
+  writeFileSync(join(userHome, 'config.toml'), 'device = "operator"\n', 'utf8')
+
+  const approverHome = join(tmp, 'approver-home')
+  mkdirSync(approverHome, { recursive: true })
+  writeFileSync(join(approverHome, 'token'), 'approver-tok\n', 'utf8')
+  writeFileSync(join(approverHome, 'config.toml'), 'device = "air-approver"\n', 'utf8')
+
+  const disguisedApproverHome = join(tmp, 'disguised-approver-home')
+  mkdirSync(disguisedApproverHome, { recursive: true })
+  writeFileSync(join(disguisedApproverHome, 'token'), 'scoped-tok\n', 'utf8')
+  writeFileSync(join(disguisedApproverHome, 'config.toml'), 'device = "air-scoped"\n', 'utf8')
+
+  try {
+    // Case 1: Older board binary missing `secrets` subcommand
+    const calls1: string[][] = []
+    const runnerOlder: CliRunner = async (_bin, args) => {
+      calls1.push(args)
+      if (args[0] === 'secrets') {
+        throw new Error("error: unrecognized subcommand 'secrets'\nUsage: board [OPTIONS] <COMMAND>")
+      }
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+    const host1 = mockHost({
+      settings: { boardBin: '/usr/local/bin/board', boardUserHome: userHome },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const w1 = await mountWorker(
+      { default: createWorker({ runner: runnerOlder, home: tmp, disableTimer: true }) },
+      { host: host1 }
+    )
+    const snap1 = (await w1.request('fleet.snapshot', { force: true })) as FleetStatePayload
+    assert.equal(snap1.error, null)
+    assert.deepEqual(snap1.snapshot.secrets, [])
+    assert.ok(calls1.some((a) => a[0] === 'secrets'))
+    assert.deepEqual(w1.refusals, [])
+    await w1.deactivate()
+
+    // Case 2: Explicit --approver home skips polling board secrets entirely
+    const calls2: string[][] = []
+    const runnerTrack: CliRunner = async (_bin, args) => {
+      calls2.push(args)
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+    const host2 = mockHost({
+      settings: { boardBin: '/usr/local/bin/board', boardUserHome: approverHome },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const w2 = await mountWorker(
+      { default: createWorker({ runner: runnerTrack, home: tmp, disableTimer: true }) },
+      { host: host2 }
+    )
+    const snap2 = (await w2.request('fleet.snapshot', { force: true })) as FleetStatePayload
+    assert.equal(snap2.error, null)
+    assert.deepEqual(snap2.snapshot.secrets, [])
+    assert.equal(calls2.filter((a) => a[0] === 'secrets').length, 0)
+    await w2.deactivate()
+
+    // Case 3: Missing boardUserHome (authMode === 'none') skips polling board secrets entirely
+    const calls3: string[][] = []
+    const host3 = mockHost({
+      settings: { boardBin: '/usr/local/bin/board', boardUserHome: join(tmp, 'missing') },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const w3 = await mountWorker(
+      {
+        default: createWorker({
+          runner: async (_bin, args) => {
+            calls3.push(args)
+            if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+            return { stdout: '[]', stderr: '' }
+          },
+          home: tmp,
+          disableTimer: true
+        })
+      },
+      { host: host3 }
+    )
+    const snap3 = (await w3.request('fleet.snapshot', { force: true })) as FleetStatePayload
+    assert.equal(snap3.error, null)
+    assert.deepEqual(snap3.snapshot.secrets, [])
+    assert.equal(calls3.filter((a) => a[0] === 'secrets').length, 0)
+    await w3.deactivate()
+
+    // Case 4: Disguised --approver home returns 403 -> falls back to [] and caches detectedApproverHomes so repeat refreshes skip secrets
+    let secretsCalls4 = 0
+    const runnerDisguised: CliRunner = async (_bin, args) => {
+      if (args[0] === 'secrets') {
+        secretsCalls4 += 1
+        throw new Error('board: forbidden: approver tokens may only call approved-change endpoints')
+      }
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+    const host4 = mockHost({
+      settings: { boardBin: '/usr/local/bin/board', boardUserHome: disguisedApproverHome },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const w4 = await mountWorker(
+      { default: createWorker({ runner: runnerDisguised, home: tmp, disableTimer: true }) },
+      { host: host4 }
+    )
+    const snap4a = (await w4.request('fleet.snapshot', { force: true })) as FleetStatePayload
+    assert.equal(snap4a.error, null)
+    assert.deepEqual(snap4a.snapshot.secrets, [])
+    const callsAfterFirst = secretsCalls4
+    assert.equal(callsAfterFirst, 1)
+
+    const snap4b = (await w4.request('fleet.refresh', {})) as FleetStatePayload
+    assert.equal(snap4b.error, null)
+    assert.deepEqual(snap4b.snapshot.secrets, [])
+    assert.equal(secretsCalls4, callsAfterFirst)
+    await w4.deactivate()
+
+    // Case 5: Non-user token returning 403 ("only the user may do this") falls back to []
+    const runnerForbidden: CliRunner = async (_bin, args) => {
+      if (args[0] === 'secrets') {
+        throw new Error('board: forbidden: only the user may do this')
+      }
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+    const w5 = await mountWorker(
+      { default: createWorker({ runner: runnerForbidden, home: tmp, disableTimer: true }) },
+      { host: host1 }
+    )
+    const snap5 = (await w5.request('fleet.snapshot', { force: true })) as FleetStatePayload
+    assert.equal(snap5.error, null)
+    assert.deepEqual(snap5.snapshot.secrets, [])
+    await w5.deactivate()
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('sidebar and Needs You dashboard render prominent Secret Requested card with one-click Open Secure Form button', async () => {
+  const secretPrompt = {
+    requestId: 'sec-ui-1',
+    device: 'sunmacbook-air',
+    agent: 'antigravity:b435',
+    label: 'SSH password for root@198.51.100.10',
+    reason: 'Verify remote VPS connectivity',
+    fields: [{ name: 'password', label: 'SSH Password', optional: false }],
+    url: null,
+    sudoScope: null,
+    ttlSecs: 900,
+    status: 'pending',
+    createdAt: '2026-12-27T12:00:00Z',
+    expiresAt: '2026-12-27T12:15:00Z',
+    webUrl: 'https://board.example.ts.net/secrets/sec-ui-1'
+  }
+  const secretFallbackUrl = {
+    ...secretPrompt,
+    requestId: 'sec-ui-2',
+    label: 'Registry token',
+    webUrl: null
+  }
+  const snap = makeUiSnapshot({
+    webUrl: 'https://board.example.ts.net',
+    snapshot: {
+      ...makeUiSnapshot().snapshot,
+      secrets: [secretPrompt]
+    }
+  })
+
+  // 1. Sidebar renders Secret Requested at top of sidebar-canvas across tabs without duplicating on Asks tab
+  const sidebar = mountUiHarness('sidebar', (method) => {
+    if (method === 'fleet.snapshot') return snap
+    return {}
+  })
+  const openedExternal: string[] = []
+  ;(globalThis as { orca: { shell?: { openExternal: (u: string) => Promise<void> } } }).orca.shell = {
+    openExternal: async (url: string) => {
+      openedExternal.push(url)
+    }
+  }
+
+  try {
+    await flushMicrotasks()
+    const body = sidebar.doc.root.querySelector('.sidebar-canvas')
+    assert.ok(body)
+    const firstSection = body.children[0]
+    assert.ok(firstSection instanceof MockElement && firstSection.className.includes('secret-section'))
+    assert.ok(body.textContent.includes('Secret Requested'))
+    assert.ok(body.textContent.includes('SSH password for root@198.51.100.10'))
+    assert.ok(body.textContent.includes('Verify remote VPS connectivity'))
+    // Never renders plaintext secret input controls
+    assert.equal(
+      sidebar.doc.root
+        .findAll((el) => el.tagName === 'INPUT')
+        .filter((el) => el.getAttribute('type') === 'password').length,
+      0
+    )
+
+    const openFormBtn = sidebar.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('Open Secure Form'))
+    assert.ok(openFormBtn)
+    openFormBtn.click()
+    await flushMicrotasks()
+    assert.deepEqual(openedExternal, ['https://board.example.ts.net/secrets/sec-ui-1'])
+
+    // Switching to Asks tab keeps single Secret Requested card at top (no duplicate) and does not say "All caught up"
+    const asksTab = sidebar.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('Asks'))
+    assert.ok(asksTab)
+    asksTab.click()
+    await flushMicrotasks()
+    assert.equal(sidebar.doc.root.findAll((el) => el.className.includes('secret-card')).length, 1)
+    assert.ok(!sidebar.doc.root.textContent.includes('All caught up'))
+  } finally {
+    sidebar.cleanup()
+  }
+
+  // 2. Dashboard All Fleet (Needs Your Input) and Needs You view render Secret Requested + fallback webUrl
+  const dashSnap = makeUiSnapshot({
+    webUrl: 'https://board.example.ts.net',
+    snapshot: {
+      ...makeUiSnapshot().snapshot,
+      secrets: [secretPrompt, secretFallbackUrl]
+    }
+  })
+  const dashboard = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot') return dashSnap
+    return {}
+  })
+  const dashOpened: string[] = []
+  ;(globalThis as { orca: { shell?: { openExternal: (u: string) => Promise<void> } } }).orca.shell = {
+    openExternal: async (url: string) => {
+      dashOpened.push(url)
+    }
+  }
+
+  try {
+    await flushMicrotasks()
+    assert.ok(dashboard.doc.root.textContent.includes('2 secrets'))
+    assert.equal(dashboard.doc.root.findAll((el) => el.className.includes('secret-card')).length, 2)
+    assert.ok(!dashboard.doc.root.textContent.includes('All clear — nothing waiting on you.'))
+
+    // Navigate to Needs You scope
+    const needsYouNav = dashboard.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('Needs You'))
+    assert.ok(needsYouNav)
+    needsYouNav.click()
+    await flushMicrotasks()
+
+    const formButtons = dashboard.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .filter((el) => el.textContent.includes('Open Secure Form'))
+    assert.equal(formButtons.length, 2)
+    formButtons[0].click()
+    formButtons[1].click()
+    await flushMicrotasks()
+    assert.deepEqual(dashOpened, [
+      'https://board.example.ts.net/secrets/sec-ui-1',
+      'https://board.example.ts.net/secrets/sec-ui-2'
+    ])
+  } finally {
+    dashboard.cleanup()
   }
 })
