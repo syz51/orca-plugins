@@ -1278,6 +1278,7 @@ export interface BoardClientOptions {
   defaultTimeoutMs?: number
   cliConcurrency?: number
   httpConcurrency?: number
+  now?: () => number
 }
 
 export class BoardClient {
@@ -1287,6 +1288,7 @@ export class BoardClient {
   private readonly defaultTimeoutMs: number
   private readonly cliConcurrency: number
   private readonly httpConcurrency: number
+  private readonly now: () => number
   private keepAliveTransport: { get: HttpJsonGetter; close: () => void } | null = null
 
   constructor(
@@ -1300,6 +1302,7 @@ export class BoardClient {
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_CLI_TIMEOUT_MS
     this.cliConcurrency = Math.max(1, options.cliConcurrency ?? SNAPSHOT_CLI_CONCURRENCY)
     this.httpConcurrency = Math.max(1, options.httpConcurrency ?? SNAPSHOT_HTTP_CONCURRENCY)
+    this.now = options.now ?? Date.now
   }
 
   close(): void {
@@ -1316,6 +1319,55 @@ export class BoardClient {
       this.keepAliveTransport = createKeepAliveHttpTransport(this.httpConcurrency)
     }
     return this.keepAliveTransport.get
+  }
+
+  private resolveHttpTransport(): { httpGet: HttpJsonGetter; config: BoardHttpConfig } | null {
+    const canUseHttp = Boolean(this.httpGetOverride) || this.runner === defaultCliRunner
+    if (!canUseHttp) return null
+    const config =
+      this.explicitHttpConfig !== undefined
+        ? this.explicitHttpConfig
+        : resolveBoardHttpConfig(this.home, this.env)
+    if (!config) return null
+    const httpGet = this.getHttpGetter()
+    if (!httpGet) return null
+    return { httpGet, config }
+  }
+
+  private async withHttpFallback<T>(
+    httpFn: (httpGet: HttpJsonGetter, config: BoardHttpConfig) => Promise<T>,
+    cliFn: () => Promise<T>,
+    signal?: AbortSignal
+  ): Promise<T> {
+    const transport = this.resolveHttpTransport()
+    if (transport) {
+      try {
+        return await httpFn(transport.httpGet, transport.config)
+      } catch (err) {
+        if (!signal?.aborted && shouldFallbackToCli(err)) {
+          return cliFn()
+        }
+        throw err
+      }
+    }
+    return cliFn()
+  }
+
+  private linkAbortController(signal?: AbortSignal): {
+    controller: AbortController
+    cleanup: () => void
+  } {
+    const controller = new AbortController()
+    const onParentAbort = () => controller.abort()
+    if (signal?.aborted) {
+      controller.abort()
+    } else {
+      signal?.addEventListener('abort', onParentAbort, { once: true })
+    }
+    return {
+      controller,
+      cleanup: () => signal?.removeEventListener('abort', onParentAbort)
+    }
   }
 
   async runJson(
@@ -1401,13 +1453,7 @@ export class BoardClient {
     config: BoardHttpConfig,
     signal?: AbortSignal
   ): Promise<FleetSnapshot> {
-    const pollController = new AbortController()
-    const onParentAbort = () => pollController.abort()
-    if (signal?.aborted) {
-      pollController.abort()
-    } else {
-      signal?.addEventListener('abort', onParentAbort, { once: true })
-    }
+    const { controller: pollController, cleanup } = this.linkAbortController(signal)
 
     const reqOpts = {
       token: config.token,
@@ -1458,18 +1504,12 @@ export class BoardClient {
         devices: parseDevices(devicesRaw)
       }
     } finally {
-      signal?.removeEventListener('abort', onParentAbort)
+      cleanup()
     }
   }
 
   private async fetchSnapshotViaCli(binPath: string, signal?: AbortSignal): Promise<FleetSnapshot> {
-    const pollController = new AbortController()
-    const onParentAbort = () => pollController.abort()
-    if (signal?.aborted) {
-      pollController.abort()
-    } else {
-      signal?.addEventListener('abort', onParentAbort, { once: true })
-    }
+    const { controller: pollController, cleanup } = this.linkAbortController(signal)
 
     const requiredCli = (args: string[]): Promise<unknown> =>
       this.runJson(binPath, args, { signal: pollController.signal })
@@ -1511,33 +1551,16 @@ export class BoardClient {
         devices: parseDevices(devicesRaw)
       }
     } finally {
-      signal?.removeEventListener('abort', onParentAbort)
+      cleanup()
     }
   }
 
   async fetchSnapshot(binPath: string, signal?: AbortSignal): Promise<FleetSnapshot> {
-    const canUseHttp = Boolean(this.httpGetOverride) || this.runner === defaultCliRunner
-    const httpConfig = canUseHttp
-      ? this.explicitHttpConfig !== undefined
-        ? this.explicitHttpConfig
-        : resolveBoardHttpConfig(this.home, this.env)
-      : null
-
-    if (httpConfig) {
-      const httpGet = this.getHttpGetter()
-      if (httpGet) {
-        try {
-          return await this.fetchSnapshotViaHttp(httpGet, httpConfig, signal)
-        } catch (err) {
-          if (!signal?.aborted && shouldFallbackToCli(err)) {
-            return this.fetchSnapshotViaCli(binPath, signal)
-          }
-          throw err
-        }
-      }
-    }
-
-    return this.fetchSnapshotViaCli(binPath, signal)
+    return this.withHttpFallback(
+      (httpGet, config) => this.fetchSnapshotViaHttp(httpGet, config, signal),
+      () => this.fetchSnapshotViaCli(binPath, signal),
+      signal
+    )
   }
 
   async fetchSecrets(
@@ -1552,6 +1575,138 @@ export class BoardClient {
     return parseSecrets(raw)
   }
 
+  private async fetchBoardDetailViaHttp(
+    httpGet: HttpJsonGetter,
+    config: BoardHttpConfig,
+    board: string,
+    signal?: AbortSignal
+  ): Promise<{
+    tasks: FleetTask[]
+    iceboxTasks: FleetTask[]
+    recentDone: FleetTask[]
+    recentDropped: FleetTask[]
+  }> {
+    const { controller, cleanup } = this.linkAbortController(signal)
+    const reqOpts = {
+      token: config.token,
+      timeoutMs: this.defaultTimeoutMs,
+      signal: controller.signal
+    }
+    const sinceIso = new Date(this.now() - 30 * 24 * 60 * 60 * 1000).toISOString()
+
+    const openQuery = new URLSearchParams({ board, closed: 'false', limit: '500' }).toString()
+    const iceboxQuery = new URLSearchParams({ board, icebox: 'true', limit: '500' }).toString()
+    const doneQuery = new URLSearchParams({
+      board,
+      status: 'done',
+      since: sinceIso,
+      limit: '200'
+    }).toString()
+    const droppedQuery = new URLSearchParams({
+      board,
+      status: 'dropped',
+      since: sinceIso,
+      limit: '100'
+    }).toString()
+
+    const optionalGet = async (path: string): Promise<unknown> => {
+      if (controller.signal.aborted) return []
+      try {
+        return await httpGet(`${config.baseUrl}${path}`, reqOpts)
+      } catch {
+        return []
+      }
+    }
+
+    try {
+      const [openRaw, iceboxRaw, doneRaw, droppedRaw] = await runBounded<unknown>(
+        [
+          () => httpGet(`${config.baseUrl}/v1/tasks?${openQuery}`, reqOpts),
+          () => optionalGet(`/v1/tasks?${iceboxQuery}`),
+          () => optionalGet(`/v1/tasks?${doneQuery}`),
+          () => optionalGet(`/v1/tasks?${droppedQuery}`)
+        ],
+        this.httpConcurrency,
+        () => controller.abort()
+      )
+      return {
+        tasks: parseTasks(openRaw),
+        iceboxTasks: parseTasks(iceboxRaw),
+        recentDone: parseTasks(doneRaw),
+        recentDropped: parseTasks(droppedRaw)
+      }
+    } finally {
+      cleanup()
+    }
+  }
+
+  private async fetchBoardDetailViaCli(
+    binPath: string,
+    board: string,
+    signal?: AbortSignal
+  ): Promise<{
+    tasks: FleetTask[]
+    iceboxTasks: FleetTask[]
+    recentDone: FleetTask[]
+    recentDropped: FleetTask[]
+  }> {
+    const { controller, cleanup } = this.linkAbortController(signal)
+    const optionalCli = async (args: string[]): Promise<unknown> => {
+      if (controller.signal.aborted) return []
+      try {
+        return await this.runJson(binPath, args, { signal: controller.signal })
+      } catch {
+        return []
+      }
+    }
+
+    try {
+      const [openRaw, iceboxRaw, doneRaw, droppedRaw] = await runBounded<unknown>(
+        [
+          () =>
+            this.runJson(binPath, ['ls', '--board', board, '--open', '--limit', '500'], {
+              signal: controller.signal
+            }),
+          () => optionalCli(['ls', '--board', board, '--icebox', '--limit', '500']),
+          () =>
+            optionalCli([
+              'ls',
+              '--board',
+              board,
+              '--status',
+              'done',
+              '--since',
+              '30d',
+              '--limit',
+              '200'
+            ]),
+          () =>
+            optionalCli([
+              'ls',
+              '--board',
+              board,
+              '--status',
+              'dropped',
+              '--since',
+              '30d',
+              '--limit',
+              '100'
+            ])
+        ],
+        this.cliConcurrency,
+        () => controller.abort()
+      )
+      return {
+        tasks: parseTasks(openRaw),
+        iceboxTasks: parseTasks(iceboxRaw),
+        recentDone: parseTasks(doneRaw),
+        recentDropped: parseTasks(droppedRaw)
+      }
+    } finally {
+      cleanup()
+    }
+  }
+
   async fetchBoardDetail(
     binPath: string,
     board: string,
@@ -1562,27 +1717,104 @@ export class BoardClient {
     recentDone: FleetTask[]
     recentDropped: FleetTask[]
   }> {
-    const [openRaw, iceboxRaw, doneRaw, droppedRaw] = await Promise.all([
-      this.runJson(binPath, ['ls', '--board', board, '--open', '--limit', '500'], { signal }),
-      this.runJson(binPath, ['ls', '--board', board, '--icebox', '--limit', '500'], {
+    return this.withHttpFallback(
+      (httpGet, config) => this.fetchBoardDetailViaHttp(httpGet, config, board, signal),
+      () => this.fetchBoardDetailViaCli(binPath, board, signal),
+      signal
+    )
+  }
+
+  private async searchTasksViaHttp(
+    httpGet: HttpJsonGetter,
+    config: BoardHttpConfig,
+    query: string,
+    board: string | undefined,
+    includeIcebox: boolean,
+    limit: string,
+    signal?: AbortSignal
+  ): Promise<[unknown, unknown]> {
+    const mainParams = new URLSearchParams({ q: query, limit })
+    if (board) mainParams.set('board', board)
+
+    if (!includeIcebox) {
+      const mainRaw = await httpGet(`${config.baseUrl}/v1/tasks?${mainParams.toString()}`, {
+        token: config.token,
+        timeoutMs: this.defaultTimeoutMs,
         signal
-      }).catch(() => []),
-      this.runJson(
-        binPath,
-        ['ls', '--board', board, '--status', 'done', '--since', '30d', '--limit', '200'],
-        { signal }
-      ).catch(() => []),
-      this.runJson(
-        binPath,
-        ['ls', '--board', board, '--status', 'dropped', '--since', '30d', '--limit', '100'],
-        { signal }
-      ).catch(() => [])
-    ])
-    return {
-      tasks: parseTasks(openRaw),
-      iceboxTasks: parseTasks(iceboxRaw),
-      recentDone: parseTasks(doneRaw),
-      recentDropped: parseTasks(droppedRaw)
+      })
+      return [mainRaw, []]
+    }
+
+    const iceboxParams = new URLSearchParams(mainParams)
+    iceboxParams.set('icebox', 'true')
+
+    const { controller, cleanup } = this.linkAbortController(signal)
+    const reqOpts = {
+      token: config.token,
+      timeoutMs: this.defaultTimeoutMs,
+      signal: controller.signal
+    }
+
+    try {
+      const [mainRaw, iceboxRaw] = await runBounded<unknown>(
+        [
+          () => httpGet(`${config.baseUrl}/v1/tasks?${mainParams.toString()}`, reqOpts),
+          async () => {
+            if (controller.signal.aborted) return []
+            try {
+              return await httpGet(`${config.baseUrl}/v1/tasks?${iceboxParams.toString()}`, reqOpts)
+            } catch {
+              return []
+            }
+          }
+        ],
+        this.httpConcurrency,
+        () => controller.abort()
+      )
+      return [mainRaw, iceboxRaw]
+    } finally {
+      cleanup()
+    }
+  }
+
+  private async searchTasksViaCli(
+    binPath: string,
+    query: string,
+    board: string | undefined,
+    includeIcebox: boolean,
+    limit: string,
+    signal?: AbortSignal
+  ): Promise<[unknown, unknown]> {
+    const baseArgs = ['ls', '--search', query, '--limit', limit]
+    if (board) baseArgs.push('--board', board)
+
+    if (!includeIcebox) {
+      const mainRaw = await this.runJson(binPath, baseArgs, { signal })
+      return [mainRaw, []]
+    }
+
+    const iceboxArgs = [...baseArgs, '--icebox']
+    const { controller, cleanup } = this.linkAbortController(signal)
+
+    try {
+      const [mainRaw, iceboxRaw] = await runBounded<unknown>(
+        [
+          () => this.runJson(binPath, baseArgs, { signal: controller.signal }),
+          async () => {
+            if (controller.signal.aborted) return []
+            try {
+              return await this.runJson(binPath, iceboxArgs, { signal: controller.signal })
+            } catch {
+              return []
+            }
+          }
+        ],
+        this.cliConcurrency,
+        () => controller.abort()
+      )
+      return [mainRaw, iceboxRaw]
+    } finally {
+      cleanup()
     }
   }
 
@@ -1594,16 +1826,14 @@ export class BoardClient {
     const query = opts.query.trim()
     if (!query) return []
     const limit = String(opts.limit ?? 60)
-    const baseArgs = ['ls', '--search', query, '--limit', limit]
-    if (opts.board) baseArgs.push('--board', opts.board)
+    const includeIcebox = opts.includeIcebox !== false
 
-    const iceboxArgs = [...baseArgs, '--icebox']
-    const [mainRaw, iceboxRaw] = await Promise.all([
-      this.runJson(binPath, baseArgs, { signal }),
-      opts.includeIcebox !== false
-        ? this.runJson(binPath, iceboxArgs, { signal }).catch(() => [])
-        : Promise.resolve([])
-    ])
+    const [mainRaw, iceboxRaw] = await this.withHttpFallback(
+      (httpGet, config) =>
+        this.searchTasksViaHttp(httpGet, config, query, opts.board, includeIcebox, limit, signal),
+      () => this.searchTasksViaCli(binPath, query, opts.board, includeIcebox, limit, signal),
+      signal
+    )
 
     const seen = new Set<string>()
     const merged: FleetTask[] = []
@@ -1620,9 +1850,27 @@ export class BoardClient {
     opts: { status?: string; board?: string; limit?: number } = {},
     signal?: AbortSignal
   ): Promise<FleetAsk[]> {
-    const args = ['asks', '--status', opts.status ?? 'open', '--limit', String(opts.limit ?? 60)]
-    if (opts.board) args.push('--board', opts.board)
-    const raw = await this.runJson(binPath, args, { signal })
+    const status = opts.status ?? 'open'
+    const limit = String(opts.limit ?? 60)
+    const raw = await this.withHttpFallback(
+      (httpGet, config) => {
+        const params = new URLSearchParams()
+        if (status && status !== 'all') params.set('status', status)
+        if (opts.board) params.set('board', opts.board)
+        params.set('limit', limit)
+        return httpGet(`${config.baseUrl}/v1/asks?${params.toString()}`, {
+          token: config.token,
+          timeoutMs: this.defaultTimeoutMs,
+          signal
+        })
+      },
+      () => {
+        const args = ['asks', '--status', status, '--limit', limit]
+        if (opts.board) args.push('--board', opts.board)
+        return this.runJson(binPath, args, { signal })
+      },
+      signal
+    )
     return parseAsks(raw)
   }
 
@@ -1631,10 +1879,26 @@ export class BoardClient {
     opts: { board?: string; taskId?: string; limit?: number } = {},
     signal?: AbortSignal
   ): Promise<FleetRun[]> {
-    const args = ['runs', '--limit', String(opts.limit ?? 100)]
-    if (opts.board) args.push('--board', opts.board)
-    if (opts.taskId) args.push('--task', opts.taskId)
-    const raw = await this.runJson(binPath, args, { signal })
+    const limit = String(opts.limit ?? 100)
+    const raw = await this.withHttpFallback(
+      (httpGet, config) => {
+        const params = new URLSearchParams({ limit })
+        if (opts.board) params.set('board', opts.board)
+        if (opts.taskId) params.set('task', opts.taskId)
+        return httpGet(`${config.baseUrl}/v1/runs?${params.toString()}`, {
+          token: config.token,
+          timeoutMs: this.defaultTimeoutMs,
+          signal
+        })
+      },
+      () => {
+        const args = ['runs', '--limit', limit]
+        if (opts.board) args.push('--board', opts.board)
+        if (opts.taskId) args.push('--task', opts.taskId)
+        return this.runJson(binPath, args, { signal })
+      },
+      signal
+    )
     return parseRuns(raw)
   }
 
@@ -1644,7 +1908,21 @@ export class BoardClient {
     limit = 120,
     signal?: AbortSignal
   ): Promise<FleetRunLogEvent[]> {
-    const raw = await this.runJson(binPath, ['logs', runId, '--limit', String(limit)], { signal })
+    const raw = await this.withHttpFallback(
+      (httpGet, config) => {
+        const params = new URLSearchParams({ limit: String(limit) })
+        return httpGet(
+          `${config.baseUrl}/v1/runs/${encodeURIComponent(runId)}/events?${params.toString()}`,
+          {
+            token: config.token,
+            timeoutMs: this.defaultTimeoutMs,
+            signal
+          }
+        )
+      },
+      () => this.runJson(binPath, ['logs', runId, '--limit', String(limit)], { signal }),
+      signal
+    )
     return parseRunLogs(raw)
   }
 
@@ -1653,7 +1931,16 @@ export class BoardClient {
     taskId: string,
     signal?: AbortSignal
   ): Promise<FleetTaskDetail | null> {
-    const raw = await this.runJson(binPath, ['show', taskId], { signal })
+    const raw = await this.withHttpFallback(
+      (httpGet, config) =>
+        httpGet(`${config.baseUrl}/v1/tasks/${encodeURIComponent(taskId)}`, {
+          token: config.token,
+          timeoutMs: this.defaultTimeoutMs,
+          signal
+        }),
+      () => this.runJson(binPath, ['show', taskId], { signal }),
+      signal
+    )
     return parseTaskDetail(raw)
   }
 }
