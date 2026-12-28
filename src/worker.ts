@@ -48,6 +48,13 @@ const MAX_BOARD_ORDER_ITEMS = 500
 const MAX_NOTIFIED_SECRET_IDS = 500
 const SURFACE_CLI_TIMEOUT_MS = 85000
 const DEFAULT_FOCUS_RETRY_DELAYS_MS = [250, 500]
+const ACTIVE_MANAGED_RUN_STATES = new Set([
+  'queued',
+  'leased',
+  'starting',
+  'running',
+  'waiting_external'
+])
 
 interface WorkspaceLike {
   id: string
@@ -315,6 +322,29 @@ function extractCrossDeviceOwner(err: unknown): string | null {
       /\bonly\s+the\s+user\s+or\s+device\s+([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*)\s+may\s+(?:steer|cancel)\b/i
     )
   return m ? m[1] : null
+}
+
+function extractSurfaceCrossDeviceRequirement(err: unknown): {
+  needsUser: boolean
+  remoteDevice: string | null
+} {
+  const text = extractErrorText(err)
+  const foreignRunMatch = text.match(
+    /\bwhile\s+active\s+managed\s+run\s+\S+\s+belongs\s+to\s+device\s+([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*)/i
+  )
+  if (foreignRunMatch) {
+    return { needsUser: true, remoteDevice: foreignRunMatch[1] }
+  }
+  const foreignOwnerMatch = text.match(
+    /\bcannot\s+take\s+over\s+doing\s+task\s+\S+\s+owned\s+by\s+\S+\s+on\s+device\s+([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*)/i
+  )
+  if (foreignOwnerMatch) {
+    return { needsUser: true, remoteDevice: foreignOwnerMatch[1] }
+  }
+  if (isUserOnlyError(err) || /\bauthenticate\s+with\s+a\s+`?--user`?\s+token\b/i.test(text)) {
+    return { needsUser: true, remoteDevice: null }
+  }
+  return { needsUser: false, remoteDevice: null }
 }
 
 let activeStop: (() => void) | null = null
@@ -933,7 +963,39 @@ export function createWorker(
       return null
     }
 
+    const formatCrossDeviceSurfaceError = (
+      taskId: string,
+      remoteDevice: string | null,
+      targetingRemoteDevice: boolean,
+      authModeOverride?: BoardUserAuthMode
+    ): string => {
+      const webUrl = resolveWebUrl()
+      const authMode = authModeOverride ?? resolveAnswerAuthMode()
+      const configuredUserHome = settings.boardUserHome.trim()
+      const userHomeLabel = configuredUserHome
+        ? `boardUserHome (${configuredUserHome})`
+        : 'boardUserHome'
+      const targetPhrase = remoteDevice
+        ? targetingRemoteDevice
+          ? `surface ${taskId} on ${remoteDevice}`
+          : `surface ${taskId} (active on ${remoteDevice})`
+        : `surface ${taskId}`
+      const prefix =
+        authMode === 'approver'
+          ? `Cannot ${targetPhrase}: ${userHomeLabel} has a scoped --approver token, and cross-device surfacing requires a --user token.`
+          : `Cannot ${targetPhrase}: cross-device surfacing requires a --user token in ${userHomeLabel}.`
+      if (webUrl) {
+        return remoteDevice
+          ? `${prefix} Use Board Web UI (${webUrl}/tasks/${taskId}) or surface from ${remoteDevice}.`
+          : `${prefix} Use Board Web UI (${webUrl}/tasks/${taskId}).`
+      }
+      return remoteDevice
+        ? `${prefix} Surface from ${remoteDevice} or use the Board Web UI.`
+        : `${prefix} Use the Board Web UI.`
+    }
+
     orca.panels.handle('fleet.surface', async ({ taskId, askId, device }, { signal }) => {
+      await initPromise
       if (!taskId || !/^[a-zA-Z0-9_-]+$/.test(taskId)) {
         return { ok: false, message: 'Invalid task ID' }
       }
@@ -942,6 +1004,9 @@ export function createWorker(
         return { ok: false, message: 'Invalid device name' }
       }
 
+      const gen = authGeneration
+      const userHome = expandHome(settings.boardUserHome, home)
+      const authMode = resolveAnswerAuthMode()
       const localDevice = detectBoardDevice(home)
       const targetDevice = explicitDevice || localDevice
       const targetingLocal =
@@ -972,11 +1037,37 @@ export function createWorker(
       if (targetDevice) {
         args.push('--device', targetDevice)
       }
-      try {
-        const out = (await client.runJson(settings.boardBin, args, {
+
+      const remoteManagedRun = localDevice
+        ? snapshot.runs.find(
+            (r) =>
+              r.taskId === taskId &&
+              r.origin === 'managed' &&
+              ACTIVE_MANAGED_RUN_STATES.has(r.state) &&
+              Boolean(r.device && r.device !== 'unknown' && r.device !== localDevice)
+          )
+        : undefined
+      const proactiveRemoteDevice = !targetingLocal
+        ? explicitDevice
+        : (remoteManagedRun?.device ?? null)
+      const isKnownCrossDevice = Boolean(proactiveRemoteDevice)
+
+      const execDefault = () =>
+        client.runJson(settings.boardBin, args, {
+          isolateAgentEnv: true,
           timeoutMs: SURFACE_CLI_TIMEOUT_MS,
           signal
-        })) as Record<string, unknown> | null
+        }) as Promise<Record<string, unknown> | null>
+
+      const execUser = () =>
+        client.runJson(settings.boardBin, args, {
+          boardHome: userHome,
+          isolateAgentEnv: true,
+          timeoutMs: SURFACE_CLI_TIMEOUT_MS,
+          signal
+        }) as Promise<Record<string, unknown> | null>
+
+      const finishSurface = async (out: Record<string, unknown> | null): Promise<ActionResult> => {
         void refresh()
 
         const hostKind = typeof out?.host_kind === 'string' ? out.host_kind : 'Orca'
@@ -1020,6 +1111,50 @@ export function createWorker(
               : `Surfaced ${taskId} in ${hostKind}`,
           detail: out ? { ...out, focused: false } : undefined
         }
+      }
+
+      try {
+        if (isKnownCrossDevice && authMode === 'user' && userHome) {
+          try {
+            const out = await execUser()
+            return await finishSurface(out)
+          } catch (err) {
+            if (isApproverOnlyError(err)) {
+              if (authGeneration === gen) detectedApproverHomes.add(userHome)
+              const out = await execDefault()
+              return await finishSurface(out)
+            }
+            throw err
+          }
+        }
+
+        try {
+          const out = await execDefault()
+          return await finishSurface(out)
+        } catch (err) {
+          const req = extractSurfaceCrossDeviceRequirement(err)
+          if (req.needsUser && authMode === 'user' && userHome) {
+            try {
+              const out = await execUser()
+              return await finishSurface(out)
+            } catch (userErr) {
+              if (isApproverOnlyError(userErr)) {
+                if (authGeneration === gen) detectedApproverHomes.add(userHome)
+                return {
+                  ok: false,
+                  message: formatCrossDeviceSurfaceError(
+                    taskId,
+                    req.remoteDevice ?? proactiveRemoteDevice,
+                    !targetingLocal,
+                    'approver'
+                  )
+                }
+              }
+              throw userErr
+            }
+          }
+          throw err
+        }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err)
         const conflictDeviceMatch = errMsg.match(
@@ -1048,6 +1183,17 @@ export function createWorker(
                 branch: existing.branch
               }
             }
+          }
+        }
+        const req = extractSurfaceCrossDeviceRequirement(err)
+        if (req.needsUser) {
+          return {
+            ok: false,
+            message: formatCrossDeviceSurfaceError(
+              taskId,
+              req.remoteDevice ?? proactiveRemoteDevice,
+              !targetingLocal
+            )
           }
         }
         return { ok: false, message: errMsg }
