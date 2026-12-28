@@ -14,7 +14,8 @@ import {
   resolvePluginAgentId,
   truncateApprovalSaid,
   type BoardUserAuthMode,
-  type CliRunner
+  type CliRunner,
+  type HttpJsonGetter
 } from './board-cli'
 import type { ActionResult, FleetSnapshot, FleetStatePayload } from './protocol'
 
@@ -319,6 +320,7 @@ let activeStop: (() => void) | null = null
 export function createWorker(
   opts: {
     runner?: CliRunner
+    httpGet?: HttpJsonGetter
     home?: string
     disableTimer?: boolean
     now?: () => number
@@ -329,12 +331,13 @@ export function createWorker(
     const home = opts.home ?? homedir()
     const now = opts.now ?? Date.now
     const focusRetryDelaysMs = opts.focusRetryDelaysMs ?? DEFAULT_FOCUS_RETRY_DELAYS_MS
-    const client = new BoardClient(opts.runner, home)
+    const client = new BoardClient(opts.runner, home, { httpGet: opts.httpGet })
 
     let settings: PluginSettings = { ...DEFAULT_SETTINGS }
     let snapshot: FleetSnapshot = EMPTY_SNAPSHOT
     let updatedAt = 0
     let lastError: string | null = null
+    let consecutiveFailures = 0
     let focusedBoard: string | null = null
     let boardOrder: string[] = []
     let boardOrderWriteChain: Promise<void> = Promise.resolve()
@@ -491,7 +494,9 @@ export function createWorker(
     }
 
     const updateStatusBar = async (): Promise<void> => {
-      const bar = computeStatusBar(updatedAt > 0 ? snapshot : null, lastError)
+      const bar = computeStatusBar(updatedAt > 0 ? snapshot : null, lastError, Date.now(), {
+        consecutiveFailures
+      })
       await Promise.all([
         orca.host.call('statusBar.update', { id: 'fleet', ...bar.fleet }).catch(() => undefined),
         orca.host.call('statusBar.update', { id: 'quota', ...bar.quota }).catch(() => undefined)
@@ -507,6 +512,7 @@ export function createWorker(
           snapshot = next
           updatedAt = Date.now()
           lastError = null
+          consecutiveFailures = 0
           seenAskIds = new Set(next.asks.map((a) => a.id))
 
           if (settings.notifyOnNewAsk && prevAsks) {
@@ -523,8 +529,9 @@ export function createWorker(
           }
           await syncFocusedWorkspace()
         } catch (err) {
+          consecutiveFailures += 1
           lastError = err instanceof Error ? err.message : String(err)
-          orca.log(`refresh failed: ${lastError}`)
+          orca.log(`refresh failed (${consecutiveFailures}): ${lastError}`)
         } finally {
           inFlight = null
         }
@@ -1310,6 +1317,7 @@ export function createWorker(
       authGeneration += 1
       detectedApproverHomes.clear()
       registeredAgentId = null
+      client.close()
       void loadSettings().then(() => {
         restartTimer()
         return refresh()
@@ -1322,6 +1330,7 @@ export function createWorker(
         clearInterval(pollTimer)
         pollTimer = null
       }
+      client.close()
     }
 
     void initPromise.then(() => {
