@@ -5292,6 +5292,726 @@ test('sidebar and Needs You dashboard render prominent Secret Requested card wit
   }
 })
 
+test('fleet.surface awaits initPromise, isolates agent env on local calls, and routes cross-device surfacing via --user home', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-surface-auth-user-'))
+  mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
+  writeFileSync(
+    join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
+    'server = "https://board.example.test"\ndevice = "sunmacbook-air"\n',
+    'utf8'
+  )
+  const userHome = join(tmp, 'custom-user-home')
+  mkdirSync(userHome, { recursive: true })
+  writeFileSync(join(userHome, 'token'), 'full-user-token\n', 'utf8')
+  writeFileSync(
+    join(userHome, 'config.toml'),
+    'server = "https://board.example.test"\ndevice = "sunmacbook-air-user"\n',
+    'utf8'
+  )
+
+  const envBackup = {
+    BOARD_AGENT: process.env.BOARD_AGENT,
+    ORCA_AGENT_SESSION_ID: process.env.ORCA_AGENT_SESSION_ID,
+    T3CODE_THREAD_ID: process.env.T3CODE_THREAD_ID,
+    ANTIGRAVITY_CONVERSATION_ID: process.env.ANTIGRAVITY_CONVERSATION_ID,
+    BOARD_TOKEN: process.env.BOARD_TOKEN
+  }
+  process.env.BOARD_AGENT = 'antigravity:leaked-surface-agent'
+  process.env.ORCA_AGENT_SESSION_ID = 'leaked-orca-session'
+  process.env.T3CODE_THREAD_ID = 'leaked-t3-thread'
+  process.env.ANTIGRAVITY_CONVERSATION_ID = 'leaked-agy-conv'
+  process.env.BOARD_TOKEN = 'ambient-token'
+
+  try {
+    const calls: {
+      bin: string
+      args: string[]
+      boardHome?: string
+      timeoutMs: number
+      env: NodeJS.ProcessEnv
+    }[] = []
+    const workspaces: {
+      id: string
+      kind: 'worktree' | 'folder'
+      name: string
+      project: string
+      path: string
+      branch: string | null
+      hostId: string | null
+    }[] = []
+    const opened: string[] = []
+
+    const runner: CliRunner = async (bin, args, options) => {
+      calls.push({
+        bin,
+        args,
+        boardHome: options.env.BOARD_HOME,
+        timeoutMs: options.timeoutMs,
+        env: options.env
+      })
+      const cmd = args[0]
+      if (cmd === 'runs') {
+        return {
+          stdout: JSON.stringify([
+            {
+              id: 'run-remote-running',
+              board: 'orca-plugins',
+              task_id: 'orca-plugins-remote-run',
+              title: 'Managed run on Pro',
+              kind: 'worker',
+              origin: 'managed',
+              runner: 'acp',
+              device: 'yizhemacbook-pro',
+              state: 'running'
+            },
+            {
+              id: 'run-remote-waiting',
+              board: 'orca-plugins',
+              task_id: 'orca-plugins-waiting',
+              title: 'Waiting run on Sai',
+              kind: 'worker',
+              origin: 'managed',
+              runner: 'acp',
+              device: 'sai',
+              state: 'waiting_external'
+            },
+            {
+              id: 'run-remote-done',
+              board: 'orca-plugins',
+              task_id: 'orca-plugins-done-run',
+              title: 'Finished run on Pro',
+              kind: 'worker',
+              origin: 'managed',
+              runner: 'acp',
+              device: 'yizhemacbook-pro',
+              state: 'succeeded'
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      if (cmd === 'task' && args[1] === 'surface') {
+        const taskId = args[2]
+        const devIdx = args.indexOf('--device')
+        const reqDevice = devIdx !== -1 ? args[devIdx + 1] : 'sunmacbook-air'
+        if (taskId === 'orca-plugins-doing-remote' && options.env.BOARD_HOME !== userHome) {
+          throw new Error(
+            "board: forbidden: cannot take over doing task orca-plugins-doing-remote owned by antigravity:99 on device yizhemacbook-pro with device sunmacbook-air's token"
+          )
+        }
+        if (taskId === 'orca-plugins-user-only' && options.env.BOARD_HOME !== userHome) {
+          throw new Error('board: forbidden: only the user may do this')
+        }
+        if (reqDevice === 'sunmacbook-air' && !workspaces.some((w) => w.id === `ws-${taskId}`)) {
+          workspaces.push({
+            id: `ws-${taskId}`,
+            kind: 'worktree',
+            name: `task/${taskId}`,
+            project: 'orca-plugins',
+            path: `/Users/demo/orca/worktrees/orca-plugins/${taskId}`,
+            branch: `task/${taskId}`,
+            hostId: 'local'
+          })
+        }
+        return {
+          stdout: JSON.stringify({
+            task: taskId,
+            device: reqDevice,
+            host_kind: 'orca',
+            session_id: `orca:${taskId}`,
+            worktree: `/Users/demo/orca/worktrees/orca-plugins/${taskId}`,
+            branch: `task/${taskId}`
+          }),
+          stderr: ''
+        }
+      }
+      if (cmd === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    // 1. Verify fleet.surface awaits initPromise before reading settings.boardBin
+    let resolveSettings!: (v: Record<string, unknown>) => void
+    const settingsReady = new Promise<Record<string, unknown>>((resolve) => {
+      resolveSettings = resolve
+    })
+    const handlers = new Map<
+      string,
+      (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+    >()
+    const fakeOrca = {
+      settings: {
+        get: () => settingsReady,
+        onDidChange: () => () => undefined
+      },
+      storage: {
+        get: async () => null,
+        set: async () => undefined,
+        delete: async () => undefined
+      },
+      host: {
+        call: async () => ({ workspaces: [], truncated: false })
+      },
+      panels: {
+        handle: (
+          name: string,
+          fn: (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+        ) => {
+          handlers.set(name, fn)
+        },
+        post: () => undefined
+      },
+      commands: { register: () => undefined },
+      events: { on: () => undefined },
+      log: () => undefined
+    }
+    createWorker({ runner, home: tmp, disableTimer: true, focusRetryDelaysMs: [] })(
+      fakeOrca as never
+    )
+
+    const earlySurfacePromise = handlers.get('fleet.surface')!(
+      { taskId: 'orca-plugins-early' },
+      {}
+    ) as Promise<ActionResult>
+
+    await Promise.resolve()
+    assert.equal(calls.filter((c) => c.args[0] === 'task').length, 0)
+
+    resolveSettings({
+      boardBin: '/custom/bin/board',
+      boardUserHome: userHome,
+      boardWebUrl: 'https://board.example.test'
+    })
+
+    const earlySurface = await earlySurfacePromise
+    assert.equal(earlySurface.ok, true)
+    const earlyCall = calls.find((c) => c.args[0] === 'task' && c.args[1] === 'surface')
+    assert.equal(earlyCall?.bin, '/custom/bin/board')
+    assert.equal(earlyCall?.env.BOARD_AGENT, undefined)
+    assert.equal(earlyCall?.env.ORCA_AGENT_SESSION_ID, undefined)
+    assert.equal(earlyCall?.env.T3CODE_THREAD_ID, undefined)
+    assert.equal(earlyCall?.env.ANTIGRAVITY_CONVERSATION_ID, undefined)
+
+    // 2. Mount full worker and test local, proactive remote explicit, proactive remote managed run, and reactive 403 retry
+    calls.length = 0
+    workspaces.length = 0
+    opened.length = 0
+    const host = mockHost({
+      settings: {
+        boardBin: '/usr/local/bin/board',
+        boardUserHome: userHome,
+        boardWebUrl: 'https://board.example.test'
+      },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': () => ({ workspaces: [...workspaces], truncated: false }),
+        'workspace.open': (params: { workspaceId: string }) => {
+          opened.push(params.workspaceId)
+          return { opened: true }
+        },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const worker = await mountWorker(
+      { default: createWorker({ runner, home: tmp, disableTimer: true, focusRetryDelaysMs: [] }) },
+      { host }
+    )
+    await worker.request('fleet.snapshot', { force: true })
+    calls.length = 0
+
+    // 2a. Local same-device surface: default device token, agent env stripped, focuses local workspace
+    const localRes = (await worker.request('fleet.surface', {
+      taskId: 'orca-plugins-local'
+    })) as ActionResult
+    assert.equal(localRes.ok, true)
+    assert.equal(localRes.detail?.focused, true)
+    assert.deepEqual(opened, ['ws-orca-plugins-local'])
+    const localCalls = calls.filter((c) => c.args[0] === 'task')
+    assert.equal(localCalls.length, 1)
+    assert.equal(localCalls[0].boardHome, process.env.BOARD_HOME)
+    assert.notEqual(localCalls[0].boardHome, userHome)
+    assert.equal(localCalls[0].timeoutMs, 85000)
+    assert.equal(localCalls[0].env.BOARD_AGENT, undefined)
+    assert.equal(localCalls[0].env.ORCA_AGENT_SESSION_ID, undefined)
+    assert.equal(localCalls[0].env.T3CODE_THREAD_ID, undefined)
+    assert.equal(localCalls[0].env.ANTIGRAVITY_CONVERSATION_ID, undefined)
+
+    // 2b. Completed remote managed run does NOT proactively switch to userHome
+    calls.length = 0
+    const doneRunRes = (await worker.request('fleet.surface', {
+      taskId: 'orca-plugins-done-run'
+    })) as ActionResult
+    assert.equal(doneRunRes.ok, true)
+    const doneRunCalls = calls.filter((c) => c.args[0] === 'task')
+    assert.equal(doneRunCalls.length, 1)
+    assert.notEqual(doneRunCalls[0].boardHome, userHome)
+
+    // 2c. Explicit remote device routes proactively via boardUserHome with BOARD_TOKEN & agent env stripped
+    calls.length = 0
+    const openedBeforeRemote = opened.length
+    const remoteExplicitRes = (await worker.request('fleet.surface', {
+      taskId: 'orca-plugins-local',
+      device: 'yizhemacbook-pro'
+    })) as ActionResult
+    assert.equal(remoteExplicitRes.ok, true)
+    assert.ok(remoteExplicitRes.message.includes('on yizhemacbook-pro'))
+    assert.equal(opened.length, openedBeforeRemote)
+    const remoteExplicitCalls = calls.filter((c) => c.args[0] === 'task')
+    assert.equal(remoteExplicitCalls.length, 1)
+    assert.equal(remoteExplicitCalls[0].boardHome, userHome)
+    assert.equal(remoteExplicitCalls[0].env.BOARD_TOKEN, undefined)
+    assert.equal(remoteExplicitCalls[0].env.BOARD_AGENT, undefined)
+    assert.equal(remoteExplicitCalls[0].env.ANTIGRAVITY_CONVERSATION_ID, undefined)
+    assert.deepEqual(remoteExplicitCalls[0].args, [
+      'task',
+      'surface',
+      'orca-plugins-local',
+      '--device',
+      'yizhemacbook-pro',
+      '--json'
+    ])
+
+    // 2d. Active managed run on another device (running) routes proactively via userHome while still targeting & focusing local device
+    calls.length = 0
+    const remoteRunRes = (await worker.request('fleet.surface', {
+      taskId: 'orca-plugins-remote-run'
+    })) as ActionResult
+    assert.equal(remoteRunRes.ok, true)
+    assert.equal(remoteRunRes.detail?.focused, true)
+    assert.equal(remoteRunRes.detail?.workspaceId, 'ws-orca-plugins-remote-run')
+    const remoteRunCalls = calls.filter((c) => c.args[0] === 'task')
+    assert.equal(remoteRunCalls.length, 1)
+    assert.equal(remoteRunCalls[0].boardHome, userHome)
+    assert.equal(remoteRunCalls[0].env.BOARD_TOKEN, undefined)
+    assert.equal(remoteRunCalls[0].env.BOARD_AGENT, undefined)
+    assert.deepEqual(remoteRunCalls[0].args, [
+      'task',
+      'surface',
+      'orca-plugins-remote-run',
+      '--device',
+      'sunmacbook-air',
+      '--json'
+    ])
+
+    // 2e. Active managed run in waiting_external state on another device also routes proactively via userHome
+    calls.length = 0
+    const waitingRunRes = (await worker.request('fleet.surface', {
+      taskId: 'orca-plugins-waiting'
+    })) as ActionResult
+    assert.equal(waitingRunRes.ok, true)
+    const waitingRunCalls = calls.filter((c) => c.args[0] === 'task')
+    assert.equal(waitingRunCalls.length, 1)
+    assert.equal(waitingRunCalls[0].boardHome, userHome)
+    assert.equal(waitingRunCalls[0].env.BOARD_TOKEN, undefined)
+
+    // 2f. Unlisted remote doing task (not in snapshot.runs): retries via --user home after 403
+    calls.length = 0
+    const doingRetryRes = (await worker.request('fleet.surface', {
+      taskId: 'orca-plugins-doing-remote'
+    })) as ActionResult
+    assert.equal(doingRetryRes.ok, true)
+    assert.equal(doingRetryRes.detail?.focused, true)
+    const doingRetryCalls = calls.filter((c) => c.args[0] === 'task')
+    assert.equal(doingRetryCalls.length, 2)
+    assert.notEqual(doingRetryCalls[0].boardHome, userHome)
+    assert.equal(doingRetryCalls[0].env.BOARD_AGENT, undefined)
+    assert.equal(doingRetryCalls[1].boardHome, userHome)
+    assert.equal(doingRetryCalls[1].env.BOARD_TOKEN, undefined)
+    assert.equal(doingRetryCalls[1].env.BOARD_AGENT, undefined)
+
+    // 2g. Generic user-only 403 ("only the user may do this"): retries via --user home
+    calls.length = 0
+    const userOnlyRetryRes = (await worker.request('fleet.surface', {
+      taskId: 'orca-plugins-user-only'
+    })) as ActionResult
+    assert.equal(userOnlyRetryRes.ok, true)
+    const userOnlyRetryCalls = calls.filter((c) => c.args[0] === 'task')
+    assert.equal(userOnlyRetryCalls.length, 2)
+    assert.notEqual(userOnlyRetryCalls[0].boardHome, userHome)
+    assert.equal(userOnlyRetryCalls[1].boardHome, userHome)
+    assert.equal(userOnlyRetryCalls[1].env.BOARD_TOKEN, undefined)
+
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    for (const [k, v] of Object.entries(envBackup)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('fleet.surface handles disguised --approver boardUserHome, respects authGeneration, and formats actionable missing-user-token errors', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-surface-auth-fallback-'))
+  mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
+  writeFileSync(
+    join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
+    'device = "sunmacbook-air"\n',
+    'utf8'
+  )
+
+  const disguisedApproverHome = join(tmp, 'disguised-approver')
+  mkdirSync(disguisedApproverHome, { recursive: true })
+  writeFileSync(join(disguisedApproverHome, 'token'), 'scoped-approver-tok\n', 'utf8')
+  writeFileSync(
+    join(disguisedApproverHome, 'config.toml'),
+    'device = "air-custom-key"\n',
+    'utf8'
+  )
+
+  try {
+    // 1. Disguised approver home on proactive cross-device surface: falls back to default, caches detectedApproverHomes
+    const calls1: { args: string[]; boardHome?: string }[] = []
+    let defaultSucceeds = false
+    const runner1: CliRunner = async (_bin, args, options) => {
+      calls1.push({ args, boardHome: options.env.BOARD_HOME })
+      const cmd = args[0]
+      if (cmd === 'runs') {
+        return {
+          stdout: JSON.stringify([
+            {
+              id: 'run-pro-21',
+              board: 'orca-plugins',
+              task_id: 'orca-plugins-21',
+              title: 'Pro run',
+              kind: 'worker',
+              origin: 'managed',
+              runner: 'acp',
+              device: 'yizhemacbook-pro',
+              state: 'running'
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      if (cmd === 'task' && args[1] === 'surface') {
+        const taskId = args[2]
+        if (options.env.BOARD_HOME === disguisedApproverHome) {
+          const err = new Error('Command failed') as Error & { stderr?: string }
+          err.stderr = 'board: forbidden: approver tokens may only call approved-change endpoints\n'
+          throw err
+        }
+        if (defaultSucceeds) {
+          return {
+            stdout: JSON.stringify({
+              task: taskId,
+              device: 'sunmacbook-air',
+              host_kind: 'orca'
+            }),
+            stderr: ''
+          }
+        }
+        throw new Error(
+          `board: forbidden: cannot surface ${taskId} with device sunmacbook-air's token while active managed run run-pro-21 belongs to device yizhemacbook-pro`
+        )
+      }
+      if (cmd === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    const host1 = mockHost({
+      settings: {
+        boardBin: '/usr/local/bin/board',
+        boardUserHome: disguisedApproverHome,
+        boardWebUrl: 'https://board.example.test'
+      },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const worker1 = await mountWorker(
+      { default: createWorker({ runner: runner1, home: tmp, disableTimer: true, focusRetryDelaysMs: [] }) },
+      { host: host1 }
+    )
+    await worker1.request('fleet.snapshot', { force: true })
+    calls1.length = 0
+
+    // 1a. Proactive try hits disguisedApproverHome -> 403 approver -> caches -> falls back to default -> succeeds
+    defaultSucceeds = true
+    const fallbackOk = (await worker1.request('fleet.surface', {
+      taskId: 'orca-plugins-21'
+    })) as ActionResult
+    assert.equal(fallbackOk.ok, true)
+    const surfCalls1a = calls1.filter((c) => c.args[0] === 'task')
+    assert.equal(surfCalls1a.length, 2)
+    assert.equal(surfCalls1a[0].boardHome, disguisedApproverHome)
+    assert.notEqual(surfCalls1a[1].boardHome, disguisedApproverHome)
+
+    // 1b. Subsequent cross-device surface skips disguisedApproverHome (cached) and formats actionable --approver error with Web UI task link
+    defaultSucceeds = false
+    calls1.length = 0
+    const afterCacheErr = (await worker1.request('fleet.surface', {
+      taskId: 'orca-plugins-21'
+    })) as ActionResult
+    assert.equal(afterCacheErr.ok, false)
+    assert.ok(afterCacheErr.message.includes('--approver'))
+    assert.ok(afterCacheErr.message.includes('--user'))
+    assert.ok(afterCacheErr.message.includes('boardUserHome'))
+    assert.ok(afterCacheErr.message.includes('yizhemacbook-pro'))
+    assert.ok(afterCacheErr.message.includes('https://board.example.test/tasks/orca-plugins-21'))
+    const surfCalls1b = calls1.filter((c) => c.args[0] === 'task')
+    assert.equal(surfCalls1b.length, 1)
+    assert.notEqual(surfCalls1b[0].boardHome, disguisedApproverHome)
+
+    await worker1.deactivate()
+
+    // 2. Reactive 403 retry with disguised approver home: returns actionable error without 2nd default call and caches approver home
+    const calls2: { args: string[]; boardHome?: string }[] = []
+    const runner2: CliRunner = async (_bin, args, options) => {
+      calls2.push({ args, boardHome: options.env.BOARD_HOME })
+      if (args[0] === 'task' && args[1] === 'surface') {
+        if (options.env.BOARD_HOME === disguisedApproverHome) {
+          throw new Error('board: forbidden: approver tokens may only call approved-change endpoints')
+        }
+        throw new Error(
+          "board: forbidden: cannot take over doing task orca-plugins-99 owned by antigravity:42 on device yizhemacbook-pro with device sunmacbook-air's token"
+        )
+      }
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+    const worker2 = await mountWorker(
+      { default: createWorker({ runner: runner2, home: tmp, disableTimer: true, focusRetryDelaysMs: [] }) },
+      { host: host1 }
+    )
+    calls2.length = 0
+    const reactiveApproverErr = (await worker2.request('fleet.surface', {
+      taskId: 'orca-plugins-99'
+    })) as ActionResult
+    assert.equal(reactiveApproverErr.ok, false)
+    assert.ok(reactiveApproverErr.message.includes('--approver'))
+    assert.ok(reactiveApproverErr.message.includes('--user'))
+    assert.ok(reactiveApproverErr.message.includes('boardUserHome'))
+    assert.ok(reactiveApproverErr.message.includes('yizhemacbook-pro'))
+    assert.ok(reactiveApproverErr.message.includes('https://board.example.test/tasks/orca-plugins-99'))
+    const surfCalls2 = calls2.filter((c) => c.args[0] === 'task')
+    assert.equal(surfCalls2.length, 2)
+    assert.notEqual(surfCalls2[0].boardHome, disguisedApproverHome)
+    assert.equal(surfCalls2[1].boardHome, disguisedApproverHome)
+
+    // Repeat call skips cached disguisedApproverHome
+    calls2.length = 0
+    const repeatErr = (await worker2.request('fleet.surface', {
+      taskId: 'orca-plugins-99'
+    })) as ActionResult
+    assert.equal(repeatErr.ok, false)
+    assert.equal(calls2.filter((c) => c.args[0] === 'task').length, 1)
+    assert.notEqual(calls2.filter((c) => c.args[0] === 'task')[0].boardHome, disguisedApproverHome)
+    await worker2.deactivate()
+
+    // 3. authGeneration guard: settings.onDidChange while execUser is in-flight prevents stale detectedApproverHomes caching
+    const calls3: { args: string[]; boardHome?: string }[] = []
+    let releaseFirstApprover!: () => void
+    let firstApproverStarted!: () => void
+    const firstApproverStartedPromise = new Promise<void>((resolve) => {
+      firstApproverStarted = resolve
+    })
+    let firstApproverCall = true
+    const runner3: CliRunner = async (_bin, args, options) => {
+      calls3.push({ args, boardHome: options.env.BOARD_HOME })
+      if (args[0] === 'task' && args[1] === 'surface') {
+        if (options.env.BOARD_HOME === disguisedApproverHome) {
+          if (firstApproverCall) {
+            firstApproverCall = false
+            firstApproverStarted()
+            await new Promise<void>((resolve) => {
+              releaseFirstApprover = resolve
+            })
+            throw new Error(
+              'board: forbidden: approver tokens may only call approved-change endpoints'
+            )
+          }
+          return {
+            stdout: JSON.stringify({
+              task: args[2],
+              device: 'yizhemacbook-pro',
+              host_kind: 'orca'
+            }),
+            stderr: ''
+          }
+        }
+        throw new Error('board: forbidden: only the user may do this')
+      }
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+    let onSettingsChange: (() => void) | null = null
+    const handlers3 = new Map<
+      string,
+      (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+    >()
+    const fakeOrca3 = {
+      settings: {
+        get: async () => ({
+          boardBin: '/usr/local/bin/board',
+          boardUserHome: disguisedApproverHome,
+          boardWebUrl: 'https://board.example.test'
+        }),
+        onDidChange: (cb: () => void) => {
+          onSettingsChange = cb
+          return () => undefined
+        }
+      },
+      storage: {
+        get: async () => null,
+        set: async () => undefined,
+        delete: async () => undefined
+      },
+      host: {
+        call: async () => ({ workspaces: [], truncated: false })
+      },
+      panels: {
+        handle: (
+          name: string,
+          fn: (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+        ) => {
+          handlers3.set(name, fn)
+        },
+        post: () => undefined
+      },
+      commands: { register: () => undefined },
+      events: { on: () => undefined },
+      log: () => undefined
+    }
+    createWorker({ runner: runner3, home: tmp, disableTimer: true, focusRetryDelaysMs: [] })(
+      fakeOrca3 as never
+    )
+
+    const inFlightPromise = handlers3.get('fleet.surface')!(
+      { taskId: 'orca-plugins-gen', device: 'yizhemacbook-pro' },
+      {}
+    ) as Promise<ActionResult>
+    await firstApproverStartedPromise
+    // Simulate user updating settings (e.g. rotating token in boardUserHome) while first call is in-flight
+    onSettingsChange?.()
+    releaseFirstApprover()
+    const staleResult = await inFlightPromise
+    assert.equal(staleResult.ok, false)
+
+    // Next call must NOT treat disguisedApproverHome as cached approver because authGeneration incremented
+    calls3.length = 0
+    const nextGenResult = (await handlers3.get('fleet.surface')!(
+      { taskId: 'orca-plugins-gen', device: 'yizhemacbook-pro' },
+      {}
+    )) as ActionResult
+    assert.equal(nextGenResult.ok, true)
+    const surfCalls3 = calls3.filter((c) => c.args[0] === 'task')
+    assert.equal(surfCalls3.length, 1)
+    assert.equal(surfCalls3[0].boardHome, disguisedApproverHome)
+
+    // 4. Missing --user token (with webUrl, without webUrl, and non-cross-device error passthrough)
+    const missingTokenRunner: CliRunner = async (_bin, args) => {
+      if (args[0] === 'task' && args[1] === 'surface') {
+        const taskId = args[2]
+        if (taskId === 'orca-plugins-closed') {
+          throw new Error('board: bad_transition: orca-plugins-closed is done')
+        }
+        if (taskId === 'orca-plugins-active') {
+          throw new Error(
+            "board: forbidden: cannot surface orca-plugins-active with device sunmacbook-air's token while active managed run run-x belongs to device yizhemacbook-pro"
+          )
+        }
+        throw new Error('board: forbidden: only the user may do this')
+      }
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    const hostMissingWithWeb = mockHost({
+      settings: {
+        boardBin: '/usr/local/bin/board',
+        boardUserHome: join(tmp, 'missing-user-home'),
+        boardWebUrl: 'https://board.example.test'
+      },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const workerWithWeb = await mountWorker(
+      {
+        default: createWorker({
+          runner: missingTokenRunner,
+          home: tmp,
+          disableTimer: true,
+          focusRetryDelaysMs: []
+        })
+      },
+      { host: hostMissingWithWeb }
+    )
+    const explicitMissingErr = (await workerWithWeb.request('fleet.surface', {
+      taskId: 'orca-plugins-missing',
+      device: 'yizhemacbook-pro'
+    })) as ActionResult
+    assert.equal(explicitMissingErr.ok, false)
+    assert.ok(explicitMissingErr.message.includes('--user'))
+    assert.ok(explicitMissingErr.message.includes('boardUserHome'))
+    assert.ok(explicitMissingErr.message.includes('yizhemacbook-pro'))
+    assert.ok(
+      explicitMissingErr.message.includes('https://board.example.test/tasks/orca-plugins-missing')
+    )
+
+    const activeMissingErr = (await workerWithWeb.request('fleet.surface', {
+      taskId: 'orca-plugins-active'
+    })) as ActionResult
+    assert.equal(activeMissingErr.ok, false)
+    assert.ok(activeMissingErr.message.includes('--user'))
+    assert.ok(activeMissingErr.message.includes('boardUserHome'))
+    assert.ok(activeMissingErr.message.includes('yizhemacbook-pro'))
+    assert.ok(
+      activeMissingErr.message.includes('https://board.example.test/tasks/orca-plugins-active')
+    )
+    await workerWithWeb.deactivate()
+
+    const hostMissingNoWeb = mockHost({
+      settings: {
+        boardBin: '/usr/local/bin/board',
+        boardUserHome: join(tmp, 'missing-user-home'),
+        boardWebUrl: ''
+      },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const workerNoWeb = await mountWorker(
+      {
+        default: createWorker({
+          runner: missingTokenRunner,
+          home: tmp,
+          disableTimer: true,
+          focusRetryDelaysMs: []
+        })
+      },
+      { host: hostMissingNoWeb }
+    )
+    const noWebErr = (await workerNoWeb.request('fleet.surface', {
+      taskId: 'orca-plugins-missing',
+      device: 'yizhemacbook-pro'
+    })) as ActionResult
+    assert.equal(noWebErr.ok, false)
+    assert.ok(noWebErr.message.includes('--user'))
+    assert.ok(noWebErr.message.includes('boardUserHome'))
+    assert.ok(noWebErr.message.includes('yizhemacbook-pro'))
+    assert.ok(noWebErr.message.includes('Board Web UI'))
+    assert.ok(!noWebErr.message.includes('undefined'))
+
+    const nonCrossErr = (await workerNoWeb.request('fleet.surface', {
+      taskId: 'orca-plugins-closed'
+    })) as ActionResult
+    assert.equal(nonCrossErr.ok, false)
+    assert.equal(nonCrossErr.message, 'board: bad_transition: orca-plugins-closed is done')
+
+    await workerNoWeb.deactivate()
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('BoardClient routes fetchBoardDetail, searchTasks, fetchAsks, fetchRuns, fetchRunLogs, and fetchTaskDetail through keep-alive HTTP with matching query params and bounded concurrency', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'af-detail-http-'))
   let server: http.Server | null = null
