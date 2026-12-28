@@ -17,11 +17,12 @@ import {
   type CliRunner,
   type HttpJsonGetter
 } from './board-cli'
-import type { ActionResult, FleetSnapshot, FleetStatePayload } from './protocol'
+import type { ActionResult, FleetSecretPrompt, FleetSnapshot, FleetStatePayload } from './protocol'
 
 const EMPTY_SNAPSHOT: FleetSnapshot = {
   runs: [],
   asks: [],
+  secrets: [],
   boards: [],
   feedbackBoard: null,
   activeTasks: [],
@@ -44,6 +45,7 @@ const BOARD_SLUG_RE = /^[a-zA-Z0-9_-]+$/
 const DEVICE_NAME_RE = /^[a-zA-Z0-9._-]+$/
 const BOARD_ORDER_STORAGE_KEY = 'boardOrder'
 const MAX_BOARD_ORDER_ITEMS = 500
+const MAX_NOTIFIED_SECRET_IDS = 500
 const SURFACE_CLI_TIMEOUT_MS = 85000
 const DEFAULT_FOCUS_RETRY_DELAYS_MS = [250, 500]
 
@@ -345,6 +347,8 @@ export function createWorker(
     let lastNonFleetWorkspaceId: string | null = null
     let lastToggleAt = -TOGGLE_DEBOUNCE_MS
     let seenAskIds: Set<number> | null = null
+    const notifiedSecretIds = new Set<string>()
+    let secretsFallbackLoggedKey: string | null = null
     let pollTimer: ReturnType<typeof setInterval> | null = null
     let inFlight: Promise<FleetStatePayload> | null = null
     let registeredAgentId: string | null = null
@@ -503,17 +507,73 @@ export function createWorker(
       ])
     }
 
+    const pollPendingSecrets = async (signal?: AbortSignal): Promise<FleetSecretPrompt[]> => {
+      if (resolveAnswerAuthMode() !== 'user') return []
+      const userHome = expandHome(settings.boardUserHome, home)
+      if (!userHome) return []
+      const gen = authGeneration
+      try {
+        const items = await client.fetchSecrets(settings.boardBin, {
+          boardHome: userHome,
+          signal
+        })
+        secretsFallbackLoggedKey = null
+        return items
+      } catch (err) {
+        if (isApproverOnlyError(err) && authGeneration === gen) {
+          detectedApproverHomes.add(userHome)
+        }
+        const fallbackKey = `${settings.boardBin}|${userHome}`
+        if (secretsFallbackLoggedKey !== fallbackKey) {
+          secretsFallbackLoggedKey = fallbackKey
+          orca.log(`secrets poll unavailable, falling back to empty: ${extractErrorText(err)}`)
+        }
+        return []
+      }
+    }
+
     const refresh = async (signal?: AbortSignal): Promise<FleetStatePayload> => {
       if (inFlight) return inFlight
       inFlight = (async () => {
         try {
-          const next = await client.fetchSnapshot(settings.boardBin, signal)
+          const [baseSnapshot, secrets] = await Promise.all([
+            client.fetchSnapshot(settings.boardBin, signal),
+            pollPendingSecrets(signal)
+          ])
+          const next: FleetSnapshot = { ...baseSnapshot, secrets }
           const prevAsks = seenAskIds
           snapshot = next
           updatedAt = Date.now()
           lastError = null
           consecutiveFailures = 0
           seenAskIds = new Set(next.asks.map((a) => a.id))
+
+          const newSecrets = next.secrets.filter((s) => !notifiedSecretIds.has(s.requestId))
+          for (const s of newSecrets) {
+            notifiedSecretIds.add(s.requestId)
+          }
+          while (notifiedSecretIds.size > MAX_NOTIFIED_SECRET_IDS) {
+            const oldest = notifiedSecretIds.values().next().value
+            if (oldest === undefined) break
+            notifiedSecretIds.delete(oldest)
+          }
+          if (newSecrets.length > 0) {
+            const first = newSecrets[0]
+            const summary = first.label || first.requestId
+            const title =
+              newSecrets.length === 1
+                ? `Secret requested (${first.device})`
+                : `${newSecrets.length} secrets requested`
+            const detail = first.reason ? `${summary} — ${first.reason}` : summary
+            const body = (
+              newSecrets.length === 1
+                ? `${detail} · Open Agent Fleet to submit securely.`
+                : `${summary} (${first.device}) + ${newSecrets.length - 1} more · Open Agent Fleet.`
+            ).slice(0, 180)
+            void orca.host
+              .call('notifications.show', { title, body })
+              .catch(() => undefined)
+          }
 
           if (settings.notifyOnNewAsk && prevAsks) {
             const added = next.asks.filter((a) => !prevAsks.has(a.id))
@@ -1317,6 +1377,7 @@ export function createWorker(
       authGeneration += 1
       detectedApproverHomes.clear()
       registeredAgentId = null
+      secretsFallbackLoggedKey = null
       client.close()
       void loadSettings().then(() => {
         restartTimer()

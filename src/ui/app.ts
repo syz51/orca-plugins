@@ -7,6 +7,7 @@ import type {
   FleetDevice,
   FleetLease,
   FleetRun,
+  FleetSecretPrompt,
   FleetStatePayload,
   FleetTask,
   FleetTaskDetail,
@@ -1115,6 +1116,113 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       return
     }
     openExternal(`${base}${pathSuffix}`)
+  }
+
+  function resolveSecretFormUrl(secret: FleetSecretPrompt): string | null {
+    if (secret.webUrl && /^https?:\/\//i.test(secret.webUrl)) {
+      return secret.webUrl
+    }
+    const base = state.data?.webUrl
+    if (base && /^https?:\/\//i.test(base)) {
+      return `${base}/secrets/${encodeURIComponent(secret.requestId)}`
+    }
+    return null
+  }
+
+  function renderSecretCard(secret: FleetSecretPrompt): HTMLElement {
+    const formUrl = resolveSecretFormUrl(secret)
+    const fieldsSummary =
+      secret.fields.length > 0
+        ? secret.fields
+            .map((f) => `${f.label || f.name}${f.optional ? ' (optional)' : ''}`)
+            .join(', ')
+        : null
+    const metaParts: string[] = [secret.device]
+    if (secret.agent) metaParts.push(secret.agent)
+    metaParts.push(secret.requestId)
+
+    const leftActions = el('div', { className: 'actions-left' })
+    if (formUrl) {
+      leftActions.appendChild(
+        el(
+          'button',
+          {
+            className: 'btn btn-secret',
+            type: 'button',
+            onClick: () => openExternal(formUrl)
+          },
+          'Open Secure Form ↗'
+        )
+      )
+    } else {
+      leftActions.appendChild(
+        el(
+          'span',
+          { className: 'card-meta' },
+          'Set boardWebUrl in settings to open the secure form.'
+        )
+      )
+    }
+
+    const rightActions = el(
+      'div',
+      { className: 'actions-right' },
+      el('span', { className: 'secret-safe-hint' }, 'Zero-plaintext web form')
+    )
+
+    return el(
+      'div',
+      { className: 'card card-accent-danger secret-card', 'data-secret-id': secret.requestId },
+      el(
+        'div',
+        { className: 'row-top' },
+        el(
+          'div',
+          { className: 'badges' },
+          el('span', { className: 'dot dot-live dot-red' }),
+          el('span', { className: 'tag tag-danger' }, 'Secret Requested'),
+          el(
+            'span',
+            { className: 'tag tag-muted', title: secret.device },
+            shortDevice(secret.device)
+          ),
+          secret.sudoScope
+            ? el('span', { className: 'tag tag-warn mono' }, secret.sudoScope)
+            : null
+        ),
+        secret.expiresAt
+          ? liveTimeEl('countdown', secret.expiresAt, 'meta-time meta-time-live mono', 'Expires ')
+          : null
+      ),
+      el('div', { className: 'card-title' }, secret.label || 'Secret requested'),
+      secret.reason ? el('div', { className: 'secret-reason' }, secret.reason) : null,
+      fieldsSummary ? el('div', { className: 'card-sub' }, `Fields: ${fieldsSummary}`) : null,
+      secret.url ? el('div', { className: 'card-meta mono' }, `Target: ${secret.url}`) : null,
+      el('div', { className: 'card-meta mono' }, metaParts.join(' · ')),
+      el('div', { className: 'actions' }, leftActions, rightActions)
+    )
+  }
+
+  function renderPendingSecretsSection(secrets: FleetSecretPrompt[]): HTMLElement | null {
+    if (secrets.length === 0) return null
+    const sec = el('div', { className: 'section-block secret-section' })
+    sec.appendChild(
+      el(
+        'div',
+        { className: 'sec-hdr secret-sec-hdr' },
+        el(
+          'span',
+          { className: 'sec-hdr-left' },
+          el('span', { className: 'dot dot-live dot-red' }),
+          el('span', {}, secrets.length === 1 ? 'Secret Requested' : 'Secrets Requested')
+        ),
+        el('span', { className: 'pill pill-danger mono' }, String(secrets.length))
+      )
+    )
+    for (const s of secrets) {
+      sec.appendChild(renderSecretCard(s))
+    }
+    return sec
   }
 
   async function copyText(value: string, label: string): Promise<void> {
@@ -3268,8 +3376,17 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     return stack
   }
 
-  function renderAsksView(openAsks: FleetAsk[]): HTMLElement {
+  function renderAsksView(
+    openAsks: FleetAsk[],
+    pendingSecrets: FleetSecretPrompt[] = [],
+    opts: { includeSecrets?: boolean } = {}
+  ): HTMLElement {
     const stack = el('div', { className: 'col-stack' })
+
+    if (opts.includeSecrets && pendingSecrets.length > 0) {
+      const secNode = renderPendingSecretsSection(pendingSecrets)
+      if (secNode) stack.appendChild(secNode)
+    }
 
     stack.appendChild(
       el(
@@ -3298,7 +3415,14 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     if (state.asksFilter === 'open') {
       if (openAsks.length === 0) {
         stack.appendChild(
-          el('div', { className: 'calm-empty' }, el('span', { className: 'dot dot-green' }), 'All caught up — nothing waiting on you.')
+          el(
+            'div',
+            { className: 'calm-empty' },
+            el('span', { className: `dot ${pendingSecrets.length > 0 ? 'dot-muted' : 'dot-green'}` }),
+            pendingSecrets.length > 0
+              ? 'No open board asks — respond to the pending secret request above.'
+              : 'All caught up — nothing waiting on you.'
+          )
         )
       } else {
         for (const a of openAsks) stack.appendChild(renderAskCard(a))
@@ -3327,6 +3451,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   function renderDashboard(): void {
     const snap = state.data?.snapshot
     const asks = snap?.asks ?? []
+    const secrets = snap?.secrets ?? []
+    const needsCount = asks.length + secrets.length
     const boards = snap?.boards ?? []
     const activeBoards = orderBoards(
       boards.filter((b) => b.status === 'active'),
@@ -3396,10 +3522,21 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         el(
           'span',
           { className: 'nav-left' },
-          el('span', { className: `dot ${asks.length > 0 ? 'dot-peach' : 'dot-muted'}` }),
+          el(
+            'span',
+            {
+              className: `dot ${secrets.length > 0 ? 'dot-live dot-red' : asks.length > 0 ? 'dot-peach' : 'dot-muted'}`
+            }
+          ),
           el('span', { className: 'nav-name' }, 'Needs You')
         ),
-        asks.length > 0 ? el('span', { className: 'pill pill-warn mono' }, String(asks.length)) : null
+        needsCount > 0
+          ? el(
+              'span',
+              { className: `pill ${secrets.length > 0 ? 'pill-danger' : 'pill-warn'} mono` },
+              String(needsCount)
+            )
+          : null
       )
     )
     rail.appendChild(
@@ -3556,6 +3693,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
 
     // Top Command Bar
     const summaryParts: string[] = []
+    if (secrets.length > 0) {
+      summaryParts.push(`${secrets.length} ${secrets.length === 1 ? 'secret' : 'secrets'}`)
+    }
     if (liveItems.length > 0) summaryParts.push(`${liveItems.length} running`)
     if (waitingTasks.length > 0) summaryParts.push(`${waitingTasks.length} waiting`)
     if (asks.length > 0) summaryParts.push(`${asks.length} ${asks.length === 1 ? 'ask' : 'asks'}`)
@@ -3576,6 +3716,15 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       )
     } else if (state.scope === 'asks') {
       topLeft.appendChild(el('span', { className: 'scope-heading' }, 'Needs You'))
+      if (secrets.length > 0) {
+        topLeft.appendChild(
+          el(
+            'span',
+            { className: 'tag tag-danger mono' },
+            `${secrets.length} ${secrets.length === 1 ? 'secret' : 'secrets'}`
+          )
+        )
+      }
       topLeft.appendChild(el('span', { className: 'tag tag-warn mono' }, `${asks.length} open`))
     } else if (state.scope === 'runs') {
       topLeft.appendChild(el('span', { className: 'scope-heading' }, 'Runs & Logs'))
@@ -3589,7 +3738,13 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     } else {
       topLeft.appendChild(el('span', { className: 'scope-heading' }, 'All Fleet'))
       topLeft.appendChild(
-        el('span', { className: `tag ${liveItems.length > 0 ? 'tag-worker' : 'tag-ok'} mono` }, summaryText)
+        el(
+          'span',
+          {
+            className: `tag ${secrets.length > 0 ? 'tag-danger' : liveItems.length > 0 ? 'tag-worker' : 'tag-ok'} mono`
+          },
+          summaryText
+        )
       )
     }
 
@@ -3714,7 +3869,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     } else if (state.scope === 'runs') {
       canvas.appendChild(renderRunsView())
     } else if (state.scope === 'asks') {
-      canvas.appendChild(renderAsksView(asks))
+      canvas.appendChild(renderAsksView(asks, secrets, { includeSecrets: true }))
     } else if (state.scope === 'fleet') {
       canvas.appendChild(renderFullQuotaCards())
       canvas.appendChild(
@@ -3789,19 +3944,28 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
 
       const rightCol = el('div', { className: 'col-stack' })
       const askSec = el('div', { className: 'section-block' })
+      const needsLabel =
+        secrets.length > 0 && asks.length > 0
+          ? `${secrets.length} ${secrets.length === 1 ? 'secret' : 'secrets'} · ${asks.length} open`
+          : secrets.length > 0
+            ? `${secrets.length} ${secrets.length === 1 ? 'secret' : 'secrets'}`
+            : asks.length > 0
+              ? `${asks.length} open`
+              : 'clear'
       askSec.appendChild(
         el(
           'div',
           { className: 'sec-hdr' },
           el('span', {}, 'Needs Your Input'),
-          el('span', { className: 'mono' }, asks.length > 0 ? `${asks.length} open` : 'clear')
+          el('span', { className: 'mono' }, needsLabel)
         )
       )
-      if (asks.length === 0) {
+      if (secrets.length === 0 && asks.length === 0) {
         askSec.appendChild(
           el('div', { className: 'calm-empty' }, el('span', { className: 'dot dot-green' }), 'All clear — nothing waiting on you.')
         )
       } else {
+        for (const s of secrets) askSec.appendChild(renderSecretCard(s))
         for (const a of asks.slice(0, 8)) askSec.appendChild(renderAskCard(a))
       }
       rightCol.appendChild(askSec)
@@ -3840,6 +4004,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     }
     const snap = state.data?.snapshot
     const asks = snap?.asks ?? []
+    const secrets = snap?.secrets ?? []
+    const needsCount = asks.length + secrets.length
     const boards = snap?.boards ?? []
     const activeBoards = orderBoards(
       boards.filter((b) => b.status === 'active'),
@@ -3870,7 +4036,12 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       el(
         'div',
         { className: 'brand-left' },
-        el('span', { className: `dot ${state.data?.error ? 'dot-red' : liveItems.length > 0 ? 'dot-live dot-blue' : 'dot-green'}` }),
+        el(
+          'span',
+          {
+            className: `dot ${state.data?.error ? 'dot-red' : secrets.length > 0 ? 'dot-live dot-red' : liveItems.length > 0 ? 'dot-live dot-blue' : 'dot-green'}`
+          }
+        ),
         el('span', { style: 'font-weight:650;' }, zoomedBoard ? zoomedBoard.slug : state.scope === 'search' ? 'Search' : 'Agent Fleet')
       ),
       el(
@@ -3940,7 +4111,13 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
                 }
               },
               'Asks',
-              asks.length > 0 ? el('span', { className: 'pill pill-warn mono' }, String(asks.length)) : null
+              needsCount > 0
+                ? el(
+                    'span',
+                    { className: `pill ${secrets.length > 0 ? 'pill-danger' : 'pill-warn'} mono` },
+                    String(needsCount)
+                  )
+                : null
             ),
             el(
               'button',
@@ -3976,6 +4153,11 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     if (!state.activeTaskId) {
       const toastNode = renderToastBanner()
       if (toastNode) body.appendChild(toastNode)
+    }
+
+    if (secrets.length > 0) {
+      const secNode = renderPendingSecretsSection(secrets)
+      if (secNode) body.appendChild(secNode)
     }
 
     if (!snap) {
@@ -4042,7 +4224,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         )
       }
     } else if (state.sidebarTab === 'asks') {
-      body.appendChild(renderAsksView(asks))
+      body.appendChild(renderAsksView(asks, secrets, { includeSecrets: false }))
     } else if (state.sidebarTab === 'boards') {
       const sbSearch = el('input', {
         className: 'text-input',

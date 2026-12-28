@@ -30,6 +30,29 @@ export interface FleetAsk {
   answeredVia: string | null
 }
 
+export interface FleetSecretField {
+  name: string
+  label: string
+  optional: boolean
+}
+
+/** Metadata-only view of an active pending ephemeral secret prompt (never carries secret values). */
+export interface FleetSecretPrompt {
+  requestId: string
+  device: string
+  agent: string | null
+  label: string
+  reason: string
+  fields: FleetSecretField[]
+  url: string | null
+  sudoScope: string | null
+  ttlSecs: number
+  status: string
+  createdAt: string
+  expiresAt: string
+  webUrl: string | null
+}
+
 export interface FleetBoardCounts {
   open: number
   doing: number
@@ -131,6 +154,7 @@ export interface FleetDevice {
 export interface FleetSnapshot {
   runs: FleetRun[]
   asks: FleetAsk[]
+  secrets: FleetSecretPrompt[]
   boards: FleetBoard[]
   feedbackBoard: FleetBoard | null
   activeTasks: FleetTask[]

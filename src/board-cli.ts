@@ -12,6 +12,8 @@ import type {
   FleetLease,
   FleetRun,
   FleetRunLogEvent,
+  FleetSecretField,
+  FleetSecretPrompt,
   FleetSnapshot,
   FleetTask,
   FleetTaskDetail,
@@ -768,6 +770,52 @@ function asStrArr(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((x): x is string => typeof x === 'string') : []
 }
 
+function asSafeHttpUrl(value: unknown): string | null {
+  const s = asOptStr(value)?.trim()
+  return s && /^https?:\/\//i.test(s) ? s : null
+}
+
+function parseSecretFields(raw: unknown): FleetSecretField[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((item) => {
+      const o = asObj(item)
+      const name = asStr(o.name).trim()
+      const label = asStr(o.label, name).trim()
+      return {
+        name,
+        label: label || name,
+        optional: Boolean(o.optional)
+      }
+    })
+    .filter((f) => f.name.length > 0 || f.label.length > 0)
+}
+
+export function parseSecrets(raw: unknown): FleetSecretPrompt[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((item) => {
+      const o = asObj(item)
+      return {
+        requestId: asStr(o.request_id).trim(),
+        device: asStr(o.device, 'unknown').trim() || 'unknown',
+        agent: asOptStr(o.agent),
+        label: asStr(o.label).trim(),
+        reason: asStr(o.reason).trim(),
+        fields: parseSecretFields(o.fields),
+        url: asSafeHttpUrl(o.url),
+        sudoScope: asOptStr(o.sudo_scope),
+        ttlSecs: asNum(o.ttl_secs, 900),
+        status: asStr(o.status, 'pending').trim().toLowerCase() || 'pending',
+        createdAt: asStr(o.created_at),
+        expiresAt: asStr(o.expires_at),
+        webUrl: asSafeHttpUrl(o.web_url)
+      }
+    })
+    .filter((s) => s.requestId.length > 0 && s.status === 'pending')
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.requestId.localeCompare(b.requestId))
+}
+
 export function parseRuns(raw: unknown): FleetRun[] {
   if (!Array.isArray(raw)) return []
   return raw.map((item) => {
@@ -1155,19 +1203,28 @@ export function computeStatusBar(
   const isStale = failureCount >= STATUS_BAR_STALE_FAILURES
   const running = snapshot.runs.filter((r) => isLiveRunState(r.state))
   const openAsks = snapshot.asks.length
+  const pendingSecrets = (snapshot.secrets ?? []).length
   const parts: string[] = []
+  if (pendingSecrets > 0) {
+    parts.push(`${pendingSecrets} ${pendingSecrets === 1 ? 'secret' : 'secrets'}`)
+  }
   if (running.length > 0) parts.push(`${running.length} active`)
   if (openAsks > 0) parts.push(`${openAsks} ${openAsks === 1 ? 'ask' : 'asks'}`)
   const baseFleetText = parts.length > 0 ? parts.join(' · ') : 'Fleet idle'
   const fleetText = isStale ? `${baseFleetText} · stale` : baseFleetText
 
   let fleetTone: 'neutral' | 'accent' | 'warning' | 'danger' = 'neutral'
-  if (isStale || openAsks > 0) fleetTone = 'warning'
+  if (pendingSecrets > 0) fleetTone = 'danger'
+  else if (isStale || openAsks > 0) fleetTone = 'warning'
   else if (running.length > 0) fleetTone = 'accent'
 
   const doingTotal = snapshot.boards.reduce((s, b) => s + b.counts.doing, 0)
   const reviewTotal = snapshot.boards.reduce((s, b) => s + b.counts.review, 0)
-  const baseFleetTooltip = `Agent Fleet: ${running.length} active runs, ${doingTotal} doing, ${reviewTotal} review, ${openAsks} open asks`
+  const secretTooltipPart =
+    pendingSecrets > 0
+      ? `${pendingSecrets} pending ${pendingSecrets === 1 ? 'secret' : 'secrets'}, `
+      : ''
+  const baseFleetTooltip = `Agent Fleet: ${secretTooltipPart}${running.length} active runs, ${doingTotal} doing, ${reviewTotal} review, ${openAsks} open asks`
   const fleetTooltip = !error
     ? baseFleetTooltip
     : isStale
@@ -1392,6 +1449,7 @@ export class BoardClient {
       return {
         runs: parseRuns(runsRaw),
         asks: parseAsks(asksRaw),
+        secrets: [],
         boards: parseBoards(boardsRaw),
         feedbackBoard: parseFeedbackBoard(boardsRaw),
         activeTasks: parseTasks(activeTasksRaw),
@@ -1444,6 +1502,7 @@ export class BoardClient {
       return {
         runs: parseRuns(runsRaw),
         asks: parseAsks(asksRaw),
+        secrets: [],
         boards: parseBoards(boardsRaw),
         feedbackBoard: parseFeedbackBoard(boardsRaw),
         activeTasks: parseTasks(activeTasksRaw),
@@ -1479,6 +1538,18 @@ export class BoardClient {
     }
 
     return this.fetchSnapshotViaCli(binPath, signal)
+  }
+
+  async fetchSecrets(
+    binPath: string,
+    opts: { boardHome: string; signal?: AbortSignal }
+  ): Promise<FleetSecretPrompt[]> {
+    const raw = await this.runJson(binPath, ['secrets'], {
+      boardHome: opts.boardHome,
+      isolateAgentEnv: true,
+      signal: opts.signal
+    })
+    return parseSecrets(raw)
   }
 
   async fetchBoardDetail(
