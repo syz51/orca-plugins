@@ -762,7 +762,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       render()
     }
 
-    const task = (async () => {
+    let task: Promise<void> | undefined
+    task = (async () => {
       try {
         const detail = (await orca.plugin.request('fleet.boardDetail', {
           board
@@ -866,7 +867,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       render()
     }
 
-    const task = (async () => {
+    let task: Promise<void> | undefined
+    task = (async () => {
       try {
         const res = (await orca.plugin.request('fleet.asks', {
           status,
@@ -913,7 +915,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       render()
     }
 
-    const task = (async () => {
+    let task: Promise<void> | undefined
+    task = (async () => {
       try {
         const res = (await orca.plugin.request('fleet.runs', {
           limit: 120

@@ -25,4 +25,7 @@ Approve the listed capabilities (`workspace:read`, `workspace:write`, `storage:o
 orca plugin validate . --json
 orca plugin check . --json
 orca plugin test . --json
+bun install
+orca plugin types .
+bunx --bun tsc --noEmit
 ```

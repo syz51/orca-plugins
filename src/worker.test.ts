@@ -62,7 +62,7 @@ import {
   taskTierBadge
 } from './ui/present'
 import { bootFleetApp } from './ui/app'
-import { createWorker, findWorkspaceForTask } from './worker'
+import { createWorker, deactivate, findWorkspaceForTask } from './worker'
 
 function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
   runner: CliRunner
@@ -1517,6 +1517,12 @@ test('dashboard manual refresh reloads snapshot plus active boardDetail, runsLis
 
 test('periodic fleet.updated refreshes zoomed board silently without flicker, overlap, or wiping cache on error', async () => {
   let pendingDetailResolve: ((payload: BoardDetailPayload) => void) | null = null
+  const resolvePendingDetail = (payload: BoardDetailPayload): void => {
+    const resolve = pendingDetailResolve
+    assert.ok(resolve)
+    pendingDetailResolve = null
+    resolve(payload)
+  }
   let failNextDetail = false
   let detailCalls = 0
 
@@ -1578,8 +1584,7 @@ test('periodic fleet.updated refreshes zoomed board silently without flicker, ov
     assert.equal(detailCalls, 2)
 
     // Complete in-flight silent refresh: new task appears
-    assert.ok(pendingDetailResolve)
-    pendingDetailResolve({
+    resolvePendingDetail({
       board: 'agent-board',
       tasks: [makeUiTask('agent-board-2', 'Fresh Polled Task')],
       iceboxTasks: [],
@@ -1587,7 +1592,6 @@ test('periodic fleet.updated refreshes zoomed board silently without flicker, ov
       recentDropped: [],
       error: null
     })
-    pendingDetailResolve = null
     await flushMicrotasks()
     assert.ok(ui.doc.root.textContent.includes('Fresh Polled Task'))
 
@@ -1612,8 +1616,7 @@ test('periodic fleet.updated refreshes zoomed board silently without flicker, ov
     await new Promise((r) => setTimeout(r, 70))
     await flushMicrotasks()
     assert.equal(detailCalls, 4)
-    assert.ok(pendingDetailResolve)
-    pendingDetailResolve({
+    resolvePendingDetail({
       board: 'agent-board',
       tasks: [makeUiTask('agent-board-3', 'Post-Typing Task')],
       iceboxTasks: [],
@@ -5803,7 +5806,9 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
 
     // 3. authGeneration guard: settings.onDidChange while execUser is in-flight prevents stale detectedApproverHomes caching
     const calls3: { args: string[]; boardHome?: string }[] = []
-    let releaseFirstApprover!: () => void
+    let releaseFirstApprover: () => void = () => {
+      throw new Error('releaseFirstApprover was not initialized')
+    }
     let firstApproverStarted!: () => void
     const firstApproverStartedPromise = new Promise<void>((resolve) => {
       firstApproverStarted = resolve
@@ -5838,6 +5843,10 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
       return { stdout: '[]', stderr: '' }
     }
     let onSettingsChange: (() => void) | null = null
+    const triggerSettingsChange = (): void => {
+      assert.ok(onSettingsChange, 'expected worker to register settings.onDidChange')
+      onSettingsChange()
+    }
     const handlers3 = new Map<
       string,
       (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
@@ -5885,7 +5894,7 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
     ) as Promise<ActionResult>
     await firstApproverStartedPromise
     // Simulate user updating settings (e.g. rotating token in boardUserHome) while first call is in-flight
-    onSettingsChange?.()
+    triggerSettingsChange()
     releaseFirstApprover()
     const staleResult = await inFlightPromise
     assert.equal(staleResult.ok, false)
@@ -6741,7 +6750,7 @@ test('worker read RPC handlers await initPromise before reading settings.boardBi
       events: { on: () => undefined },
       log: () => undefined
     }
-    const dispose = createWorker({ runner, home: tmp, disableTimer: true })(fakeOrca as never)
+    createWorker({ runner, home: tmp, disableTimer: true })(fakeOrca as never)
 
     try {
       // Fire all six read RPC handlers immediately while initPromise is still pending
@@ -6782,7 +6791,7 @@ test('worker read RPC handlers await initPromise before reading settings.boardBi
         `expected every read RPC to use custom boardBin ${customBin}, saw: ${JSON.stringify(seenBins)}`
       )
     } finally {
-      if (typeof dispose === 'function') dispose()
+      deactivate()
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true })
