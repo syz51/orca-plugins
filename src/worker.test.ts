@@ -1,3 +1,4 @@
+import * as http from 'node:http'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -5,9 +6,15 @@ import { fileURLToPath } from 'node:url'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import {
   BoardClient,
+  BoardHttpError,
+  DEFAULT_CLI_TIMEOUT_MS,
+  SNAPSHOT_CLI_CONCURRENCY,
+  STATUS_BAR_OFFLINE_FAILURES,
+  STATUS_BAR_STALE_FAILURES,
   computeStatusBar,
   defaultCliRunner,
   detectBoardDevice,
+  detectBoardQuotaProvider,
   detectBoardUserAuthMode,
   detectBoardWebUrl,
   extractCliErrorMessage,
@@ -26,9 +33,11 @@ import {
   parseTaskDetail,
   parseTasks,
   parseUsage,
+  resolveBoardHttpConfig,
   resolvePluginAgentId,
   truncateApprovalSaid,
-  type CliRunner
+  type CliRunner,
+  type HttpJsonGetter
 } from './board-cli'
 import type {
   ActionResult,
@@ -4304,6 +4313,434 @@ test('sidebar Full button passes active tab, zoomed board, or all from Now/Board
     ])
   } finally {
     ui.cleanup()
+  }
+})
+
+test('computeStatusBar preserves last good snapshot on single transient failure and escalates on consecutive failures', () => {
+  const now = Date.parse('2026-12-26T12:00:00Z')
+  const snap = {
+    runs: parseRuns([{ id: 'r1', state: 'running', kind: 'worker', device: 'pro' }]),
+    asks: [],
+    secrets: [],
+    boards: parseBoards([{ slug: 'dotfiles', status: 'active', counts: { doing: 1, review: 0 } }]),
+    feedbackBoard: null,
+    activeTasks: [],
+    leases: [],
+    usage: parseUsage({
+      five_hour: { percent: 15, resets_at: '2026-12-26T14:00:00Z' },
+      seven_day: { percent: 62, resets_at: '2026-12-27T00:00:00Z' }
+    }),
+    devices: []
+  }
+
+  // No snapshot yet + error -> immediate offline
+  const initialOffline = computeStatusBar(null, 'Command timed out after 30s', now, {
+    consecutiveFailures: 1
+  })
+  assert.equal(initialOffline.fleet.text, 'Fleet offline')
+  assert.equal(initialOffline.fleet.tone, 'danger')
+  assert.equal(initialOffline.quota.text, 'Quota --')
+
+  // 1 transient failure with valid snapshot -> preserve live text/tone & quota
+  const singleFail = computeStatusBar(snap, 'Command timed out after 30s', now, {
+    consecutiveFailures: 1
+  })
+  assert.equal(singleFail.fleet.text, '1 active')
+  assert.equal(singleFail.fleet.tone, 'accent')
+  assert.ok(singleFail.fleet.tooltip.includes('last poll failed: Command timed out after 30s'))
+  assert.equal(singleFail.quota.text, '62% wk · 12h')
+  assert.equal(singleFail.quota.tone, 'neutral')
+
+  // Default opts with error + valid snapshot treats as 1 transient failure
+  const defaultSingleFail = computeStatusBar(snap, 'Transient timeout', now)
+  assert.equal(defaultSingleFail.fleet.text, '1 active')
+  assert.equal(defaultSingleFail.fleet.tone, 'accent')
+
+  // Consecutive failures reaching stale threshold -> warning + stale suffix, quota preserved
+  const staleBar = computeStatusBar(snap, 'Command timed out after 30s', now, {
+    consecutiveFailures: STATUS_BAR_STALE_FAILURES
+  })
+  assert.equal(staleBar.fleet.text, '1 active · stale')
+  assert.equal(staleBar.fleet.tone, 'warning')
+  assert.ok(staleBar.fleet.tooltip.includes(`stale (${STATUS_BAR_STALE_FAILURES} failed polls)`))
+  assert.equal(staleBar.quota.text, '62% wk · 12h')
+  assert.ok(staleBar.quota.tooltip.includes('stale'))
+
+  // Consecutive failures reaching offline threshold -> danger Fleet offline + Quota --
+  const offlineBar = computeStatusBar(snap, 'Command timed out after 30s', now, {
+    consecutiveFailures: STATUS_BAR_OFFLINE_FAILURES
+  })
+  assert.equal(offlineBar.fleet.text, 'Fleet offline')
+  assert.equal(offlineBar.fleet.tone, 'danger')
+  assert.ok(offlineBar.fleet.tooltip.includes(`${STATUS_BAR_OFFLINE_FAILURES} failed polls`))
+  assert.equal(offlineBar.quota.text, 'Quota --')
+
+  // Recovery clears stale/offline immediately
+  const recovered = computeStatusBar(snap, null, now, { consecutiveFailures: 0 })
+  assert.equal(recovered.fleet.text, '1 active')
+  assert.equal(recovered.fleet.tone, 'accent')
+  assert.ok(!recovered.fleet.tooltip.includes('failed'))
+  assert.equal(recovered.quota.text, '62% wk · 12h')
+  assert.ok(!recovered.quota.tooltip.includes('stale'))
+})
+
+test('worker preserves last good FleetSnapshot in status bar across transient single-poll failures, escalates, and clears on recovery', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-stale-'))
+  try {
+    let shouldFail = false
+    const { runner: baseRunner } = makeMockCli()
+    const runner: CliRunner = async (bin, args, options) => {
+      if (shouldFail) {
+        throw new Error('Command timed out after 30s')
+      }
+      return baseRunner(bin, args, options)
+    }
+
+    const statusUpdates: Record<string, { text: string; tone: string; tooltip: string }[]> = {
+      fleet: [],
+      quota: []
+    }
+    const host = mockHost({
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': (params: { id: string; text: string; tone: string; tooltip: string }) => {
+          statusUpdates[params.id]?.push({
+            text: params.text,
+            tone: params.tone,
+            tooltip: params.tooltip
+          })
+          return { ok: true }
+        }
+      }
+    })
+
+    const worker = await mountWorker(
+      { default: createWorker({ runner, home: tmp, disableTimer: true }) },
+      { host }
+    )
+
+    // Poll 1: healthy snapshot
+    const initial = (await worker.request('fleet.snapshot', { force: true })) as FleetStatePayload
+    assert.equal(initial.error, null)
+    assert.equal(initial.snapshot.runs.length, 1)
+    assert.equal(statusUpdates.fleet.at(-1)?.text, '1 active · 1 ask')
+    assert.equal(statusUpdates.fleet.at(-1)?.tone, 'warning')
+    assert.ok(statusUpdates.quota.at(-1)?.text.startsWith('64% wk'))
+
+    // Poll 2: single transient failure -> preserves last good snapshot & status bar (not stale, not offline)
+    shouldFail = true
+    const fail1 = (await worker.request('fleet.refresh', {})) as FleetStatePayload
+    assert.equal(fail1.error, 'Command timed out after 30s')
+    assert.equal(fail1.snapshot.runs.length, 1)
+    assert.equal(statusUpdates.fleet.at(-1)?.text, '1 active · 1 ask')
+    assert.equal(statusUpdates.fleet.at(-1)?.tone, 'warning')
+    assert.ok(statusUpdates.fleet.at(-1)?.tooltip.includes('last poll failed'))
+    assert.ok(statusUpdates.quota.at(-1)?.text.startsWith('64% wk'))
+
+    // Poll 3: 2nd consecutive failure -> escalates to stale warning while preserving quota
+    const fail2 = (await worker.request('fleet.refresh', {})) as FleetStatePayload
+    assert.equal(fail2.snapshot.runs.length, 1)
+    assert.equal(statusUpdates.fleet.at(-1)?.text, '1 active · 1 ask · stale')
+    assert.equal(statusUpdates.fleet.at(-1)?.tone, 'warning')
+    assert.ok(statusUpdates.quota.at(-1)?.text.startsWith('64% wk'))
+    assert.ok(statusUpdates.quota.at(-1)?.tooltip.includes('stale'))
+
+    // Poll 4: 3rd consecutive failure -> escalates to danger Fleet offline & Quota --
+    await worker.request('fleet.refresh', {})
+    assert.equal(statusUpdates.fleet.at(-1)?.text, 'Fleet offline')
+    assert.equal(statusUpdates.fleet.at(-1)?.tone, 'danger')
+    assert.equal(statusUpdates.quota.at(-1)?.text, 'Quota --')
+
+    // Poll 5: recovery -> clears offline/stale and resets consecutive failure count
+    shouldFail = false
+    const recovered = (await worker.request('fleet.refresh', {})) as FleetStatePayload
+    assert.equal(recovered.error, null)
+    assert.equal(statusUpdates.fleet.at(-1)?.text, '1 active · 1 ask')
+    assert.ok(!statusUpdates.fleet.at(-1)?.tooltip.includes('failed'))
+    assert.ok(statusUpdates.quota.at(-1)?.text.startsWith('64% wk'))
+    assert.ok(!statusUpdates.quota.at(-1)?.tooltip.includes('stale'))
+
+    // Poll 6: a new single transient failure after recovery stays non-stale (counter was reset)
+    shouldFail = true
+    await worker.request('fleet.refresh', {})
+    assert.equal(statusUpdates.fleet.at(-1)?.text, '1 active · 1 ask')
+    assert.ok(!statusUpdates.fleet.at(-1)?.text.includes('stale'))
+    assert.ok(statusUpdates.quota.at(-1)?.text.startsWith('64% wk'))
+
+    await worker.deactivate()
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('BoardClient raises default runJson timeoutMs to >=30s and bounds CLI fetchSnapshot concurrency', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-cli-bound-'))
+  try {
+    const { runner: baseRunner } = makeMockCli()
+    let inFlight = 0
+    let maxInFlight = 0
+    const seenTimeouts: number[] = []
+    const startedCmds: string[] = []
+
+    const boundedRunner: CliRunner = async (bin, args, options) => {
+      inFlight += 1
+      if (inFlight > maxInFlight) maxInFlight = inFlight
+      seenTimeouts.push(options.timeoutMs)
+      startedCmds.push(args[0])
+      try {
+        await new Promise((r) => setTimeout(r, 8))
+        return await baseRunner(bin, args, options)
+      } finally {
+        inFlight -= 1
+      }
+    }
+
+    const client = new BoardClient(boundedRunner, tmp)
+    const snap = await client.fetchSnapshot('/usr/local/bin/board')
+    assert.equal(snap.runs.length, 1)
+    assert.equal(snap.asks.length, 1)
+    assert.equal(snap.boards.length, 2)
+    assert.equal(snap.activeTasks.length, 1)
+    assert.equal(snap.leases.length, 1)
+    assert.equal(snap.devices.length, 1)
+    assert.ok(snap.usage?.sevenDay)
+    assert.equal(startedCmds.length, 7)
+    assert.ok(DEFAULT_CLI_TIMEOUT_MS >= 30000)
+    assert.ok(seenTimeouts.every((ms) => ms >= 30000))
+    assert.ok(
+      maxInFlight <= SNAPSHOT_CLI_CONCURRENCY,
+      `expected bounded CLI concurrency <= ${SNAPSHOT_CLI_CONCURRENCY}, got ${maxInFlight}`
+    )
+
+    // Fatal required failure cancels sibling in-flight CLI work and avoids launching remaining queued commands
+    const abortedCmds: string[] = []
+    const startedOnFail: string[] = []
+    const failingRunner: CliRunner = async (_bin, args, options) => {
+      startedOnFail.push(args[0])
+      if (args[0] === 'runs') {
+        throw new Error('Command timed out after 30s')
+      }
+      return new Promise((_resolve, reject) => {
+        const onAbort = () => {
+          abortedCmds.push(args[0])
+          reject(new Error('Request cancelled'))
+        }
+        if (options.signal?.aborted) {
+          onAbort()
+          return
+        }
+        options.signal?.addEventListener('abort', onAbort, { once: true })
+      })
+    }
+
+    const failingClient = new BoardClient(failingRunner, tmp)
+    await assert.rejects(
+      () => failingClient.fetchSnapshot('/usr/local/bin/board'),
+      /Command timed out after 30s/
+    )
+    assert.ok(startedOnFail.length <= SNAPSHOT_CLI_CONCURRENCY)
+    assert.deepEqual(abortedCmds, ['asks'])
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('BoardClient uses keep-alive HTTP transport with socket reuse, quota bucket matching, and clean CLI fallback', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-http-'))
+  let server: http.Server | null = null
+  let client: BoardClient | null = null
+
+  try {
+    let connectionCount = 0
+    let inFlight = 0
+    let maxInFlight = 0
+    const seenAuth: string[] = []
+    const seenPaths: string[] = []
+
+    server = http.createServer((req, res) => {
+      inFlight += 1
+      if (inFlight > maxInFlight) maxInFlight = inFlight
+      seenAuth.push(req.headers.authorization ?? '')
+      seenPaths.push(req.url ?? '')
+
+      const finish = (status: number, body: unknown) => {
+        setTimeout(() => {
+          inFlight -= 1
+          res.writeHead(status, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(body))
+        }, 4)
+      }
+
+      const url = req.url ?? ''
+      if (url === '/v1/runs?limit=40') {
+        finish(200, [
+          {
+            id: 'run-http-1',
+            board: 'orca-plugins',
+            task_id: 'orca-plugins-17',
+            title: 'work orca-plugins-17 resilient polling',
+            kind: 'worker',
+            origin: 'managed',
+            runner: 'acp',
+            device: 'yizhemacbook-pro',
+            state: 'running',
+            started_at: '2026-12-28T00:00:00Z'
+          }
+        ])
+      } else if (url === '/v1/asks?status=open&limit=40') {
+        finish(200, [])
+      } else if (url === '/v1/boards') {
+        finish(200, [
+          {
+            slug: 'orca-plugins',
+            title: 'orca-plugins',
+            status: 'active',
+            autopilot: true,
+            parallel_tasks: 2,
+            open_asks: 0,
+            repos: ['github.com/syz51/orca-plugins'],
+            counts: { open: 1, doing: 1, review: 0, blocked: 0, done: 16, ready: 0, ready_auto: 0 }
+          }
+        ])
+      } else if (url === '/v1/tasks?status=doing,review&limit=40') {
+        finish(200, [
+          {
+            id: 'orca-plugins-17',
+            board: 'orca-plugins',
+            title: 'Resilient polling',
+            status: 'doing',
+            effective_priority: 'p2',
+            updated_at: '2026-12-28T00:00:00Z'
+          }
+        ])
+      } else if (url === '/v1/leases') {
+        finish(200, [])
+      } else if (url === '/v1/usage/buckets') {
+        finish(200, [
+          {
+            provider: 'antigravity',
+            account: 'default',
+            device: 'yizhemacbook-pro',
+            read_at: '2026-12-28T00:05:00Z',
+            five_hour: { percent: 18, resets_at: '2026-12-28T04:00:00Z' },
+            seven_day: { percent: 44, resets_at: '2026-12-30T00:00:00Z' }
+          }
+        ])
+      } else if (url === '/v1/devices') {
+        finish(200, [
+          {
+            name: 'yizhemacbook-pro',
+            role: 'runner',
+            status: 'online',
+            preference: 10,
+            runners: ['acp'],
+            free_units: 10,
+            total_units: 12
+          }
+        ])
+      } else {
+        finish(404, { error: 'not found' })
+      }
+    })
+    server.on('connection', () => {
+      connectionCount += 1
+    })
+
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()))
+    const addr = server.address()
+    assert.ok(addr && typeof addr === 'object')
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
+    writeFileSync(
+      join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
+      `server = "${baseUrl}"\n\n[acp_runner]\nbin = "agy"\n`,
+      'utf8'
+    )
+    writeFileSync(join(tmp, '.local', 'share', 'agent-board', 'token'), 'test-device-token\n', 'utf8')
+
+    // Config helpers match quota provider, proxy bypass, and missing-token fallback
+    const cfg = resolveBoardHttpConfig(tmp, {})
+    assert.deepEqual(cfg, { baseUrl, token: 'test-device-token', quotaProvider: 'antigravity' })
+    assert.equal(resolveBoardHttpConfig(tmp, { HTTP_PROXY: 'http://proxy.local:8080' }), null)
+    assert.ok(
+      resolveBoardHttpConfig(tmp, { HTTP_PROXY: 'http://proxy.local:8080', NO_PROXY: '127.0.0.1' })
+    )
+    assert.equal(detectBoardQuotaProvider('[thread_model]\nprovider = "codex"\n'), 'openai')
+    assert.equal(detectBoardQuotaProvider('[acp_runner]\nmodel = "claude-sonnet"\n'), 'anthropic')
+
+    // Run two full snapshots over default keep-alive HTTP transport (14 HTTP requests total)
+    client = new BoardClient(defaultCliRunner, tmp, { env: {} })
+    const snap1 = await client.fetchSnapshot('/nonexistent/board-should-not-run')
+    const snap2 = await client.fetchSnapshot('/nonexistent/board-should-not-run')
+
+    assert.equal(snap1.runs[0]?.id, 'run-http-1')
+    assert.equal(snap1.boards[0]?.slug, 'orca-plugins')
+    assert.equal(snap1.activeTasks[0]?.id, 'orca-plugins-17')
+    assert.equal(snap1.usage?.sevenDay?.percent, 44)
+    assert.equal(snap2.runs[0]?.id, 'run-http-1')
+    assert.equal(seenPaths.length, 14)
+    assert.ok(seenAuth.every((h) => h === 'Bearer test-device-token'))
+    assert.ok(maxInFlight <= 2, `expected bounded HTTP concurrency <= 2, got ${maxInFlight}`)
+    assert.ok(
+      connectionCount <= 2,
+      `expected keep-alive socket reuse (<= 2 TCP connections for 14 requests), got ${connectionCount}`
+    )
+
+    // 401 from HTTP cleanly falls back to CLI runner
+    const { runner: cliFallbackRunner, calls: fallbackCalls } = makeMockCli()
+    const authFailHttp: HttpJsonGetter = async () => {
+      throw new BoardHttpError('unauthorized', 'http', 401)
+    }
+    const fallbackClient = new BoardClient(cliFallbackRunner, tmp, {
+      httpGet: authFailHttp,
+      env: {}
+    })
+    const fallbackSnap = await fallbackClient.fetchSnapshot('/usr/local/bin/board')
+    assert.equal(fallbackSnap.runs[0]?.id, 'run-abc123')
+    assert.equal(fallbackCalls.length, 7)
+
+    // TLS cert verification error also cleanly falls back to CLI runner
+    const { runner: tlsCliRunner, calls: tlsCliCalls } = makeMockCli()
+    const tlsFailHttp: HttpJsonGetter = async () => {
+      throw new BoardHttpError('self-signed certificate', 'tls')
+    }
+    const tlsFallbackClient = new BoardClient(tlsCliRunner, tmp, {
+      httpGet: tlsFailHttp,
+      env: {}
+    })
+    const tlsSnap = await tlsFallbackClient.fetchSnapshot('/usr/local/bin/board')
+    assert.equal(tlsSnap.runs[0]?.id, 'run-abc123')
+    assert.equal(tlsCliCalls.length, 7)
+
+    // Timeout error from HTTP does NOT double-wait via CLI fallback
+    const { runner: noFallbackRunner, calls: noFallbackCalls } = makeMockCli()
+    const timeoutHttp: HttpJsonGetter = async () => {
+      throw new BoardHttpError('Request timed out after 30s', 'timeout')
+    }
+    const timeoutClient = new BoardClient(noFallbackRunner, tmp, {
+      httpGet: timeoutHttp,
+      env: {}
+    })
+    await assert.rejects(
+      () => timeoutClient.fetchSnapshot('/usr/local/bin/board'),
+      /Request timed out after 30s/
+    )
+    assert.equal(noFallbackCalls.length, 0)
+
+    // Missing token file in primary home returns null (no fallthrough to legacy ~/.config/board)
+    rmSync(join(tmp, '.local', 'share', 'agent-board', 'token'))
+    mkdirSync(join(tmp, '.config', 'board'), { recursive: true })
+    writeFileSync(join(tmp, '.config', 'board', 'config.toml'), `server = "${baseUrl}"\n`, 'utf8')
+    writeFileSync(join(tmp, '.config', 'board', 'token'), 'stale-legacy-token\n', 'utf8')
+    assert.equal(resolveBoardHttpConfig(tmp, {}), null)
+  } finally {
+    client?.close()
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()))
+    }
+    rmSync(tmp, { recursive: true, force: true })
   }
 })
 
