@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
+import * as http from 'node:http'
+import * as https from 'node:https'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -30,7 +32,54 @@ export type CliRunner = (
   options: { env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal }
 ) => Promise<CliExecResult>
 
+export const DEFAULT_CLI_TIMEOUT_MS = 30000
+export const SNAPSHOT_CLI_CONCURRENCY = 2
+export const SNAPSHOT_HTTP_CONCURRENCY = 2
+export const STATUS_BAR_STALE_FAILURES = 2
+export const STATUS_BAR_OFFLINE_FAILURES = 3
+
+const MAX_HTTP_BODY_BYTES = 12 * 1024 * 1024
 const DEVICE_NAME_RE = /^[a-zA-Z0-9._-]+$/
+
+const TLS_FALLBACK_ERROR_CODES = new Set([
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'CERT_HAS_EXPIRED',
+  'CERT_NOT_YET_VALID',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'UNABLE_TO_GET_ISSUER_CERT',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY'
+])
+
+const RETRYABLE_KEEPALIVE_CODES = new Set(['ECONNRESET', 'EPIPE', 'ERR_SOCKET_CLOSED'])
+
+export interface BoardHttpConfig {
+  baseUrl: string
+  token: string
+  quotaProvider: string
+}
+
+export type HttpJsonGetter = (
+  url: string,
+  options: {
+    token: string
+    timeoutMs: number
+    signal?: AbortSignal
+  }
+) => Promise<unknown>
+
+export class BoardHttpError extends Error {
+  constructor(
+    message: string,
+    readonly kind: 'http' | 'timeout' | 'abort' | 'tls' | 'network' | 'parse',
+    readonly statusCode?: number,
+    options?: ErrorOptions
+  ) {
+    super(message, options)
+    this.name = 'BoardHttpError'
+  }
+}
 
 function readBufferOrString(value: unknown): string {
   if (typeof value === 'string') return value
@@ -136,6 +185,463 @@ function readTopLevelTomlString(raw: string, key: string): string | null {
     }
   }
   return null
+}
+
+function mapProviderToQuotaBucket(raw: string): string {
+  const lower = raw.toLowerCase()
+  if (lower.includes('antigravity') || lower.includes('gemini')) return 'antigravity'
+  if (lower.includes('codex') || lower.includes('openai')) return 'openai'
+  return 'anthropic'
+}
+
+export function detectBoardQuotaProvider(rawToml: string): string {
+  let section = ''
+  let threadProvider: string | null = null
+  let judgeProvider: string | null = null
+  let namedJudgeProvider: string | null = null
+  let hasAcpRunner = false
+  let acpModel = ''
+
+  for (const line of rawToml.replace(/\r\n/g, '\n').split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const secMatch = trimmed.match(/^\[([^\]]+)\]\s*(?:#.*)?$/)
+    if (secMatch) {
+      section = secMatch[1].trim()
+      continue
+    }
+    const kvMatch = trimmed.match(/^([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)')\s*(?:#.*)?$/)
+    if (!kvMatch) continue
+    const key = kvMatch[1]
+    const value = (kvMatch[2] ?? kvMatch[3] ?? '').trim()
+    if (!value) continue
+
+    if (key === 'provider') {
+      if (section === 'thread_model') threadProvider = value
+      else if (section === 'judge_model') judgeProvider = value
+      else if (section.startsWith('judge_models.') && !namedJudgeProvider) {
+        namedJudgeProvider = value
+      }
+    } else if (section === 'acp_runner') {
+      if (key === 'bin' || key === 'command' || key === 'model') {
+        hasAcpRunner = true
+      }
+      if (key === 'model') {
+        acpModel = value
+      }
+    }
+  }
+
+  const explicitProvider = threadProvider ?? judgeProvider ?? namedJudgeProvider
+  if (explicitProvider) {
+    return mapProviderToQuotaBucket(explicitProvider)
+  }
+  if (hasAcpRunner) {
+    const lower = acpModel.toLowerCase()
+    if (lower.includes('claude') || lower.includes('anthropic')) return 'anthropic'
+    if (lower.includes('gpt') || lower.includes('codex') || lower.includes('openai')) return 'openai'
+    return 'antigravity'
+  }
+  return 'anthropic'
+}
+
+function hasProxyForUrl(urlStr: string, env: NodeJS.ProcessEnv): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(urlStr)
+  } catch {
+    return false
+  }
+  const proxy =
+    parsed.protocol === 'https:'
+      ? env.HTTPS_PROXY || env.https_proxy || env.ALL_PROXY || env.all_proxy
+      : env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy
+  if (!proxy || !proxy.trim()) return false
+
+  const noProxy = (env.NO_PROXY || env.no_proxy || '').trim()
+  if (noProxy) {
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80')
+    const hostPort = `${hostname}:${port}`
+    for (const rawEntry of noProxy.split(',')) {
+      const rule = rawEntry.trim().toLowerCase()
+      if (!rule) continue
+      if (rule === '*') return false
+      if (rule.startsWith('.')) {
+        const bare = rule.slice(1)
+        if (hostname === bare || hostname.endsWith(rule)) return false
+      } else if (hostname === rule || hostPort === rule || hostname.endsWith(`.${rule}`)) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+export function resolveBoardHttpConfig(
+  home = homedir(),
+  env?: NodeJS.ProcessEnv
+): BoardHttpConfig | null {
+  const effectiveEnv = env ?? (home === homedir() ? process.env : {})
+  const explicitHome = effectiveEnv.BOARD_HOME?.trim()
+  const dirs = explicitHome
+    ? [expandHome(explicitHome, home)]
+    : [join(home, '.local', 'share', 'agent-board'), join(home, '.config', 'board')]
+
+  const envServer = effectiveEnv.BOARD_SERVER?.trim()
+  const envToken = effectiveEnv.BOARD_TOKEN?.trim()
+
+  for (const dir of dirs) {
+    const cfgPath = join(dir, 'config.toml')
+    const tokenPath = join(dir, 'token')
+    let cfgRaw: string | null = null
+    if (existsSync(cfgPath)) {
+      try {
+        cfgRaw = readFileSync(cfgPath, 'utf8')
+      } catch {
+        cfgRaw = null
+      }
+    }
+
+    const serverRaw = envServer || (cfgRaw ? readTopLevelTomlString(cfgRaw, 'server') : null)
+    if (!serverRaw || !/^https?:\/\//i.test(serverRaw)) continue
+
+    let token = envToken || ''
+    if (!token && existsSync(tokenPath)) {
+      try {
+        token = readFileSync(tokenPath, 'utf8').trim()
+      } catch {
+        token = ''
+      }
+    }
+    if (!token) return null
+
+    const baseUrl = serverRaw.replace(/\/+$/, '')
+    if (hasProxyForUrl(baseUrl, effectiveEnv)) return null
+
+    return {
+      baseUrl,
+      token,
+      quotaProvider: cfgRaw ? detectBoardQuotaProvider(cfgRaw) : 'anthropic'
+    }
+  }
+
+  return null
+}
+
+function shouldFallbackToCli(err: unknown): boolean {
+  if (!(err instanceof BoardHttpError)) return false
+  if (err.kind === 'abort' || err.kind === 'timeout') return false
+  if (err.kind === 'tls') return true
+  if (err.kind === 'http') {
+    return (
+      err.statusCode === 401 ||
+      err.statusCode === 403 ||
+      err.statusCode === 404 ||
+      err.statusCode === 405 ||
+      err.statusCode === 501
+    )
+  }
+  return false
+}
+
+function extractHttpErrorMessage(statusCode: number, bodyText: string): string {
+  const trimmed = bodyText.trim()
+  if (trimmed) {
+    try {
+      const parsed = asObj(JSON.parse(trimmed))
+      const msg = asOptStr(parsed.error) ?? asOptStr(parsed.message)
+      if (msg) return msg
+    } catch {
+      const firstLine = trimmed.split('\n')[0]?.trim()
+      if (firstLine) return firstLine.slice(0, 200)
+    }
+  }
+  return `Board server returned HTTP ${statusCode}`
+}
+
+function createKeepAliveHttpTransport(maxSockets: number): {
+  get: HttpJsonGetter
+  close: () => void
+} {
+  let httpAgent: http.Agent | null = null
+  let httpsAgent: https.Agent | null = null
+
+  const getHttpAgent = (): http.Agent => {
+    if (!httpAgent) {
+      httpAgent = new http.Agent({
+        keepAlive: true,
+        keepAliveMsecs: 15000,
+        maxSockets,
+        maxFreeSockets: maxSockets
+      })
+    }
+    return httpAgent
+  }
+
+  const getHttpsAgent = (): https.Agent => {
+    if (!httpsAgent) {
+      httpsAgent = new https.Agent({
+        keepAlive: true,
+        keepAliveMsecs: 15000,
+        maxSockets,
+        maxFreeSockets: maxSockets
+      })
+    }
+    return httpsAgent
+  }
+
+  const requestOnce = (
+    urlStr: string,
+    options: { token: string; timeoutMs: number; signal?: AbortSignal }
+  ): Promise<{ value: unknown } | { retryable: true; err: unknown }> => {
+    return new Promise((resolve, reject) => {
+      if (options.signal?.aborted) {
+        reject(new BoardHttpError('Request cancelled', 'abort'))
+        return
+      }
+
+      let parsed: URL
+      try {
+        parsed = new URL(urlStr)
+      } catch (err) {
+        reject(new BoardHttpError(`Invalid board server URL: ${urlStr}`, 'network', undefined, { cause: err }))
+        return
+      }
+
+      const isHttps = parsed.protocol === 'https:'
+      const transport = isHttps ? https : http
+      const agent = isHttps ? getHttpsAgent() : getHttpAgent()
+
+      let settled = false
+      let timedOut = false
+      let aborted = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+
+      const finish = (fn: () => void) => {
+        if (settled) return
+        settled = true
+        if (timer) {
+          clearTimeout(timer)
+          timer = null
+        }
+        options.signal?.removeEventListener('abort', onAbort)
+        fn()
+      }
+
+      const req = transport.request(
+        parsed,
+        {
+          method: 'GET',
+          agent,
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${options.token}`,
+            Connection: 'keep-alive'
+          }
+        },
+        (res) => {
+          const statusCode = res.statusCode ?? 0
+          const isOk = statusCode >= 200 && statusCode < 300
+          const chunks: Buffer[] = []
+          let totalBytes = 0
+          let bodyOverflow = false
+
+          res.on('data', (chunk: Buffer | string) => {
+            if (bodyOverflow) return
+            const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+            totalBytes += buf.length
+            if (isOk && totalBytes > MAX_HTTP_BODY_BYTES) {
+              bodyOverflow = true
+              req.destroy()
+              finish(() =>
+                reject(new BoardHttpError('Board server response exceeded size limit', 'network'))
+              )
+              return
+            }
+            if (isOk || totalBytes <= 4096) {
+              chunks.push(buf)
+            }
+          })
+
+          res.on('end', () => {
+            if (settled) return
+            const rawText = Buffer.concat(chunks).toString('utf8')
+            if (!isOk) {
+              finish(() =>
+                reject(
+                  new BoardHttpError(extractHttpErrorMessage(statusCode, rawText), 'http', statusCode)
+                )
+              )
+              return
+            }
+            const trimmed = rawText.trim()
+            if (!trimmed) {
+              finish(() => resolve({ value: null }))
+              return
+            }
+            try {
+              const parsedJson = JSON.parse(trimmed)
+              finish(() => resolve({ value: parsedJson }))
+            } catch (err) {
+              finish(() =>
+                reject(
+                  new BoardHttpError('Invalid JSON response from board server', 'parse', statusCode, {
+                    cause: err
+                  })
+                )
+              )
+            }
+          })
+
+          res.on('error', (err) => {
+            if (settled) return
+            finish(() =>
+              reject(
+                new BoardHttpError(
+                  err instanceof Error ? err.message : String(err),
+                  'network',
+                  undefined,
+                  { cause: err }
+                )
+              )
+            )
+          })
+        }
+      )
+
+      const onAbort = () => {
+        aborted = true
+        req.destroy()
+        finish(() => reject(new BoardHttpError('Request cancelled', 'abort')))
+      }
+
+      options.signal?.addEventListener('abort', onAbort, { once: true })
+
+      if (options.timeoutMs > 0 && Number.isFinite(options.timeoutMs)) {
+        timer = setTimeout(() => {
+          timedOut = true
+          req.destroy()
+          finish(() =>
+            reject(
+              new BoardHttpError(
+                `Request timed out after ${Math.round(options.timeoutMs / 1000)}s`,
+                'timeout'
+              )
+            )
+          )
+        }, options.timeoutMs)
+      }
+
+      req.on('error', (err) => {
+        if (settled) return
+        if (aborted || options.signal?.aborted) {
+          finish(() => reject(new BoardHttpError('Request cancelled', 'abort', undefined, { cause: err })))
+          return
+        }
+        if (timedOut) {
+          finish(() =>
+            reject(
+              new BoardHttpError(
+                `Request timed out after ${Math.round(options.timeoutMs / 1000)}s`,
+                'timeout',
+                undefined,
+                { cause: err }
+              )
+            )
+          )
+          return
+        }
+        const code = typeof (err as NodeJS.ErrnoException)?.code === 'string'
+          ? (err as NodeJS.ErrnoException).code!
+          : ''
+        if (
+          req.reusedSocket &&
+          (RETRYABLE_KEEPALIVE_CODES.has(code) || /socket hang up/i.test(err.message ?? ''))
+        ) {
+          finish(() => resolve({ retryable: true, err }))
+          return
+        }
+        const kind =
+          code === 'ETIMEDOUT'
+            ? 'timeout'
+            : TLS_FALLBACK_ERROR_CODES.has(code)
+              ? 'tls'
+              : 'network'
+        const msg =
+          kind === 'timeout'
+            ? `Request timed out after ${Math.round(options.timeoutMs / 1000)}s`
+            : err instanceof Error && err.message
+              ? err.message
+              : 'Board HTTP request failed'
+        finish(() => reject(new BoardHttpError(msg, kind, undefined, { cause: err })))
+      })
+
+      req.end()
+    })
+  }
+
+  const get: HttpJsonGetter = async (urlStr, options) => {
+    const first = await requestOnce(urlStr, options)
+    if ('value' in first) return first.value
+    const retry = await requestOnce(urlStr, options)
+    if ('value' in retry) return retry.value
+    const err = retry.err
+    throw new BoardHttpError(
+      err instanceof Error && err.message ? err.message : 'Board HTTP request failed',
+      'network',
+      undefined,
+      { cause: err }
+    )
+  }
+
+  const close = () => {
+    if (httpAgent) {
+      httpAgent.destroy()
+      httpAgent = null
+    }
+    if (httpsAgent) {
+      httpsAgent.destroy()
+      httpsAgent = null
+    }
+  }
+
+  return { get, close }
+}
+
+async function runBounded<T>(
+  tasks: readonly (() => Promise<T>)[],
+  concurrency: number,
+  onFirstError?: () => void
+): Promise<T[]> {
+  const results = new Array<T>(tasks.length)
+  let nextIndex = 0
+  let firstError: unknown = null
+  let hasError = false
+  const workerCount = Math.max(1, Math.min(concurrency, tasks.length))
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!hasError) {
+        const idx = nextIndex
+        if (idx >= tasks.length) return
+        nextIndex += 1
+        try {
+          results[idx] = await tasks[idx]()
+        } catch (err) {
+          if (!hasError) {
+            hasError = true
+            firstError = err
+            onFirstError?.()
+          }
+          return
+        }
+      }
+    })
+  )
+
+  if (hasError) throw firstError
+  return results
 }
 
 export function detectBoardWebUrl(home = homedir()): string | null {
@@ -616,17 +1122,27 @@ export interface StatusBarPresentation {
   quota: { text: string; tone: 'neutral' | 'accent' | 'warning' | 'danger'; tooltip: string }
 }
 
+export interface StatusBarOptions {
+  consecutiveFailures?: number
+}
+
 export function computeStatusBar(
   snapshot: FleetSnapshot | null,
   error: string | null,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  opts: StatusBarOptions = {}
 ): StatusBarPresentation {
-  if (error || !snapshot) {
+  const failureCount = error ? Math.max(1, Math.floor(opts.consecutiveFailures ?? 1)) : 0
+  if (!snapshot || failureCount >= STATUS_BAR_OFFLINE_FAILURES) {
+    const offlinePrefix =
+      failureCount >= STATUS_BAR_OFFLINE_FAILURES
+        ? `Agent Fleet offline (${failureCount} failed polls)`
+        : 'Agent Fleet error'
     return {
       fleet: {
         text: 'Fleet offline',
         tone: 'danger',
-        tooltip: error ? `Agent Fleet error: ${error.slice(0, 180)}` : 'Board server unreachable'
+        tooltip: error ? `${offlinePrefix}: ${error.slice(0, 180)}` : 'Board server unreachable'
       },
       quota: {
         text: 'Quota --',
@@ -636,20 +1152,27 @@ export function computeStatusBar(
     }
   }
 
+  const isStale = failureCount >= STATUS_BAR_STALE_FAILURES
   const running = snapshot.runs.filter((r) => isLiveRunState(r.state))
   const openAsks = snapshot.asks.length
   const parts: string[] = []
   if (running.length > 0) parts.push(`${running.length} active`)
   if (openAsks > 0) parts.push(`${openAsks} ${openAsks === 1 ? 'ask' : 'asks'}`)
-  const fleetText = parts.length > 0 ? parts.join(' · ') : 'Fleet idle'
+  const baseFleetText = parts.length > 0 ? parts.join(' · ') : 'Fleet idle'
+  const fleetText = isStale ? `${baseFleetText} · stale` : baseFleetText
 
   let fleetTone: 'neutral' | 'accent' | 'warning' | 'danger' = 'neutral'
-  if (openAsks > 0) fleetTone = 'warning'
+  if (isStale || openAsks > 0) fleetTone = 'warning'
   else if (running.length > 0) fleetTone = 'accent'
 
   const doingTotal = snapshot.boards.reduce((s, b) => s + b.counts.doing, 0)
   const reviewTotal = snapshot.boards.reduce((s, b) => s + b.counts.review, 0)
-  const fleetTooltip = `Agent Fleet: ${running.length} active runs, ${doingTotal} doing, ${reviewTotal} review, ${openAsks} open asks`
+  const baseFleetTooltip = `Agent Fleet: ${running.length} active runs, ${doingTotal} doing, ${reviewTotal} review, ${openAsks} open asks`
+  const fleetTooltip = !error
+    ? baseFleetTooltip
+    : isStale
+      ? `${baseFleetTooltip} · stale (${failureCount} failed polls): ${error.slice(0, 140)}`
+      : `${baseFleetTooltip} · last poll failed: ${error.slice(0, 140)}`
 
   const u = snapshot.usage
   if (!u || (!u.fiveHour && !u.sevenDay)) {
@@ -673,7 +1196,7 @@ export function computeStatusBar(
   else if (primaryPct >= 75) quotaTone = 'warning'
 
   const quotaText = `${primaryPct}% ${primaryLabel}${primaryReset ? ` · ${primaryReset}` : ''}`
-  const quotaTooltip = [
+  const baseQuotaTooltip = [
     u.fiveHour
       ? `5h: ${Math.round(u.fiveHour.percent)}% (resets ${formatCountdown(u.fiveHour.resetsAt, nowMs)})`
       : null,
@@ -683,6 +1206,7 @@ export function computeStatusBar(
   ]
     .filter(Boolean)
     .join(' · ')
+  const quotaTooltip = isStale ? `${baseQuotaTooltip} · stale` : baseQuotaTooltip
 
   return {
     fleet: { text: fleetText, tone: fleetTone, tooltip: fleetTooltip },
@@ -690,11 +1214,52 @@ export function computeStatusBar(
   }
 }
 
+export interface BoardClientOptions {
+  httpGet?: HttpJsonGetter
+  httpConfig?: BoardHttpConfig | null
+  env?: NodeJS.ProcessEnv
+  defaultTimeoutMs?: number
+  cliConcurrency?: number
+  httpConcurrency?: number
+}
+
 export class BoardClient {
+  private readonly httpGetOverride?: HttpJsonGetter
+  private readonly explicitHttpConfig?: BoardHttpConfig | null
+  private readonly env?: NodeJS.ProcessEnv
+  private readonly defaultTimeoutMs: number
+  private readonly cliConcurrency: number
+  private readonly httpConcurrency: number
+  private keepAliveTransport: { get: HttpJsonGetter; close: () => void } | null = null
+
   constructor(
     private readonly runner: CliRunner = defaultCliRunner,
-    private readonly home: string = homedir()
-  ) {}
+    private readonly home: string = homedir(),
+    options: BoardClientOptions = {}
+  ) {
+    this.httpGetOverride = options.httpGet
+    this.explicitHttpConfig = options.httpConfig
+    this.env = options.env
+    this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_CLI_TIMEOUT_MS
+    this.cliConcurrency = Math.max(1, options.cliConcurrency ?? SNAPSHOT_CLI_CONCURRENCY)
+    this.httpConcurrency = Math.max(1, options.httpConcurrency ?? SNAPSHOT_HTTP_CONCURRENCY)
+  }
+
+  close(): void {
+    if (this.keepAliveTransport) {
+      this.keepAliveTransport.close()
+      this.keepAliveTransport = null
+    }
+  }
+
+  private getHttpGetter(): HttpJsonGetter | null {
+    if (this.httpGetOverride) return this.httpGetOverride
+    if (this.runner !== defaultCliRunner) return null
+    if (!this.keepAliveTransport) {
+      this.keepAliveTransport = createKeepAliveHttpTransport(this.httpConcurrency)
+    }
+    return this.keepAliveTransport.get
+  }
 
   async runJson(
     binPath: string,
@@ -734,7 +1299,7 @@ export class BoardClient {
     }
     const { stdout } = await this.runner(bin, cliArgs, {
       env,
-      timeoutMs: opts.timeoutMs ?? 15000,
+      timeoutMs: opts.timeoutMs ?? this.defaultTimeoutMs,
       signal: opts.signal
     })
     const trimmed = stdout.trim()
@@ -742,29 +1307,178 @@ export class BoardClient {
     return JSON.parse(trimmed)
   }
 
-  async fetchSnapshot(binPath: string, signal?: AbortSignal): Promise<FleetSnapshot> {
-    const [runsRaw, asksRaw, boardsRaw, activeTasksRaw, leasesRaw, usageRaw, devicesRaw] =
-      await Promise.all([
-        this.runJson(binPath, ['runs', '--limit', '40'], { signal }),
-        this.runJson(binPath, ['asks', '--status', 'open', '--limit', '40'], { signal }),
-        this.runJson(binPath, ['boards'], { signal }),
-        this.runJson(binPath, ['ls', '--status', 'doing,review', '--limit', '40'], { signal }).catch(
-          () => []
-        ),
-        this.runJson(binPath, ['leases'], { signal }).catch(() => []),
-        this.runJson(binPath, ['usage'], { signal }).catch(() => null),
-        this.runJson(binPath, ['devices'], { signal }).catch(() => [])
-      ])
-    return {
-      runs: parseRuns(runsRaw),
-      asks: parseAsks(asksRaw),
-      boards: parseBoards(boardsRaw),
-      feedbackBoard: parseFeedbackBoard(boardsRaw),
-      activeTasks: parseTasks(activeTasksRaw),
-      leases: parseLeases(leasesRaw),
-      usage: parseUsage(usageRaw),
-      devices: parseDevices(devicesRaw)
+  private async fetchUsageViaHttp(
+    httpGet: HttpJsonGetter,
+    config: BoardHttpConfig,
+    signal?: AbortSignal
+  ): Promise<unknown> {
+    const reqOpts = {
+      token: config.token,
+      timeoutMs: this.defaultTimeoutMs,
+      signal
     }
+    try {
+      const bucketsRaw = await httpGet(`${config.baseUrl}/v1/usage/buckets`, reqOpts)
+      if (Array.isArray(bucketsRaw)) {
+        const matched = bucketsRaw.find((item) => {
+          const o = asObj(item)
+          return asStr(o.provider) === config.quotaProvider && asStr(o.account) === 'default'
+        })
+        if (matched) {
+          const parsed = parseUsage(matched)
+          if (parsed) return matched
+          if (config.quotaProvider === 'anthropic') return null
+        }
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err
+      if (!(err instanceof BoardHttpError && err.kind === 'http' && (err.statusCode === 404 || err.statusCode === 405 || err.statusCode === 501))) {
+        throw err
+      }
+    }
+    return httpGet(`${config.baseUrl}/v1/usage`, reqOpts)
+  }
+
+  private async fetchSnapshotViaHttp(
+    httpGet: HttpJsonGetter,
+    config: BoardHttpConfig,
+    signal?: AbortSignal
+  ): Promise<FleetSnapshot> {
+    const pollController = new AbortController()
+    const onParentAbort = () => pollController.abort()
+    if (signal?.aborted) {
+      pollController.abort()
+    } else {
+      signal?.addEventListener('abort', onParentAbort, { once: true })
+    }
+
+    const reqOpts = {
+      token: config.token,
+      timeoutMs: this.defaultTimeoutMs,
+      signal: pollController.signal
+    }
+
+    const requiredGet = (path: string): Promise<unknown> =>
+      httpGet(`${config.baseUrl}${path}`, reqOpts)
+
+    const optionalGet = async <T>(path: string, fallback: T): Promise<unknown | T> => {
+      if (pollController.signal.aborted) return fallback
+      try {
+        return await httpGet(`${config.baseUrl}${path}`, reqOpts)
+      } catch {
+        return fallback
+      }
+    }
+
+    try {
+      const [runsRaw, asksRaw, boardsRaw, activeTasksRaw, leasesRaw, usageRaw, devicesRaw] =
+        await runBounded<unknown>(
+          [
+            () => requiredGet('/v1/runs?limit=40'),
+            () => requiredGet('/v1/asks?status=open&limit=40'),
+            () => requiredGet('/v1/boards'),
+            () => optionalGet('/v1/tasks?status=doing,review&limit=40', []),
+            () => optionalGet('/v1/leases', []),
+            () =>
+              pollController.signal.aborted
+                ? Promise.resolve(null)
+                : this.fetchUsageViaHttp(httpGet, config, pollController.signal).catch(() => null),
+            () => optionalGet('/v1/devices', [])
+          ],
+          this.httpConcurrency,
+          () => pollController.abort()
+        )
+
+      return {
+        runs: parseRuns(runsRaw),
+        asks: parseAsks(asksRaw),
+        boards: parseBoards(boardsRaw),
+        feedbackBoard: parseFeedbackBoard(boardsRaw),
+        activeTasks: parseTasks(activeTasksRaw),
+        leases: parseLeases(leasesRaw),
+        usage: parseUsage(usageRaw),
+        devices: parseDevices(devicesRaw)
+      }
+    } finally {
+      signal?.removeEventListener('abort', onParentAbort)
+    }
+  }
+
+  private async fetchSnapshotViaCli(binPath: string, signal?: AbortSignal): Promise<FleetSnapshot> {
+    const pollController = new AbortController()
+    const onParentAbort = () => pollController.abort()
+    if (signal?.aborted) {
+      pollController.abort()
+    } else {
+      signal?.addEventListener('abort', onParentAbort, { once: true })
+    }
+
+    const requiredCli = (args: string[]): Promise<unknown> =>
+      this.runJson(binPath, args, { signal: pollController.signal })
+
+    const optionalCli = async <T>(args: string[], fallback: T): Promise<unknown | T> => {
+      if (pollController.signal.aborted) return fallback
+      try {
+        return await this.runJson(binPath, args, { signal: pollController.signal })
+      } catch {
+        return fallback
+      }
+    }
+
+    try {
+      const [runsRaw, asksRaw, boardsRaw, activeTasksRaw, leasesRaw, usageRaw, devicesRaw] =
+        await runBounded<unknown>(
+          [
+            () => requiredCli(['runs', '--limit', '40']),
+            () => requiredCli(['asks', '--status', 'open', '--limit', '40']),
+            () => requiredCli(['boards']),
+            () => optionalCli(['ls', '--status', 'doing,review', '--limit', '40'], []),
+            () => optionalCli(['leases'], []),
+            () => optionalCli(['usage'], null),
+            () => optionalCli(['devices'], [])
+          ],
+          this.cliConcurrency,
+          () => pollController.abort()
+        )
+
+      return {
+        runs: parseRuns(runsRaw),
+        asks: parseAsks(asksRaw),
+        boards: parseBoards(boardsRaw),
+        feedbackBoard: parseFeedbackBoard(boardsRaw),
+        activeTasks: parseTasks(activeTasksRaw),
+        leases: parseLeases(leasesRaw),
+        usage: parseUsage(usageRaw),
+        devices: parseDevices(devicesRaw)
+      }
+    } finally {
+      signal?.removeEventListener('abort', onParentAbort)
+    }
+  }
+
+  async fetchSnapshot(binPath: string, signal?: AbortSignal): Promise<FleetSnapshot> {
+    const canUseHttp = Boolean(this.httpGetOverride) || this.runner === defaultCliRunner
+    const httpConfig = canUseHttp
+      ? this.explicitHttpConfig !== undefined
+        ? this.explicitHttpConfig
+        : resolveBoardHttpConfig(this.home, this.env)
+      : null
+
+    if (httpConfig) {
+      const httpGet = this.getHttpGetter()
+      if (httpGet) {
+        try {
+          return await this.fetchSnapshotViaHttp(httpGet, httpConfig, signal)
+        } catch (err) {
+          if (!signal?.aborted && shouldFallbackToCli(err)) {
+            return this.fetchSnapshotViaCli(binPath, signal)
+          }
+          throw err
+        }
+      }
+    }
+
+    return this.fetchSnapshotViaCli(binPath, signal)
   }
 
   async fetchBoardDetail(
