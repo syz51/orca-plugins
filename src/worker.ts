@@ -763,6 +763,7 @@ export function createWorker(
     })
 
     orca.panels.handle('fleet.boardDetail', async ({ board }, { signal }) => {
+      await initPromise
       if (!board || !/^[a-zA-Z0-9_-]+$/.test(board)) {
         return {
           board: board ?? '',
@@ -789,6 +790,7 @@ export function createWorker(
     })
 
     orca.panels.handle('fleet.search', async ({ query, board, includeIcebox }, { signal }) => {
+      await initPromise
       const trimmed = query?.trim() ?? ''
       if (!trimmed) {
         return { query: '', board: board ?? null, tasks: [], error: null }
@@ -814,6 +816,7 @@ export function createWorker(
     })
 
     orca.panels.handle('fleet.asks', async ({ status, board, limit }, { signal }) => {
+      await initPromise
       const safeStatus =
         status === 'answered' || status === 'withdrawn' || status === 'all' ? status : 'open'
       if (board && !/^[a-zA-Z0-9_-]+$/.test(board)) {
@@ -837,6 +840,7 @@ export function createWorker(
     })
 
     orca.panels.handle('fleet.runs', async ({ board, taskId, limit }, { signal }) => {
+      await initPromise
       if (board && !/^[a-zA-Z0-9_-]+$/.test(board)) {
         return { runs: [], error: 'Invalid board slug' }
       }
@@ -852,6 +856,7 @@ export function createWorker(
     })
 
     orca.panels.handle('fleet.runLogs', async ({ runId, limit }, { signal }) => {
+      await initPromise
       if (!runId || !RUN_ID_RE.test(runId)) {
         return { runId: runId ?? '', events: [], error: 'Invalid run ID' }
       }
@@ -868,6 +873,7 @@ export function createWorker(
     })
 
     orca.panels.handle('fleet.taskDetail', async ({ taskId }, { signal }) => {
+      await initPromise
       if (!taskId || !/^[a-zA-Z0-9_-]+$/.test(taskId)) {
         return { taskId: taskId ?? '', detail: null, error: 'Invalid task ID' }
       }

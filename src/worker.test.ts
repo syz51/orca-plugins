@@ -9,6 +9,7 @@ import {
   BoardHttpError,
   DEFAULT_CLI_TIMEOUT_MS,
   SNAPSHOT_CLI_CONCURRENCY,
+  SNAPSHOT_HTTP_CONCURRENCY,
   STATUS_BAR_OFFLINE_FAILURES,
   STATUS_BAR_STALE_FAILURES,
   computeStatusBar,
@@ -6006,6 +6007,783 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
     assert.equal(nonCrossErr.message, 'board: bad_transition: orca-plugins-closed is done')
 
     await workerNoWeb.deactivate()
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('BoardClient routes fetchBoardDetail, searchTasks, fetchAsks, fetchRuns, fetchRunLogs, and fetchTaskDetail through keep-alive HTTP with matching query params and bounded concurrency', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-detail-http-'))
+  let server: http.Server | null = null
+  let client: BoardClient | null = null
+
+  const fixedNowMs = Date.parse('2026-12-28T12:00:00.000Z')
+  const expectedSinceIso = new Date(fixedNowMs - 30 * 24 * 60 * 60 * 1000).toISOString()
+
+  const rawOpenTasks = [
+    {
+      id: 'orca-plugins-20',
+      board: 'orca-plugins',
+      title: 'Route detail reads through keep-alive HTTP',
+      status: 'doing',
+      effective_priority: 'p3',
+      ready: false,
+      owner_handle: 'antigravity:6739',
+      created_at: '2026-12-28T10:00:00Z',
+      updated_at: '2026-12-28T11:00:00Z'
+    }
+  ]
+  const rawIceboxTasks = [
+    {
+      id: 'orca-plugins-11',
+      board: 'orca-plugins',
+      title: 'Icebox follow-up',
+      status: 'open',
+      priority: 'p3',
+      cooled_at: '2026-12-10T00:00:00Z',
+      created_at: '2026-12-01T00:00:00Z',
+      updated_at: '2026-12-10T00:00:00Z'
+    }
+  ]
+  const rawDoneTasks = [
+    {
+      id: 'orca-plugins-17',
+      board: 'orca-plugins',
+      title: 'Keep-alive snapshot HTTP',
+      status: 'done',
+      priority: 'p2',
+      created_at: '2026-12-27T00:00:00Z',
+      updated_at: '2026-12-28T03:20:00Z'
+    }
+  ]
+  const rawDroppedTasks = [
+    {
+      id: 'orca-plugins-9',
+      board: 'orca-plugins',
+      title: 'Superseded idea',
+      status: 'dropped',
+      priority: 'p3',
+      created_at: '2026-12-20T00:00:00Z',
+      updated_at: '2026-12-21T00:00:00Z'
+    }
+  ]
+  const rawSearchMain = [
+    {
+      id: 'orca-plugins-20',
+      board: 'orca-plugins',
+      title: 'Keep-alive HTTP read path',
+      status: 'doing',
+      priority: 'p3',
+      snippet: '...keep-alive...',
+      created_at: '2026-12-28T10:00:00Z',
+      updated_at: '2026-12-28T11:00:00Z'
+    }
+  ]
+  const rawSearchIcebox = [
+    rawSearchMain[0],
+    {
+      id: 'orca-plugins-11',
+      board: 'orca-plugins',
+      title: 'Keep-alive icebox task',
+      status: 'open',
+      priority: 'p3',
+      cooled_at: '2026-12-10T00:00:00Z',
+      created_at: '2026-12-01T00:00:00Z',
+      updated_at: '2026-12-10T00:00:00Z'
+    }
+  ]
+  const rawAsks = [
+    {
+      id: 41,
+      board: 'orca-plugins',
+      task: 'orca-plugins-20',
+      kind: 'decision',
+      status: 'answered',
+      question: 'Use keep-alive HTTP?',
+      options: ['Yes', 'No'],
+      agent: 'antigravity:6739',
+      created_at: '2026-12-28T09:00:00Z',
+      answer: 'Yes',
+      answered_at: '2026-12-28T09:05:00Z',
+      answered_via: 'cli'
+    }
+  ]
+  const rawRuns = [
+    {
+      id: 'run-20-alpha',
+      board: 'orca-plugins',
+      task_id: 'orca-plugins-20',
+      title: 'work orca-plugins-20',
+      kind: 'worker',
+      origin: 'managed',
+      runner: 'acp',
+      device: 'sunmacbook-air',
+      state: 'running',
+      started_at: '2026-12-28T11:00:00Z'
+    }
+  ]
+  const rawRunLogs = [
+    {
+      seq: 2,
+      run_id: 'run-20-alpha',
+      kind: 'tool',
+      at: '2026-12-28T11:01:00Z',
+      summary: 'edit src/board-cli.ts',
+      meta: { file: 'src/board-cli.ts' }
+    },
+    {
+      seq: 1,
+      run_id: 'run-20-alpha',
+      kind: 'start',
+      at: '2026-12-28T11:00:05Z',
+      summary: 'claimed task',
+      meta: {}
+    }
+  ]
+  const rawTaskDetail = {
+    task: {
+      id: 'orca-plugins-20',
+      board: 'orca-plugins',
+      title: 'Route detail reads through keep-alive HTTP',
+      body: 'Body text',
+      acceptance: 'Tests pass',
+      status: 'doing',
+      effective_priority: 'p3',
+      owner: 'agent-raw-1',
+      created_at: '2026-12-28T10:00:00Z',
+      updated_at: '2026-12-28T11:00:00Z'
+    },
+    handles: { 'agent-raw-1': 'antigravity:6739' },
+    notes: [
+      {
+        id: 1,
+        kind: 'decision',
+        agent: 'agent-raw-1',
+        at: '2026-12-28T10:30:00Z',
+        text: 'verdict: accept'
+      }
+    ],
+    evidence: [
+      {
+        kind: 'pr',
+        value: 'https://github.com/syz51/orca-plugins/pull/20',
+        exit_code: null,
+        at: '2026-12-28T11:30:00Z',
+        agent: 'agent-raw-1'
+      }
+    ],
+    blocks: ['orca-plugins-21'],
+    children: []
+  }
+
+  try {
+    let connectionCount = 0
+    let inFlight = 0
+    let maxInFlight = 0
+    const seenAuth: string[] = []
+    const seenAccept: string[] = []
+    const seenUrls: URL[] = []
+
+    server = http.createServer((req, res) => {
+      inFlight += 1
+      if (inFlight > maxInFlight) maxInFlight = inFlight
+      seenAuth.push(req.headers.authorization ?? '')
+      seenAccept.push(req.headers.accept ?? '')
+      const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+      seenUrls.push(parsedUrl)
+
+      const finish = (status: number, body: unknown) => {
+        setTimeout(() => {
+          inFlight -= 1
+          res.writeHead(status, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(body))
+        }, 4)
+      }
+
+      if (parsedUrl.pathname === '/v1/tasks') {
+        const q = parsedUrl.searchParams.get('q')
+        if (q) {
+          finish(200, parsedUrl.searchParams.get('icebox') === 'true' ? rawSearchIcebox : rawSearchMain)
+        } else if (parsedUrl.searchParams.get('closed') === 'false') {
+          finish(200, rawOpenTasks)
+        } else if (parsedUrl.searchParams.get('icebox') === 'true') {
+          finish(200, rawIceboxTasks)
+        } else if (parsedUrl.searchParams.get('status') === 'done') {
+          finish(200, rawDoneTasks)
+        } else if (parsedUrl.searchParams.get('status') === 'dropped') {
+          finish(200, rawDroppedTasks)
+        } else {
+          finish(400, { error: `unexpected tasks query: ${parsedUrl.search}` })
+        }
+      } else if (parsedUrl.pathname === '/v1/tasks/orca-plugins-20') {
+        finish(200, rawTaskDetail)
+      } else if (parsedUrl.pathname === '/v1/asks') {
+        finish(200, rawAsks)
+      } else if (parsedUrl.pathname === '/v1/runs') {
+        finish(200, rawRuns)
+      } else if (parsedUrl.pathname === '/v1/runs/run-20-alpha/events') {
+        finish(200, rawRunLogs)
+      } else {
+        finish(404, { error: 'not found' })
+      }
+    })
+    server.on('connection', () => {
+      connectionCount += 1
+    })
+
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()))
+    const addr = server.address()
+    assert.ok(addr && typeof addr === 'object')
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
+    writeFileSync(
+      join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
+      `server = "${baseUrl}"\n`,
+      'utf8'
+    )
+    writeFileSync(join(tmp, '.local', 'share', 'agent-board', 'token'), 'detail-token\n', 'utf8')
+
+    client = new BoardClient(defaultCliRunner, tmp, { env: {}, now: () => fixedNowMs })
+
+    // 1. fetchBoardDetail: 4 requests bounded to httpConcurrency (2), matching query params & RFC3339 since
+    const detailHttp = await client.fetchBoardDetail('/nonexistent/board', 'orca-plugins')
+    assert.equal(detailHttp.tasks[0]?.id, 'orca-plugins-20')
+    assert.equal(detailHttp.iceboxTasks[0]?.id, 'orca-plugins-11')
+    assert.equal(detailHttp.recentDone[0]?.id, 'orca-plugins-17')
+    assert.equal(detailHttp.recentDropped[0]?.id, 'orca-plugins-9')
+    assert.ok(
+      maxInFlight <= SNAPSHOT_HTTP_CONCURRENCY,
+      `expected HTTP concurrency <= ${SNAPSHOT_HTTP_CONCURRENCY}, got ${maxInFlight}`
+    )
+
+    const detailUrls = seenUrls.slice(0, 4)
+    assert.equal(detailUrls[0].searchParams.get('board'), 'orca-plugins')
+    assert.equal(detailUrls[0].searchParams.get('closed'), 'false')
+    assert.equal(detailUrls[0].searchParams.get('limit'), '500')
+    assert.equal(detailUrls[1].searchParams.get('board'), 'orca-plugins')
+    assert.equal(detailUrls[1].searchParams.get('icebox'), 'true')
+    assert.equal(detailUrls[1].searchParams.get('limit'), '500')
+    assert.equal(detailUrls[2].searchParams.get('board'), 'orca-plugins')
+    assert.equal(detailUrls[2].searchParams.get('status'), 'done')
+    assert.equal(detailUrls[2].searchParams.get('since'), expectedSinceIso)
+    assert.equal(detailUrls[2].searchParams.get('limit'), '200')
+    assert.equal(detailUrls[3].searchParams.get('board'), 'orca-plugins')
+    assert.equal(detailUrls[3].searchParams.get('status'), 'dropped')
+    assert.equal(detailUrls[3].searchParams.get('since'), expectedSinceIso)
+    assert.equal(detailUrls[3].searchParams.get('limit'), '100')
+
+    // 2. searchTasks: merges + deduplicates main and icebox, skips icebox when includeIcebox=false, ignores empty query
+    const searchMerged = await client.searchTasks('/nonexistent/board', {
+      query: 'keep alive',
+      board: 'orca-plugins',
+      limit: 40
+    })
+    assert.deepEqual(
+      searchMerged.map((t) => t.id),
+      ['orca-plugins-20', 'orca-plugins-11']
+    )
+    const searchUrls = seenUrls.slice(4, 6)
+    assert.equal(searchUrls[0].searchParams.get('q'), 'keep alive')
+    assert.equal(searchUrls[0].searchParams.get('board'), 'orca-plugins')
+    assert.equal(searchUrls[0].searchParams.get('limit'), '40')
+    assert.equal(searchUrls[0].searchParams.get('icebox'), null)
+    assert.equal(searchUrls[1].searchParams.get('q'), 'keep alive')
+    assert.equal(searchUrls[1].searchParams.get('board'), 'orca-plugins')
+    assert.equal(searchUrls[1].searchParams.get('limit'), '40')
+    assert.equal(searchUrls[1].searchParams.get('icebox'), 'true')
+
+    const searchNoIcebox = await client.searchTasks('/nonexistent/board', {
+      query: 'keep alive',
+      includeIcebox: false
+    })
+    assert.deepEqual(
+      searchNoIcebox.map((t) => t.id),
+      ['orca-plugins-20']
+    )
+    assert.equal(seenUrls.length, 7)
+    assert.equal(seenUrls[6].searchParams.get('limit'), '60')
+    assert.equal(seenUrls[6].searchParams.get('board'), null)
+    assert.equal(seenUrls[6].searchParams.get('icebox'), null)
+
+    assert.deepEqual(await client.searchTasks('/nonexistent/board', { query: '   ' }), [])
+    assert.equal(seenUrls.length, 7)
+
+    // 3. fetchAsks: answered + board + limit, and status='all' omits status query param
+    const asksAnswered = await client.fetchAsks('/nonexistent/board', {
+      status: 'answered',
+      board: 'orca-plugins',
+      limit: 25
+    })
+    assert.equal(asksAnswered.length, 1)
+    assert.equal(asksAnswered[0]?.id, 41)
+    assert.equal(seenUrls[7].pathname, '/v1/asks')
+    assert.equal(seenUrls[7].searchParams.get('status'), 'answered')
+    assert.equal(seenUrls[7].searchParams.get('board'), 'orca-plugins')
+    assert.equal(seenUrls[7].searchParams.get('limit'), '25')
+
+    await client.fetchAsks('/nonexistent/board', { status: 'all' })
+    assert.equal(seenUrls[8].pathname, '/v1/asks')
+    assert.equal(seenUrls[8].searchParams.get('status'), null)
+    assert.equal(seenUrls[8].searchParams.get('limit'), '60')
+
+    // 4. fetchRuns: maps taskId -> task query param
+    const runsHttp = await client.fetchRuns('/nonexistent/board', {
+      board: 'orca-plugins',
+      taskId: 'orca-plugins-20',
+      limit: 50
+    })
+    assert.equal(runsHttp[0]?.id, 'run-20-alpha')
+    assert.equal(seenUrls[9].pathname, '/v1/runs')
+    assert.equal(seenUrls[9].searchParams.get('board'), 'orca-plugins')
+    assert.equal(seenUrls[9].searchParams.get('task'), 'orca-plugins-20')
+    assert.equal(seenUrls[9].searchParams.get('limit'), '50')
+
+    // 5. fetchRunLogs: hits /v1/runs/{id}/events?limit=... and sorts by seq
+    const logsHttp = await client.fetchRunLogs('/nonexistent/board', 'run-20-alpha', 80)
+    assert.deepEqual(
+      logsHttp.map((e) => e.seq),
+      [1, 2]
+    )
+    assert.equal(seenUrls[10].pathname, '/v1/runs/run-20-alpha/events')
+    assert.equal(seenUrls[10].searchParams.get('limit'), '80')
+
+    // 6. fetchTaskDetail: hits /v1/tasks/{id} and resolves handles/notes/evidence
+    const taskDetailHttp = await client.fetchTaskDetail('/nonexistent/board', 'orca-plugins-20')
+    assert.equal(taskDetailHttp?.id, 'orca-plugins-20')
+    assert.equal(taskDetailHttp?.ownerHandle, 'antigravity:6739')
+    assert.equal(taskDetailHttp?.prUrl, 'https://github.com/syz51/orca-plugins/pull/20')
+    assert.deepEqual(taskDetailHttp?.blocks, ['orca-plugins-21'])
+    assert.equal(seenUrls[11].pathname, '/v1/tasks/orca-plugins-20')
+
+    // Keep-alive socket reuse and headers across all 12 HTTP requests
+    assert.equal(seenUrls.length, 12)
+    assert.ok(seenAuth.every((h) => h === 'Bearer detail-token'))
+    assert.ok(seenAccept.every((h) => h === 'application/json'))
+    assert.ok(
+      connectionCount <= 2,
+      `expected keep-alive socket reuse (<= 2 TCP connections for 12 requests), got ${connectionCount}`
+    )
+
+    // Verify searchTasks respects httpConcurrency=1
+    let searchInFlight = 0
+    let searchMaxInFlight = 0
+    const boundedSearchHttp: HttpJsonGetter = async (url) => {
+      searchInFlight += 1
+      if (searchInFlight > searchMaxInFlight) searchMaxInFlight = searchInFlight
+      await new Promise((r) => setTimeout(r, 10))
+      searchInFlight -= 1
+      return url.includes('icebox=true') ? rawSearchIcebox : rawSearchMain
+    }
+    const serialSearchClient = new BoardClient(defaultCliRunner, tmp, {
+      httpGet: boundedSearchHttp,
+      httpConcurrency: 1,
+      env: {}
+    })
+    const serialResults = await serialSearchClient.searchTasks('/nonexistent/board', {
+      query: 'keep alive'
+    })
+    assert.equal(serialResults.length, 2)
+    assert.equal(searchMaxInFlight, 1)
+
+    // Verify parsed output from HTTP matches CLI output identically for all 6 methods
+    const matchingCliRunner: CliRunner = async (_bin, args) => {
+      if (args[0] === 'ls' && args.includes('--search')) {
+        return {
+          stdout: JSON.stringify(args.includes('--icebox') ? rawSearchIcebox : rawSearchMain),
+          stderr: ''
+        }
+      }
+      if (args[0] === 'ls' && args.includes('--open')) {
+        return { stdout: JSON.stringify(rawOpenTasks), stderr: '' }
+      }
+      if (args[0] === 'ls' && args.includes('--icebox')) {
+        return { stdout: JSON.stringify(rawIceboxTasks), stderr: '' }
+      }
+      if (args[0] === 'ls' && args.includes('done')) {
+        return { stdout: JSON.stringify(rawDoneTasks), stderr: '' }
+      }
+      if (args[0] === 'ls' && args.includes('dropped')) {
+        return { stdout: JSON.stringify(rawDroppedTasks), stderr: '' }
+      }
+      if (args[0] === 'asks') return { stdout: JSON.stringify(rawAsks), stderr: '' }
+      if (args[0] === 'runs') return { stdout: JSON.stringify(rawRuns), stderr: '' }
+      if (args[0] === 'logs') return { stdout: JSON.stringify(rawRunLogs), stderr: '' }
+      if (args[0] === 'show') return { stdout: JSON.stringify(rawTaskDetail), stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+    const cliOnlyClient = new BoardClient(matchingCliRunner, tmp, { httpConfig: null })
+    assert.deepEqual(await cliOnlyClient.fetchBoardDetail('/usr/local/bin/board', 'orca-plugins'), detailHttp)
+    assert.deepEqual(
+      await cliOnlyClient.searchTasks('/usr/local/bin/board', {
+        query: 'keep alive',
+        board: 'orca-plugins',
+        limit: 40
+      }),
+      searchMerged
+    )
+    assert.deepEqual(
+      await cliOnlyClient.fetchAsks('/usr/local/bin/board', {
+        status: 'answered',
+        board: 'orca-plugins',
+        limit: 25
+      }),
+      asksAnswered
+    )
+    assert.deepEqual(
+      await cliOnlyClient.fetchRuns('/usr/local/bin/board', {
+        board: 'orca-plugins',
+        taskId: 'orca-plugins-20',
+        limit: 50
+      }),
+      runsHttp
+    )
+    assert.deepEqual(await cliOnlyClient.fetchRunLogs('/usr/local/bin/board', 'run-20-alpha', 80), logsHttp)
+    assert.deepEqual(
+      await cliOnlyClient.fetchTaskDetail('/usr/local/bin/board', 'orca-plugins-20'),
+      taskDetailHttp
+    )
+  } finally {
+    client?.close()
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()))
+    }
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('BoardClient detail/list reads fall back cleanly to bounded CLI on missing config, proxy, TLS error, and HTTP 401/403/404/405/501 without falling back on timeout', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-detail-fallback-'))
+  try {
+    mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
+    writeFileSync(
+      join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
+      'server = "http://127.0.0.1:4321"\n',
+      'utf8'
+    )
+    writeFileSync(join(tmp, '.local', 'share', 'agent-board', 'token'), 'tok-123\n', 'utf8')
+
+    const makeBoundedCli = () => {
+      const calls: string[][] = []
+      let inFlight = 0
+      let maxInFlight = 0
+      const runner: CliRunner = async (_bin, args) => {
+        calls.push(args)
+        inFlight += 1
+        if (inFlight > maxInFlight) maxInFlight = inFlight
+        await new Promise((r) => setTimeout(r, 10))
+        inFlight -= 1
+        if (args[0] === 'show') {
+          return {
+            stdout: JSON.stringify({
+              task: { id: 'orca-plugins-20', board: 'orca-plugins', title: 'CLI detail', status: 'open' },
+              notes: [],
+              evidence: [],
+              blocks: [],
+              children: []
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'logs') {
+          return {
+            stdout: JSON.stringify([
+              { seq: 1, run_id: 'run-1', kind: 'start', at: '2026-12-28T00:00:00Z', summary: 'cli log' }
+            ]),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'runs') {
+          return {
+            stdout: JSON.stringify([
+              { id: 'run-cli-1', board: 'orca-plugins', state: 'running', device: 'air' }
+            ]),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'asks') {
+          return {
+            stdout: JSON.stringify([
+              { id: 7, board: 'orca-plugins', question: 'CLI ask', status: 'open', created_at: '2026-12-28T00:00:00Z' }
+            ]),
+            stderr: ''
+          }
+        }
+        return {
+          stdout: JSON.stringify([
+            {
+              id: args.includes('--icebox') ? 'cli-icebox-1' : 'cli-task-1',
+              board: 'orca-plugins',
+              title: 'CLI task',
+              status: 'open'
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      return {
+        runner,
+        calls,
+        getMaxInFlight: () => maxInFlight
+      }
+    }
+
+    // 1. Proxy env disables HTTP config and bounds fetchBoardDetail CLI fallback to cliConcurrency (2, not 4)
+    const proxyCli = makeBoundedCli()
+    let proxyHttpCalls = 0
+    const proxyClient = new BoardClient(proxyCli.runner, tmp, {
+      httpGet: async () => {
+        proxyHttpCalls += 1
+        return []
+      },
+      env: { HTTP_PROXY: 'http://proxy.internal:8080' }
+    })
+    const proxyDetail = await proxyClient.fetchBoardDetail('/usr/local/bin/board', 'orca-plugins')
+    assert.equal(proxyHttpCalls, 0)
+    assert.equal(proxyDetail.tasks[0]?.id, 'cli-task-1')
+    assert.equal(proxyDetail.iceboxTasks[0]?.id, 'cli-icebox-1')
+    assert.equal(proxyCli.calls.length, 4)
+    assert.ok(
+      proxyCli.getMaxInFlight() <= SNAPSHOT_CLI_CONCURRENCY,
+      `expected bounded CLI concurrency <= ${SNAPSHOT_CLI_CONCURRENCY}, got ${proxyCli.getMaxInFlight()}`
+    )
+
+    // 2. Missing HTTP config falls back to CLI and bounds searchTasks CLI concurrency to cliConcurrency=1
+    const missingCfgCli = makeBoundedCli()
+    const missingCfgClient = new BoardClient(missingCfgCli.runner, tmp, {
+      httpConfig: null,
+      cliConcurrency: 1
+    })
+    const missingSearch = await missingCfgClient.searchTasks('/usr/local/bin/board', { query: 'test' })
+    assert.deepEqual(
+      missingSearch.map((t) => t.id),
+      ['cli-task-1', 'cli-icebox-1']
+    )
+    assert.equal(missingCfgCli.calls.length, 2)
+    assert.equal(missingCfgCli.getMaxInFlight(), 1)
+
+    // 3. TLS error + HTTP 401/403/404/405/501 all fall back cleanly to CLI across the 6 read methods
+    const fallbackCases: {
+      name: string
+      err: BoardHttpError
+      run: (c: BoardClient) => Promise<void>
+      expectedCliCalls: number
+    }[] = [
+      {
+        name: 'tls -> fetchBoardDetail',
+        err: new BoardHttpError('self-signed cert', 'tls'),
+        run: async (c) => {
+          const d = await c.fetchBoardDetail('/usr/local/bin/board', 'orca-plugins')
+          assert.equal(d.tasks[0]?.id, 'cli-task-1')
+        },
+        expectedCliCalls: 4
+      },
+      {
+        name: '401 -> searchTasks',
+        err: new BoardHttpError('unauthorized', 'http', 401),
+        run: async (c) => {
+          const r = await c.searchTasks('/usr/local/bin/board', { query: 'auth' })
+          assert.equal(r.length, 2)
+        },
+        expectedCliCalls: 2
+      },
+      {
+        name: '403 -> fetchAsks',
+        err: new BoardHttpError('forbidden', 'http', 403),
+        run: async (c) => {
+          const r = await c.fetchAsks('/usr/local/bin/board', { status: 'open' })
+          assert.equal(r[0]?.id, 7)
+        },
+        expectedCliCalls: 1
+      },
+      {
+        name: '404 -> fetchTaskDetail',
+        err: new BoardHttpError('not found', 'http', 404),
+        run: async (c) => {
+          const r = await c.fetchTaskDetail('/usr/local/bin/board', 'orca-plugins-20')
+          assert.equal(r?.id, 'orca-plugins-20')
+        },
+        expectedCliCalls: 1
+      },
+      {
+        name: '405 -> fetchRuns',
+        err: new BoardHttpError('method not allowed', 'http', 405),
+        run: async (c) => {
+          const r = await c.fetchRuns('/usr/local/bin/board', { board: 'orca-plugins' })
+          assert.equal(r[0]?.id, 'run-cli-1')
+        },
+        expectedCliCalls: 1
+      },
+      {
+        name: '501 -> fetchRunLogs',
+        err: new BoardHttpError('not implemented', 'http', 501),
+        run: async (c) => {
+          const r = await c.fetchRunLogs('/usr/local/bin/board', 'run-1')
+          assert.equal(r[0]?.summary, 'cli log')
+        },
+        expectedCliCalls: 1
+      }
+    ]
+
+    for (const tc of fallbackCases) {
+      const cli = makeBoundedCli()
+      const c = new BoardClient(cli.runner, tmp, {
+        httpGet: async () => {
+          throw tc.err
+        },
+        env: {}
+      })
+      await tc.run(c)
+      assert.equal(cli.calls.length, tc.expectedCliCalls, `${tc.name}: CLI fallback call count`)
+      assert.ok(
+        cli.getMaxInFlight() <= SNAPSHOT_CLI_CONCURRENCY,
+        `${tc.name}: expected CLI concurrency <= ${SNAPSHOT_CLI_CONCURRENCY}, got ${cli.getMaxInFlight()}`
+      )
+    }
+
+    // 4. Timeout and HTTP 500 do NOT double-wait via CLI fallback
+    const noFallbackCli = makeBoundedCli()
+    const timeoutClient = new BoardClient(noFallbackCli.runner, tmp, {
+      httpGet: async () => {
+        throw new BoardHttpError('Request timed out after 30s', 'timeout')
+      },
+      env: {}
+    })
+    await assert.rejects(
+      () => timeoutClient.fetchBoardDetail('/usr/local/bin/board', 'orca-plugins'),
+      /Request timed out after 30s/
+    )
+    await assert.rejects(
+      () => timeoutClient.fetchTaskDetail('/usr/local/bin/board', 'orca-plugins-20'),
+      /Request timed out after 30s/
+    )
+    assert.equal(noFallbackCli.calls.length, 0)
+
+    const serverErrClient = new BoardClient(noFallbackCli.runner, tmp, {
+      httpGet: async () => {
+        throw new BoardHttpError('internal error', 'http', 500)
+      },
+      env: {}
+    })
+    await assert.rejects(
+      () => serverErrClient.fetchRuns('/usr/local/bin/board'),
+      /internal error/
+    )
+    assert.equal(noFallbackCli.calls.length, 0)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('worker read RPC handlers await initPromise before reading settings.boardBin', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-init-order-'))
+  try {
+    let resolveSettings!: (v: Record<string, unknown>) => void
+    const settingsReady = new Promise<Record<string, unknown>>((resolve) => {
+      resolveSettings = resolve
+    })
+
+    const customBin = '/opt/custom/bin/board'
+    const seenBins: { cmd: string; bin: string }[] = []
+    const runner: CliRunner = async (bin, args) => {
+      seenBins.push({ cmd: args[0], bin })
+      if (args[0] === 'show') {
+        return {
+          stdout: JSON.stringify({
+            task: { id: 'orca-plugins-20', board: 'orca-plugins', title: 'Init order', status: 'doing' },
+            notes: [],
+            evidence: [],
+            blocks: [],
+            children: []
+          }),
+          stderr: ''
+        }
+      }
+      if (args[0] === 'logs') {
+        return {
+          stdout: JSON.stringify([
+            { seq: 1, run_id: 'run-init-1', kind: 'start', at: '2026-12-28T00:00:00Z', summary: 'boot' }
+          ]),
+          stderr: ''
+        }
+      }
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    const handlers = new Map<
+      string,
+      (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+    >()
+    const fakeOrca = {
+      settings: {
+        get: () => settingsReady,
+        onDidChange: () => () => undefined
+      },
+      storage: {
+        get: async () => null,
+        set: async () => undefined,
+        delete: async () => undefined
+      },
+      host: {
+        call: async () => ({ workspaces: [], truncated: false })
+      },
+      panels: {
+        handle: (
+          name: string,
+          fn: (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+        ) => {
+          handlers.set(name, fn)
+        },
+        post: () => undefined
+      },
+      commands: { register: () => undefined },
+      events: { on: () => undefined },
+      log: () => undefined
+    }
+    const dispose = createWorker({ runner, home: tmp, disableTimer: true })(fakeOrca as never)
+
+    try {
+      // Fire all six read RPC handlers immediately while initPromise is still pending
+      const pending = Promise.all([
+        handlers.get('fleet.boardDetail')!({ board: 'orca-plugins' }, {}) as Promise<BoardDetailPayload>,
+        handlers.get('fleet.search')!({ query: 'init' }, {}) as Promise<SearchResultPayload>,
+        handlers.get('fleet.asks')!({ status: 'open' }, {}) as Promise<AsksListPayload>,
+        handlers.get('fleet.runs')!({ board: 'orca-plugins' }, {}) as Promise<RunsListPayload>,
+        handlers.get('fleet.runLogs')!({ runId: 'run-init-1' }, {}) as Promise<RunLogsPayload>,
+        handlers.get('fleet.taskDetail')!({ taskId: 'orca-plugins-20' }, {}) as Promise<TaskDetailPayload>
+      ])
+
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(seenBins.length, 0, 'no read RPC should invoke BoardClient before initPromise resolves')
+
+      resolveSettings({
+        boardBin: customBin,
+        pollIntervalSec: 15,
+        autoFollowWorkspace: false,
+        notifyOnNewAsk: false,
+        boardWebUrl: '',
+        boardUserHome: join(tmp, 'missing-user-home')
+      })
+
+      const [boardDetail, search, asks, runs, runLogs, taskDetail] = await pending
+
+      assert.equal(boardDetail.error, null)
+      assert.equal(search.error, null)
+      assert.equal(asks.error, null)
+      assert.equal(runs.error, null)
+      assert.equal(runLogs.error, null)
+      assert.equal(taskDetail.error, null)
+      assert.equal(taskDetail.detail?.id, 'orca-plugins-20')
+
+      assert.ok(seenBins.length >= 10)
+      assert.ok(
+        seenBins.every((entry) => entry.bin === customBin),
+        `expected every read RPC to use custom boardBin ${customBin}, saw: ${JSON.stringify(seenBins)}`
+      )
+    } finally {
+      if (typeof dispose === 'function') dispose()
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
