@@ -8089,3 +8089,475 @@ test('deactivate() during an in-flight refresh aborts the poll and suppresses po
     rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+function makeUiTaskDetail(
+  id: string,
+  title: string,
+  notes: { id: number; text: string; kind?: string }[] = []
+): TaskDetailPayload {
+  return {
+    taskId: id,
+    detail: {
+      id,
+      board: 'agent-board',
+      title,
+      body: null,
+      acceptance: null,
+      summary: null,
+      status: 'doing',
+      priority: 'p1',
+      size: 's',
+      auto: true,
+      ready: false,
+      isProposal: false,
+      expedited: false,
+      rank: null,
+      reportCount: 0,
+      notBefore: null,
+      cooledAt: null,
+      origin: null,
+      ownerHandle: null,
+      parent: null,
+      blockers: [],
+      blocks: [],
+      children: [],
+      blockedReason: null,
+      prUrl: null,
+      createdAt: '2026-12-26T10:00:00Z',
+      updatedAt: '2026-12-26T12:00:00Z',
+      notes: notes.map((n) => ({
+        id: n.id,
+        kind: n.kind ?? 'note',
+        agent: 'worker:1',
+        at: '2026-12-26T12:00:00Z',
+        text: n.text
+      })),
+      evidence: []
+    },
+    error: null
+  }
+}
+
+test('fetchTaskDetail and fetchRunLogs ignore stale out-of-order responses and preserve cached data on silent refresh errors', async () => {
+  const detailDeferred: {
+    resolve: (v: TaskDetailPayload) => void
+    reject: (err: Error) => void
+  }[] = []
+  const logsDeferred: {
+    resolve: (v: RunLogsPayload) => void
+    reject: (err: Error) => void
+  }[] = []
+
+  const ui = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot') return makeUiSnapshot({ updatedAt: 1000 })
+    if (method === 'fleet.taskDetail') {
+      return new Promise<TaskDetailPayload>((resolve, reject) => {
+        detailDeferred.push({ resolve, reject })
+      })
+    }
+    if (method === 'fleet.runs') {
+      return { runs: [], error: null } satisfies RunsListPayload
+    }
+    if (method === 'fleet.runLogs') {
+      return new Promise<RunLogsPayload>((resolve, reject) => {
+        logsDeferred.push({ resolve, reject })
+      })
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const openCard = (): void => {
+      const card = ui.doc.root
+        .querySelectorAll('.card')
+        .find((el) => el.textContent.includes('agent-board-1'))
+      assert.ok(card, 'expected live run card for agent-board-1')
+      card.click()
+    }
+
+    const overlayButton = (label: string): MockElement => {
+      const overlay = ui.doc.root.querySelector('.detail-overlay')
+      assert.ok(overlay, 'expected .detail-overlay to be mounted')
+      const btn = overlay
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === label)
+      assert.ok(btn, `expected overlay button "${label}"`)
+      return btn
+    }
+
+    // 1. Task Detail: overlapping requests — stale #1 resolves BEFORE #2 (must keep loading), then #2 resolves,
+    //    and a 3rd overlapping pair where stale #3 resolves AFTER newer #4 (must NOT overwrite newer detail).
+    openCard()
+    await flushMicrotasks()
+    assert.equal(detailDeferred.length, 1)
+    assert.ok(ui.doc.root.textContent.includes('Loading agent-board-1'))
+
+    overlayButton('↻').click()
+    await flushMicrotasks()
+    assert.equal(detailDeferred.length, 2)
+
+    // Older #1 resolves while #2 is still in flight -> ignored, loading stays active
+    detailDeferred[0].resolve(makeUiTaskDetail('agent-board-1', 'Stale Detail v1', [{ id: 1, text: 'stale note 1' }]))
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Loading agent-board-1'))
+    assert.ok(!ui.doc.root.textContent.includes('Stale Detail v1'))
+
+    // Newer #2 resolves -> rendered
+    detailDeferred[1].resolve(makeUiTaskDetail('agent-board-1', 'Fresh Detail v2', [{ id: 2, text: 'fresh note 2' }]))
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Fresh Detail v2'))
+    assert.ok(ui.doc.root.textContent.includes('fresh note 2'))
+
+    // Launch #3 and #4; resolve #4 first, then stale #3 after -> #4 must stay
+    overlayButton('↻').click()
+    overlayButton('↻').click()
+    await flushMicrotasks()
+    assert.equal(detailDeferred.length, 4)
+
+    detailDeferred[3].resolve(makeUiTaskDetail('agent-board-1', 'Newest Detail v4', [{ id: 4, text: 'newest note 4' }]))
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Newest Detail v4'))
+
+    detailDeferred[2].resolve(makeUiTaskDetail('agent-board-1', 'Outdated Detail v3', [{ id: 3, text: 'outdated note 3' }]))
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Newest Detail v4'))
+    assert.ok(!ui.doc.root.textContent.includes('Outdated Detail v3'))
+
+    // Close and reopen cached task -> silent refresh error must preserve valid cached detail
+    overlayButton('✕').click()
+    await flushMicrotasks()
+    openCard()
+    await flushMicrotasks()
+    assert.equal(detailDeferred.length, 5)
+    assert.ok(ui.doc.root.textContent.includes('Newest Detail v4'))
+
+    detailDeferred[4].resolve({ taskId: 'agent-board-1', detail: null, error: 'transient DERP error' })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Newest Detail v4'))
+    assert.ok(!ui.doc.root.textContent.includes('transient DERP error'))
+
+    // Reopen again and reject the silent refresh promise -> still preserves cached detail
+    overlayButton('✕').click()
+    await flushMicrotasks()
+    openCard()
+    await flushMicrotasks()
+    assert.equal(detailDeferred.length, 6)
+    detailDeferred[5].reject(new Error('network reset'))
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Newest Detail v4'))
+    assert.ok(!ui.doc.root.textContent.includes('network reset'))
+
+    // Close Task Detail drawer
+    overlayButton('✕').click()
+    await flushMicrotasks()
+
+    // 2. Run Logs: overlapping requests — newer resolves before older; stale response must not overwrite cache
+    const openLogs = (): void => {
+      const btn = ui.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === 'Logs')
+      assert.ok(btn, 'expected Logs button on live run card')
+      btn.click()
+    }
+
+    openLogs()
+    await flushMicrotasks()
+    assert.equal(logsDeferred.length, 1)
+    assert.ok(ui.doc.root.textContent.includes('Loading structured run events'))
+
+    overlayButton('↻').click()
+    await flushMicrotasks()
+    assert.equal(logsDeferred.length, 2)
+
+    // Newer #2 resolves first
+    logsDeferred[1].resolve({
+      runId: 'run-1',
+      events: [{ seq: 2, runId: 'run-1', kind: 'phase', at: '2026-12-26T12:02:00Z', summary: 'Fresh log v2', meta: {} }],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Fresh log v2'))
+
+    // Older #1 resolves after #2 -> ignored
+    logsDeferred[0].resolve({
+      runId: 'run-1',
+      events: [{ seq: 1, runId: 'run-1', kind: 'phase', at: '2026-12-26T12:01:00Z', summary: 'Stale log v1', meta: {} }],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Fresh log v2'))
+    assert.ok(!ui.doc.root.textContent.includes('Stale log v1'))
+
+    // Close and reopen cached run logs -> silent refresh error must preserve valid cached events
+    overlayButton('✕').click()
+    await flushMicrotasks()
+    openLogs()
+    await flushMicrotasks()
+    assert.equal(logsDeferred.length, 3)
+    assert.ok(ui.doc.root.textContent.includes('Fresh log v2'))
+
+    logsDeferred[2].resolve({ runId: 'run-1', events: [], error: 'transient log timeout' })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Fresh log v2'))
+    assert.ok(!ui.doc.root.textContent.includes('transient log timeout'))
+  } finally {
+    ui.cleanup()
+  }
+})
+
+test('silent fetchTaskDetail refresh defers render while typing in note input until focusout', async () => {
+  let detailCalls = 0
+  let resolveSilentRefresh: ((v: TaskDetailPayload) => void) | null = null
+  const completeSilentRefresh = (payload: TaskDetailPayload): void => {
+    const resolve = resolveSilentRefresh
+    assert.ok(resolve, 'expected silent refresh request to be in flight')
+    resolveSilentRefresh = null
+    resolve(payload)
+  }
+
+  const ui = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot') return makeUiSnapshot({ updatedAt: 1000 })
+    if (method === 'fleet.runs') return { runs: [], error: null } satisfies RunsListPayload
+    if (method === 'fleet.taskDetail') {
+      detailCalls += 1
+      if (detailCalls === 1) {
+        return makeUiTaskDetail('agent-board-1', 'Cached Task v1', [{ id: 1, text: 'Initial cached note' }])
+      }
+      return new Promise<TaskDetailPayload>((resolve) => {
+        resolveSilentRefresh = resolve
+      })
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const openCard = (): void => {
+      const card = ui.doc.root
+        .querySelectorAll('.card')
+        .find((el) => el.textContent.includes('agent-board-1'))
+      assert.ok(card)
+      card.click()
+    }
+
+    // 1. Open once to populate cache, then close
+    openCard()
+    await flushMicrotasks()
+    assert.equal(detailCalls, 1)
+    assert.ok(ui.doc.root.textContent.includes('Cached Task v1'))
+
+    const closeBtn = ui.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === '✕')
+    assert.ok(closeBtn)
+    closeBtn.click()
+    await flushMicrotasks()
+
+    // 2. Reopen cached task -> immediately renders cached detail and starts silent background refresh
+    openCard()
+    await flushMicrotasks()
+    assert.equal(detailCalls, 2)
+    assert.ok(resolveSilentRefresh, 'expected silent refresh request to be in flight')
+
+    const noteInput = ui.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.getAttribute('placeholder') ?? '').includes('Add a note to agent-board-1'))
+    assert.ok(noteInput, 'expected task detail note input')
+
+    // 3. Focus note input and type while silent refresh resolves
+    noteInput.focus()
+    noteInput.value = 'In-progress note draft'
+    noteInput.dispatchEvent('input')
+    assert.equal(ui.doc.activeElement, noteInput)
+
+    completeSilentRefresh(
+      makeUiTaskDetail('agent-board-1', 'Updated Task v2', [
+        { id: 1, text: 'Initial cached note' },
+        { id: 2, text: 'Fresh server note v2' }
+      ])
+    )
+    await flushMicrotasks()
+
+    // Render must be deferred: same input remains mounted & focused, new content waits for blur
+    assert.equal(ui.doc.activeElement, noteInput)
+    assert.equal(ui.doc.root.contains(noteInput), true)
+    assert.ok(ui.doc.root.textContent.includes('Cached Task v1'))
+    assert.ok(!ui.doc.root.textContent.includes('Updated Task v2'))
+
+    // 4. Blur note input -> deferred render flushes, showing refreshed task detail and preserving draft
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('focusout')
+    await new Promise((r) => setTimeout(r, 70))
+    await flushMicrotasks()
+
+    assert.ok(ui.doc.root.textContent.includes('Updated Task v2'))
+    assert.ok(ui.doc.root.textContent.includes('Fresh server note v2'))
+    const refreshedNoteInput = ui.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.getAttribute('placeholder') ?? '').includes('Add a note to agent-board-1'))
+    assert.ok(refreshedNoteInput)
+    assert.equal(refreshedNoteInput.value, 'In-progress note draft')
+  } finally {
+    ui.cleanup()
+  }
+})
+
+test('Run Log Drawer renders Copy ID toast banner in Sidebar and Dashboard overlays without duplicating main-canvas toast', async () => {
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const copied: string[] = []
+  let failClipboard = false
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      clipboard: {
+        writeText: async (value: string) => {
+          if (failClipboard) throw new Error('clipboard denied')
+          copied.push(value)
+        }
+      }
+    }
+  })
+
+  try {
+    const makeHandler = () => (method: string, input: Record<string, unknown>) => {
+      if (method === 'fleet.snapshot') return makeUiSnapshot({ updatedAt: 1000 })
+      if (method === 'fleet.runLogs') {
+        return {
+          runId: String(input.runId),
+          events: [{ seq: 1, runId: String(input.runId), kind: 'phase', at: '2026-12-26T12:01:00Z', summary: 'Run started', meta: {} }],
+          error: null
+        } satisfies RunLogsPayload
+      }
+      if (method === 'fleet.taskDetail') {
+        return makeUiTaskDetail(String(input.taskId), 'Task With Live Run')
+      }
+      if (method === 'fleet.runs') return { runs: [], error: null } satisfies RunsListPayload
+      return {}
+    }
+
+    // 1. Sidebar Run Log Drawer
+    const sidebar = mountUiHarness('sidebar', makeHandler())
+    try {
+      await flushMicrotasks()
+      const logsBtn = sidebar.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === 'Logs')
+      assert.ok(logsBtn, 'expected Logs button in sidebar')
+      logsBtn.click()
+      await flushMicrotasks()
+
+      const copyBtn = sidebar.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === 'Copy ID')
+      assert.ok(copyBtn, 'expected Copy ID button in sidebar Run Log Drawer')
+      copyBtn.click()
+      await flushMicrotasks()
+
+      assert.deepEqual(copied, ['run-1'])
+      const okBanners = sidebar.doc.root.querySelectorAll('.banner-ok')
+      assert.equal(okBanners.length, 1)
+      assert.ok(okBanners[0].textContent.includes('Copied run ID'))
+
+      // Error toast is also visible inside Sidebar Run Log Drawer
+      failClipboard = true
+      const copyBtnAfter = sidebar.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === 'Copy ID')
+      assert.ok(copyBtnAfter)
+      copyBtnAfter.click()
+      await flushMicrotasks()
+
+      const errBanners = sidebar.doc.root.querySelectorAll('.banner-err')
+      assert.equal(errBanners.length, 1)
+      assert.ok(errBanners[0].textContent.includes('Could not copy run ID'))
+    } finally {
+      sidebar.cleanup()
+    }
+
+    // 2. Dashboard Run Log Drawer (standalone overlay, no activeTaskId)
+    failClipboard = false
+    copied.length = 0
+    const dash = mountUiHarness('dashboard', makeHandler())
+    try {
+      await flushMicrotasks()
+      const logsBtn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === 'Logs')
+      assert.ok(logsBtn, 'expected Logs button on dashboard')
+      logsBtn.click()
+      await flushMicrotasks()
+
+      const overlayCopyBtn = dash.doc.root
+        .querySelector('.detail-overlay')!
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === 'Copy ID')
+      assert.ok(overlayCopyBtn, 'expected Copy ID button in dashboard Run Log Drawer')
+      overlayCopyBtn.click()
+      await flushMicrotasks()
+
+      assert.deepEqual(copied, ['run-1'])
+      const overlayBanners = dash.doc.root.querySelector('.detail-overlay')!.querySelectorAll('.banner-ok')
+      const canvasBanners = dash.doc.root.querySelector('.main-canvas')!.querySelectorAll('.banner')
+      assert.equal(overlayBanners.length, 1)
+      assert.ok(overlayBanners[0].textContent.includes('Copied run ID'))
+      assert.equal(canvasBanners.length, 0, 'main canvas must not duplicate toast when Run Log Drawer is open')
+      assert.equal(dash.doc.root.querySelectorAll('.banner').length, 1)
+
+      // 3. Dashboard Run Log Drawer opened over Task Detail (both activeTaskId and activeRunLogId set)
+      const closeLogsBtn = dash.doc.root
+        .querySelector('.detail-overlay')!
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === '✕')
+      assert.ok(closeLogsBtn)
+      closeLogsBtn.click()
+      await flushMicrotasks()
+
+      const card = dash.doc.root
+        .querySelectorAll('.card')
+        .find((el) => el.textContent.includes('agent-board-1'))
+      assert.ok(card)
+      card.click()
+      await flushMicrotasks()
+
+      const viewLogsBtn = dash.doc.root
+        .querySelector('.detail-overlay')!
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === 'View Logs')
+      assert.ok(viewLogsBtn, 'expected View Logs button in Task Detail drawer')
+      viewLogsBtn.click()
+      await flushMicrotasks()
+
+      copied.length = 0
+      const nestedCopyBtn = dash.doc.root
+        .querySelector('.detail-overlay')!
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === 'Copy ID')
+      assert.ok(nestedCopyBtn)
+      nestedCopyBtn.click()
+      await flushMicrotasks()
+
+      assert.deepEqual(copied, ['run-1'])
+      const nestedOverlayBanners = dash.doc.root.querySelector('.detail-overlay')!.querySelectorAll('.banner-ok')
+      const nestedCanvasBanners = dash.doc.root.querySelector('.main-canvas')!.querySelectorAll('.banner')
+      assert.equal(nestedOverlayBanners.length, 1)
+      assert.ok(nestedOverlayBanners[0].textContent.includes('Copied run ID'))
+      assert.equal(nestedCanvasBanners.length, 0)
+      assert.equal(dash.doc.root.querySelectorAll('.banner').length, 1)
+    } finally {
+      dash.cleanup()
+    }
+  } finally {
+    if (prevNavDesc) {
+      Object.defineProperty(globalThis, 'navigator', prevNavDesc)
+    } else {
+      delete (globalThis as Record<string, unknown>).navigator
+    }
+  }
+})
