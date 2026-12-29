@@ -225,6 +225,10 @@ function isTypingInField(): boolean {
   return tag === 'input' || tag === 'textarea' || tag === 'select'
 }
 
+function isImeComposingKeyEvent(ke: KeyboardEvent): boolean {
+  return Boolean(ke.isComposing) || ke.keyCode === 229
+}
+
 function looksLikeTaskId(value: string): boolean {
   return /^[a-z0-9][a-z0-9_-]*-\d+$/i.test(value.trim())
 }
@@ -596,7 +600,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   const onDocumentKeyDown = (ev: KeyboardEvent): void => {
     if (disposed) return
     if (
-      !ev.isComposing &&
+      !isImeComposingKeyEvent(ev) &&
       !ev.repeat &&
       ev.ctrlKey &&
       !ev.metaKey &&
@@ -1325,7 +1329,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       })
     }
     input.addEventListener('keydown', (ev) => {
-      if ((ev as KeyboardEvent).key === 'Enter') sendSteer()
+      const ke = ev as KeyboardEvent
+      if (isImeComposingKeyEvent(ke)) return
+      if (ke.key === 'Enter') sendSteer()
     })
     return el(
       'div',
@@ -1804,6 +1810,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
 
         replyInput.addEventListener('keydown', (ev) => {
           const ke = ev as KeyboardEvent
+          if (isImeComposingKeyEvent(ke)) return
           if (ke.key === 'Enter' && (ke.metaKey || ke.ctrlKey)) {
             ke.preventDefault()
             submitAnswer()
@@ -2628,6 +2635,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       }
       noteInput.addEventListener('keydown', (ev) => {
         const ke = ev as KeyboardEvent
+        if (isImeComposingKeyEvent(ke)) return
         if (ke.key === 'Enter' && (ke.metaKey || ke.ctrlKey)) {
           ke.preventDefault()
           sendNote()
@@ -2832,7 +2840,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       render()
     })
     queueSearch.addEventListener('keydown', (ev) => {
-      if ((ev as KeyboardEvent).key === 'Enter' && queueSearch.value.trim()) {
+      const ke = ev as KeyboardEvent
+      if (isImeComposingKeyEvent(ke)) return
+      if (ke.key === 'Enter' && queueSearch.value.trim()) {
         void runGlobalSearch(queueSearch.value.trim(), { board: board.slug, switchScope: true })
       }
     })
@@ -3158,7 +3168,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       state.searchQuery = searchInput.value
     })
     searchInput.addEventListener('keydown', (ev) => {
-      if ((ev as KeyboardEvent).key === 'Enter') {
+      const ke = ev as KeyboardEvent
+      if (isImeComposingKeyEvent(ke)) return
+      if (ke.key === 'Enter') {
         void runGlobalSearch(searchInput.value, { switchScope: true })
       }
     })
@@ -3827,6 +3839,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     })
     quickSearchInput.addEventListener('keydown', (ev) => {
       const ke = ev as KeyboardEvent
+      if (isImeComposingKeyEvent(ke)) return
       if (ke.key === 'Enter') {
         const val = quickSearchInput.value.trim()
         if (!val) return
@@ -4303,7 +4316,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         state.searchQuery = sbSearch.value
       })
       sbSearch.addEventListener('keydown', (ev) => {
-        if ((ev as KeyboardEvent).key === 'Enter' && sbSearch.value.trim()) {
+        const ke = ev as KeyboardEvent
+        if (isImeComposingKeyEvent(ke)) return
+        if (ke.key === 'Enter' && sbSearch.value.trim()) {
           void runGlobalSearch(sbSearch.value.trim(), { board: '', switchScope: true })
         }
       })

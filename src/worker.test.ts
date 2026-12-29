@@ -9133,3 +9133,384 @@ test('bootFleetApp async boot continuations no-op when disposed before document,
     }
   }
 })
+
+test('IME composition Enter/Cmd+Enter does not submit Steer, Ask reply, or Task note inputs, while non-composing submits', async () => {
+  const snapshot = makeUiSnapshot({
+    snapshot: {
+      ...makeUiSnapshot().snapshot,
+      asks: [
+        {
+          id: 42,
+          board: 'agent-board',
+          task: 'agent-board-1',
+          kind: 'decision',
+          status: 'open',
+          question: 'Proceed with release?',
+          options: ['Yes', 'No'],
+          agent: 'antigravity:test',
+          createdAt: '2026-12-26T12:00:00Z',
+          answer: null,
+          answeredAt: null,
+          answeredVia: null
+        }
+      ]
+    }
+  })
+
+  const ui = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return snapshot
+    if (method === 'fleet.steer') return { ok: true, message: 'Steered' } satisfies ActionResult
+    if (method === 'fleet.answerAsk') return { ok: true, message: 'Answered' } satisfies ActionResult
+    if (method === 'fleet.addNote') return { ok: true, message: 'Note added' } satisfies ActionResult
+    if (method === 'fleet.taskDetail') {
+      return {
+        taskId: String(input.taskId),
+        detail: {
+          id: String(input.taskId),
+          board: 'agent-board',
+          title: 'Initial run task',
+          body: 'Task body',
+          acceptance: 'Tests pass',
+          summary: null,
+          status: 'doing',
+          priority: 'p2',
+          size: 's',
+          auto: true,
+          ready: true,
+          isProposal: false,
+          expedited: false,
+          rank: 1,
+          reportCount: 0,
+          notBefore: null,
+          cooledAt: null,
+          origin: null,
+          ownerHandle: null,
+          parent: null,
+          blockers: [],
+          blocks: [],
+          children: [],
+          blockedReason: null,
+          prUrl: null,
+          createdAt: '2026-12-26T10:00:00Z',
+          updatedAt: '2026-12-26T12:00:00Z',
+          notes: [],
+          evidence: []
+        },
+        error: null
+      } satisfies TaskDetailPayload
+    }
+    return {}
+  })
+
+  const findButton = (label: string): MockElement => {
+    const btn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === label)
+    assert.ok(btn, `Expected button "${label}"`)
+    return btn
+  }
+
+  try {
+    await flushMicrotasks()
+
+    // 1. Steer drawer input: composing Enter and keyCode 229 must not dispatch fleet.steer
+    findButton('Steer').click()
+    await flushMicrotasks()
+    const steerInput = ui.doc.root
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.attributes.get('placeholder') ?? '').startsWith('Send instruction to '))
+    assert.ok(steerInput, 'expected Steer drawer input')
+    steerInput.value = '请先检查日志'
+    steerInput.dispatchEvent('input')
+
+    steerInput.dispatchEvent('keydown', { key: 'Enter', isComposing: true })
+    steerInput.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 229 })
+    await flushMicrotasks()
+    assert.deepEqual(
+      ui.requests.filter((r) => r.method === 'fleet.steer'),
+      [],
+      'IME composing Enter must not dispatch fleet.steer'
+    )
+
+    steerInput.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+    assert.deepEqual(
+      ui.requests.filter((r) => r.method === 'fleet.steer').map((r) => r.input),
+      [{ runId: 'run-1', message: '请先检查日志' }]
+    )
+
+    // 2. Ask reply input: composing Cmd/Ctrl+Enter must not preventDefault or dispatch fleet.answerAsk
+    const askInput = ui.doc.root
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.attributes.get('placeholder') ?? '').includes('Write a reply'))
+    assert.ok(askInput, 'expected Ask reply input')
+    askInput.value = '可以发布'
+    askInput.dispatchEvent('input')
+
+    let prevented = false
+    askInput.dispatchEvent('keydown', {
+      key: 'Enter',
+      metaKey: true,
+      isComposing: true,
+      preventDefault: () => {
+        prevented = true
+      }
+    })
+    askInput.dispatchEvent('keydown', {
+      key: 'Enter',
+      ctrlKey: true,
+      isComposing: false,
+      keyCode: 229,
+      preventDefault: () => {
+        prevented = true
+      }
+    })
+    await flushMicrotasks()
+    assert.equal(prevented, false, 'IME composing Cmd/Ctrl+Enter in Ask reply must not call preventDefault')
+    assert.deepEqual(
+      ui.requests.filter((r) => r.method === 'fleet.answerAsk'),
+      [],
+      'IME composing Cmd/Ctrl+Enter must not dispatch fleet.answerAsk'
+    )
+
+    askInput.dispatchEvent('keydown', {
+      key: 'Enter',
+      metaKey: true,
+      isComposing: false,
+      keyCode: 13,
+      preventDefault: () => {
+        prevented = true
+      }
+    })
+    await flushMicrotasks()
+    assert.equal(prevented, true, 'non-composing Cmd+Enter in Ask reply should call preventDefault')
+    assert.deepEqual(
+      ui.requests.filter((r) => r.method === 'fleet.answerAsk').map((r) => r.input),
+      [{ askId: 42, answer: '可以发布' }]
+    )
+
+    // 3. Task detail note input: open task detail via quick search Cmd+Enter, then verify IME guard on noteInput
+    const quickSearch = ui.doc.getElementById('af-global-search')
+    assert.ok(quickSearch, 'expected topbar quick search input')
+    quickSearch.value = 'agent-board-1'
+    quickSearch.dispatchEvent('input')
+    quickSearch.dispatchEvent('keydown', { key: 'Enter', metaKey: true, isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+
+    const noteInput = ui.doc.root
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.attributes.get('placeholder') ?? '').startsWith('Add a note to agent-board-1'))
+    assert.ok(noteInput, 'expected Task detail note input')
+    noteInput.value = '补充说明'
+    noteInput.dispatchEvent('input')
+
+    let notePrevented = false
+    noteInput.dispatchEvent('keydown', {
+      key: 'Enter',
+      metaKey: true,
+      isComposing: true,
+      preventDefault: () => {
+        notePrevented = true
+      }
+    })
+    noteInput.dispatchEvent('keydown', {
+      key: 'Enter',
+      ctrlKey: true,
+      isComposing: false,
+      keyCode: 229,
+      preventDefault: () => {
+        notePrevented = true
+      }
+    })
+    await flushMicrotasks()
+    assert.equal(notePrevented, false, 'IME composing Cmd/Ctrl+Enter in Task note must not call preventDefault')
+    assert.deepEqual(
+      ui.requests.filter((r) => r.method === 'fleet.addNote'),
+      [],
+      'IME composing Cmd/Ctrl+Enter must not dispatch fleet.addNote'
+    )
+
+    noteInput.dispatchEvent('keydown', {
+      key: 'Enter',
+      ctrlKey: true,
+      isComposing: false,
+      keyCode: 13,
+      preventDefault: () => {
+        notePrevented = true
+      }
+    })
+    await flushMicrotasks()
+    assert.equal(notePrevented, true, 'non-composing Ctrl+Enter in Task note should call preventDefault')
+    assert.deepEqual(
+      ui.requests.filter((r) => r.method === 'fleet.addNote').map((r) => r.input),
+      [{ taskId: 'agent-board-1', text: '补充说明' }]
+    )
+  } finally {
+    ui.cleanup()
+  }
+})
+
+test('IME composition Enter does not submit Board queue filter, Global search, Topbar quick search, or Sidebar search inputs', async () => {
+  // Dashboard: Topbar quick search, Board queue filter, and Global search page
+  {
+    const ui = mountUiHarness('dashboard', (method, input) => {
+      if (method === 'fleet.snapshot') return makeUiSnapshot()
+      if (method === 'fleet.boardDetail') {
+        return {
+          board: String(input.board),
+          tasks: [makeUiTask('agent-board-2', 'Queue Task')],
+          iceboxTasks: [],
+          recentDone: [],
+          recentDropped: [],
+          error: null
+        } satisfies BoardDetailPayload
+      }
+      if (method === 'fleet.search') {
+        return {
+          query: String(input.query),
+          board: input.board ? String(input.board) : null,
+          tasks: [makeUiTask('agent-board-3', 'Matched Task')],
+          error: null
+        } satisfies SearchResultPayload
+      }
+      if (method === 'fleet.taskDetail') {
+        return {
+          taskId: String(input.taskId),
+          detail: null,
+          error: null
+        } satisfies TaskDetailPayload
+      }
+      return {}
+    })
+
+    try {
+      await flushMicrotasks()
+
+      // 1. Topbar quick search (both plain Enter search and Cmd+Enter task-ID jump)
+      const quickSearch = ui.doc.getElementById('af-global-search')
+      assert.ok(quickSearch, 'expected topbar quick search input')
+      quickSearch.value = 'agent-board-7'
+      quickSearch.dispatchEvent('input')
+
+      quickSearch.dispatchEvent('keydown', { key: 'Enter', isComposing: true })
+      quickSearch.dispatchEvent('keydown', { key: 'Enter', metaKey: true, isComposing: false, keyCode: 229 })
+      await flushMicrotasks()
+      assert.deepEqual(
+        ui.requests.filter((r) => r.method === 'fleet.search' || r.method === 'fleet.taskDetail'),
+        [],
+        'IME composing Enter in topbar quick search must not trigger search or task detail'
+      )
+
+      quickSearch.value = '中文查询'
+      quickSearch.dispatchEvent('input')
+      quickSearch.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+      await flushMicrotasks()
+      assert.deepEqual(
+        ui.requests.filter((r) => r.method === 'fleet.search').map((r) => r.input),
+        [{ query: '中文查询', board: undefined, includeIcebox: true }]
+      )
+
+      // 2. Global search page input (we are now on scope === 'search')
+      const searchPageInput = ui.doc.getElementById('af-search-page-input')
+      assert.ok(searchPageInput, 'expected global search page input')
+      searchPageInput.value = '第二次查询'
+      searchPageInput.dispatchEvent('input')
+
+      searchPageInput.dispatchEvent('keydown', { key: 'Enter', isComposing: true })
+      searchPageInput.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 229 })
+      await flushMicrotasks()
+      assert.equal(
+        ui.requests.filter((r) => r.method === 'fleet.search').length,
+        1,
+        'IME composing Enter on search page must not dispatch fleet.search'
+      )
+
+      searchPageInput.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+      await flushMicrotasks()
+      assert.equal(ui.requests.filter((r) => r.method === 'fleet.search').length, 2)
+      assert.deepEqual(
+        ui.requests.filter((r) => r.method === 'fleet.search').at(-1)?.input,
+        { query: '第二次查询', board: undefined, includeIcebox: true }
+      )
+
+      // 3. Board queue filter input (#af-queue-filter)
+      ui.emit('fleet.focusScope', { scope: 'agent-board', surface: 'dashboard' })
+      await flushMicrotasks()
+
+      const queueFilter = ui.doc.getElementById('af-queue-filter')
+      assert.ok(queueFilter, 'expected board queue filter input')
+      queueFilter.value = '筛选任务'
+      queueFilter.dispatchEvent('input', { isComposing: true })
+
+      queueFilter.dispatchEvent('keydown', { key: 'Enter', isComposing: true })
+      queueFilter.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 229 })
+      await flushMicrotasks()
+      assert.equal(
+        ui.requests.filter((r) => r.method === 'fleet.search').length,
+        2,
+        'IME composing Enter in board queue filter must not hijack view into global search'
+      )
+      assert.ok(ui.doc.getElementById('af-queue-filter'), 'view must remain on board queue zoom after composing Enter')
+
+      queueFilter.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+      await flushMicrotasks()
+      assert.equal(ui.requests.filter((r) => r.method === 'fleet.search').length, 3)
+      assert.deepEqual(
+        ui.requests.filter((r) => r.method === 'fleet.search').at(-1)?.input,
+        { query: '筛选任务', board: 'agent-board', includeIcebox: true }
+      )
+      assert.ok(ui.doc.getElementById('af-search-page-input'), 'non-composing Enter in board queue filter should navigate to search')
+    } finally {
+      ui.cleanup()
+    }
+  }
+
+  // Sidebar: Boards tab search input (#af-global-search)
+  {
+    const ui = mountUiHarness('sidebar', (method, input) => {
+      if (method === 'fleet.snapshot') return makeUiSnapshot()
+      if (method === 'fleet.search') {
+        return {
+          query: String(input.query),
+          board: null,
+          tasks: [makeUiTask('agent-board-4', 'Sidebar Match')],
+          error: null
+        } satisfies SearchResultPayload
+      }
+      return {}
+    })
+
+    try {
+      await flushMicrotasks()
+      const boardsTab = ui.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.includes('Boards'))
+      assert.ok(boardsTab, 'expected sidebar Boards tab')
+      boardsTab.click()
+      await flushMicrotasks()
+
+      const sbSearch = ui.doc.getElementById('af-global-search')
+      assert.ok(sbSearch, 'expected sidebar search input')
+      sbSearch.value = '侧边栏搜索'
+      sbSearch.dispatchEvent('input')
+
+      sbSearch.dispatchEvent('keydown', { key: 'Enter', isComposing: true })
+      sbSearch.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 229 })
+      await flushMicrotasks()
+      assert.deepEqual(
+        ui.requests.filter((r) => r.method === 'fleet.search'),
+        [],
+        'IME composing Enter in sidebar search must not dispatch fleet.search'
+      )
+
+      sbSearch.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+      await flushMicrotasks()
+      assert.deepEqual(
+        ui.requests.filter((r) => r.method === 'fleet.search').map((r) => r.input),
+        [{ query: '侧边栏搜索', board: undefined, includeIcebox: true }]
+      )
+    } finally {
+      ui.cleanup()
+    }
+  }
+})
