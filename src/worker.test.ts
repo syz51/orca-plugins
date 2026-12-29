@@ -1192,8 +1192,16 @@ class MockDocument {
     this.listeners.set(type, list)
   }
 
+  removeEventListener(type: string, fn: (ev: unknown) => void): void {
+    const list = this.listeners.get(type)
+    if (!list) return
+    const next = list.filter((entry) => entry !== fn)
+    if (next.length === 0) this.listeners.delete(type)
+    else this.listeners.set(type, next)
+  }
+
   dispatchEvent(type: string, ev: unknown = {}): void {
-    for (const fn of this.listeners.get(type) ?? []) {
+    for (const fn of [...(this.listeners.get(type) ?? [])]) {
       fn(ev)
     }
   }
@@ -1301,11 +1309,16 @@ function mountUiHarness(
     input: Record<string, unknown>,
     options?: { timeoutMs?: number }
   ) => Promise<unknown> | unknown,
-  options: { storage?: Record<string, unknown> } = {}
+  options: {
+    storage?: Record<string, unknown>
+    storageGet?: (key: string) => Promise<unknown> | unknown
+    documentGet?: () => Promise<{ content: { kind: 'text'; text: string } }>
+  } = {}
 ) {
   const doc = new MockDocument()
   const pluginListeners = new Map<string, ((payload: unknown) => void)[]>()
   const orcaListeners = new Map<string, ((payload: unknown) => void)[]>()
+  const disposedSubs: string[] = []
   const requests: {
     method: string
     input: Record<string, unknown>
@@ -1334,16 +1347,37 @@ function mountUiHarness(
         const list = pluginListeners.get(event) ?? []
         list.push(fn)
         pluginListeners.set(event, list)
+        return {
+          dispose: () => {
+            disposedSubs.push(event)
+            const cur = pluginListeners.get(event)
+            if (!cur) return
+            const next = cur.filter((entry) => entry !== fn)
+            if (next.length === 0) pluginListeners.delete(event)
+            else pluginListeners.set(event, next)
+          }
+        }
       }
     },
     on: (event: string, fn: (payload: unknown) => void) => {
       const list = orcaListeners.get(event) ?? []
       list.push(fn)
       orcaListeners.set(event, list)
+      return {
+        dispose: () => {
+          disposedSubs.push(event)
+          const cur = orcaListeners.get(event)
+          if (!cur) return
+          const next = cur.filter((entry) => entry !== fn)
+          if (next.length === 0) orcaListeners.delete(event)
+          else orcaListeners.set(event, next)
+        }
+      }
     },
     storage: {
       get: async (key: string) => {
         storageReads.push(key)
+        if (options.storageGet) return options.storageGet(key)
         return storage[key]
       },
       delete: async (key: string) => {
@@ -1353,7 +1387,12 @@ function mountUiHarness(
     },
     document:
       surface === 'dashboard'
-        ? { get: async () => ({ content: { kind: 'text', text: '' } }) }
+        ? {
+            get: async () =>
+              options.documentGet
+                ? options.documentGet()
+                : { content: { kind: 'text', text: '' } }
+          }
         : undefined
   }
 
@@ -1364,13 +1403,17 @@ function mountUiHarness(
     requests,
     storageReads,
     storageDeletes,
+    pluginListeners,
+    orcaListeners,
+    disposedSubs,
+    dispose: disposeApp,
     emit(event: string, payload: unknown): void {
-      for (const fn of pluginListeners.get(event) ?? []) {
+      for (const fn of [...(pluginListeners.get(event) ?? [])]) {
         fn(payload)
       }
     },
     emitOrca(event: string, payload?: unknown): void {
-      for (const fn of orcaListeners.get(event) ?? []) {
+      for (const fn of [...(orcaListeners.get(event) ?? [])]) {
         fn(payload)
       }
     },
@@ -8759,5 +8802,334 @@ test('toastTimer, cancelConfirmTimer, and theme events defer re-renders while ty
     ui.cleanup()
     globalThis.setTimeout = origSetTimeout
     globalThis.clearTimeout = origClearTimeout
+  }
+})
+
+test('bootFleetApp dispose() removes document listeners, disposes Orca subscriptions, and silences post-dispose callbacks', async () => {
+  const ui = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot') return makeUiSnapshot({ updatedAt: 1000 })
+    if (method === 'fleet.toggleDashboard') return { ok: true, message: 'toggled' } satisfies ActionResult
+    if (method === 'fleet.boardDetail') {
+      return {
+        board: 'agent-board',
+        tasks: [],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const docTypes = ['visibilitychange', 'keydown', 'focusout', 'dragend'] as const
+    const savedDocHandlers = new Map<string, (ev: unknown) => void>()
+    for (const type of docTypes) {
+      const list = ui.doc.listeners.get(type) ?? []
+      assert.equal(list.length, 1, `expected 1 document ${type} listener before dispose`)
+      savedDocHandlers.set(type, list[0])
+    }
+
+    const savedUpdated = (ui.pluginListeners.get('fleet.updated') ?? [])[0]
+    const savedFocusScope = (ui.pluginListeners.get('fleet.focusScope') ?? [])[0]
+    const savedTheme = (ui.orcaListeners.get('theme') ?? [])[0]
+    assert.ok(savedUpdated, 'expected fleet.updated listener before dispose')
+    assert.ok(savedFocusScope, 'expected fleet.focusScope listener before dispose')
+    assert.ok(savedTheme, 'expected theme listener before dispose')
+
+    let renderCount = 0
+    const origReplaceChildren = ui.doc.root.replaceChildren.bind(ui.doc.root)
+    ui.doc.root.replaceChildren = (...nodes: MockNode[]) => {
+      renderCount += 1
+      origReplaceChildren(...nodes)
+    }
+
+    // Sanity check: theme event triggers a render before dispose
+    ui.emitOrca('theme', { colorScheme: 'light' })
+    assert.equal(renderCount, 1)
+
+    // Dispose (twice to verify idempotency)
+    ui.dispose()
+    ui.dispose()
+
+    for (const type of docTypes) {
+      assert.equal(
+        ui.doc.listeners.get(type)?.length ?? 0,
+        0,
+        `expected document ${type} listener to be removed on dispose`
+      )
+    }
+    assert.deepEqual(ui.disposedSubs, ['fleet.updated', 'fleet.focusScope', 'theme'])
+    assert.equal(ui.pluginListeners.get('fleet.updated')?.length ?? 0, 0)
+    assert.equal(ui.pluginListeners.get('fleet.focusScope')?.length ?? 0, 0)
+    assert.equal(ui.orcaListeners.get('theme')?.length ?? 0, 0)
+
+    const rendersAfterDispose = renderCount
+    const requestsAfterDispose = ui.requests.length
+    const storageDeletesAfterDispose = ui.storageDeletes.length
+    const snapshotTextAfterDispose = ui.doc.root.textContent
+
+    // Dispatch on document after dispose -> no-op
+    let prevented = false
+    const ctrlSpaceEv = {
+      isComposing: false,
+      repeat: false,
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      code: 'Space',
+      key: ' ',
+      preventDefault: () => {
+        prevented = true
+      }
+    }
+    ui.doc.dispatchEvent('keydown', ctrlSpaceEv)
+    assert.equal(prevented, false)
+
+    // Directly invoke every previously registered handler to verify disposed guards even if emitter leaks
+    savedDocHandlers.get('keydown')!(ctrlSpaceEv)
+    assert.equal(prevented, false, 'post-dispose keydown handler must not preventDefault or request toggleDashboard')
+
+    ui.doc.hidden = false
+    savedDocHandlers.get('visibilitychange')!({})
+    savedDocHandlers.get('focusout')!({})
+    savedDocHandlers.get('dragend')!({})
+
+    savedUpdated(
+      makeUiSnapshot({
+        updatedAt: 2000,
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          runs: [
+            {
+              ...makeUiSnapshot().snapshot.runs[0],
+              title: 'work agent-board-999 Should never render after dispose'
+            }
+          ]
+        }
+      })
+    )
+    savedFocusScope({ scope: 'agent-board', surface: 'dashboard' })
+    savedTheme({ colorScheme: 'dark' })
+
+    await new Promise((r) => setTimeout(r, 70))
+    await flushMicrotasks()
+
+    assert.equal(renderCount, rendersAfterDispose, 'must not render after dispose')
+    assert.equal(ui.requests.length, requestsAfterDispose, 'must not issue plugin requests after dispose')
+    assert.equal(
+      ui.storageDeletes.length,
+      storageDeletesAfterDispose,
+      'must not delete requestedScope after dispose'
+    )
+    assert.equal(ui.doc.root.textContent, snapshotTextAfterDispose)
+    assert.ok(!ui.doc.root.textContent.includes('Should never render after dispose'))
+  } finally {
+    ui.cleanup()
+  }
+})
+
+test('bootFleetApp dispose() cancels pending focusout deferred-render timer', async () => {
+  const ui = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot') return makeUiSnapshot({ updatedAt: 1000 })
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const searchInput = ui.doc.getElementById('af-global-search')
+    assert.ok(searchInput, 'expected global search input')
+    searchInput.focus()
+    assert.equal(ui.doc.activeElement, searchInput)
+
+    // Incoming update while typing is deferred into state.pendingData
+    ui.emit(
+      'fleet.updated',
+      makeUiSnapshot({
+        updatedAt: 2000,
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          runs: [
+            {
+              ...makeUiSnapshot().snapshot.runs[0],
+              title: 'work agent-board-2 Deferred update cancelled by dispose'
+            }
+          ]
+        }
+      })
+    )
+    assert.ok(!ui.doc.root.textContent.includes('Deferred update cancelled by dispose'))
+
+    let rendersAfterFocusOut = 0
+    const origReplaceChildren = ui.doc.root.replaceChildren.bind(ui.doc.root)
+    ui.doc.root.replaceChildren = (...nodes: MockNode[]) => {
+      rendersAfterFocusOut += 1
+      origReplaceChildren(...nodes)
+    }
+
+    // Blur and trigger focusout to arm the 50ms flush timer, then dispose immediately
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('focusout')
+    ui.dispose()
+
+    await new Promise((r) => setTimeout(r, 80))
+    await flushMicrotasks()
+
+    assert.equal(rendersAfterFocusOut, 0, 'cancelled focusout timer must not flush a post-dispose render')
+    assert.ok(!ui.doc.root.textContent.includes('Deferred update cancelled by dispose'))
+  } finally {
+    ui.cleanup()
+  }
+})
+
+test('bootFleetApp async boot continuations no-op when disposed before document, storage, or snapshot resolves', async () => {
+  // 1. Disposed while orca.document.get() is in flight
+  {
+    let resolveDoc!: (v: { content: { kind: 'text'; text: string } }) => void
+    const ui = mountUiHarness(
+      'dashboard',
+      (method) => {
+        if (method === 'fleet.snapshot') return makeUiSnapshot({ updatedAt: 1000 })
+        return {}
+      },
+      {
+        documentGet: () =>
+          new Promise((resolve) => {
+            resolveDoc = resolve
+          })
+      }
+    )
+    try {
+      ui.dispose()
+      resolveDoc({ content: { kind: 'text', text: '{"scope":"runs"}' } })
+      await flushMicrotasks()
+
+      assert.deepEqual(ui.storageReads, [], 'must not read storage after dispose during document.get()')
+      assert.deepEqual(ui.requests, [], 'must not request snapshot after dispose during document.get()')
+      assert.equal(ui.doc.root.children.length, 0, 'must not render after dispose during document.get()')
+    } finally {
+      ui.cleanup()
+    }
+  }
+
+  // 2. Disposed while orca.storage.get('requestedScope') is in flight
+  {
+    let resolveStorage!: (v: unknown) => void
+    const ui = mountUiHarness(
+      'dashboard',
+      (method) => {
+        if (method === 'fleet.snapshot') return makeUiSnapshot({ updatedAt: 1000 })
+        return {}
+      },
+      {
+        storageGet: () =>
+          new Promise((resolve) => {
+            resolveStorage = resolve
+          })
+      }
+    )
+    try {
+      await flushMicrotasks()
+      assert.deepEqual(ui.storageReads, ['requestedScope'])
+
+      ui.dispose()
+      resolveStorage('agent-board')
+      await flushMicrotasks()
+
+      assert.deepEqual(
+        ui.storageDeletes,
+        [],
+        'must not delete requestedScope after dispose during storage.get()'
+      )
+      assert.deepEqual(ui.requests, [], 'must not request snapshot after dispose during storage.get()')
+      assert.equal(ui.doc.root.children.length, 0, 'must not render after dispose during storage.get()')
+    } finally {
+      ui.cleanup()
+    }
+  }
+
+  // 3. Disposed while fleet.snapshot is in flight (resolves late)
+  {
+    let resolveSnapshot!: (v: FleetStatePayload) => void
+    const ui = mountUiHarness(
+      'dashboard',
+      (method) => {
+        if (method === 'fleet.snapshot') {
+          return new Promise<FleetStatePayload>((resolve) => {
+            resolveSnapshot = resolve
+          })
+        }
+        return {}
+      },
+      { storage: { requestedScope: 'runs' } }
+    )
+    try {
+      await flushMicrotasks()
+      assert.deepEqual(
+        ui.requests.map((r) => r.method),
+        ['fleet.snapshot']
+      )
+
+      let postDisposeRenders = 0
+      const origReplaceChildren = ui.doc.root.replaceChildren.bind(ui.doc.root)
+      ui.doc.root.replaceChildren = (...nodes: MockNode[]) => {
+        postDisposeRenders += 1
+        origReplaceChildren(...nodes)
+      }
+
+      ui.dispose()
+      resolveSnapshot(makeUiSnapshot({ updatedAt: 2000 }))
+      await flushMicrotasks()
+
+      assert.equal(postDisposeRenders, 0, 'late fleet.snapshot resolution must not render after dispose')
+      assert.deepEqual(
+        ui.requests.map((r) => r.method),
+        ['fleet.snapshot'],
+        'late fleet.snapshot resolution must not trigger loadRuns() or loadBoardDetail()'
+      )
+    } finally {
+      ui.cleanup()
+    }
+  }
+
+  // 4. Disposed while fleet.snapshot is in flight (rejects late)
+  {
+    let rejectSnapshot!: (err: Error) => void
+    const ui = mountUiHarness('sidebar', (method) => {
+      if (method === 'fleet.snapshot') {
+        return new Promise<FleetStatePayload>((_resolve, reject) => {
+          rejectSnapshot = reject
+        })
+      }
+      return {}
+    })
+    try {
+      await flushMicrotasks()
+      assert.deepEqual(
+        ui.requests.map((r) => r.method),
+        ['fleet.snapshot']
+      )
+
+      let postDisposeRenders = 0
+      const origReplaceChildren = ui.doc.root.replaceChildren.bind(ui.doc.root)
+      ui.doc.root.replaceChildren = (...nodes: MockNode[]) => {
+        postDisposeRenders += 1
+        origReplaceChildren(...nodes)
+      }
+
+      ui.dispose()
+      rejectSnapshot(new Error('late boot snapshot error'))
+      await flushMicrotasks()
+
+      assert.equal(postDisposeRenders, 0, 'late fleet.snapshot rejection must not render error toast after dispose')
+      assert.ok(!ui.doc.root.textContent.includes('late boot snapshot error'))
+    } finally {
+      ui.cleanup()
+    }
   }
 })

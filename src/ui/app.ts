@@ -312,6 +312,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   let toastTimer: ReturnType<typeof setTimeout> | null = null
   let cancelConfirmTimer: ReturnType<typeof setTimeout> | null = null
   let clockTimer: ReturnType<typeof setInterval> | null = null
+  let focusoutTimer: ReturnType<typeof setTimeout> | null = null
   let disposed = false
   let searchSeq = 0
   let pendingRender = false
@@ -370,7 +371,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   }
 
   function flushDeferredRender(): void {
-    if (isDeferringRender()) return
+    if (disposed || isDeferringRender()) return
     if (state.pendingData) {
       const next = state.pendingData
       state.pendingData = null
@@ -424,7 +425,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       const res = (await orca.plugin.request('fleet.setBoardOrder', {
         order: nextOrder
       })) as ActionResult
-      if (seq !== boardOrderSaveSeq) return
+      if (disposed || seq !== boardOrderSaveSeq) return
       boardOrderAckedSeq = seq
       if (!res.ok) {
         state.boardOrder = [...confirmedBoardOrder]
@@ -439,7 +440,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         showToast('ok', res.message || 'Reset board order to default')
       }
     } catch (err) {
-      if (seq !== boardOrderSaveSeq) return
+      if (disposed || seq !== boardOrderSaveSeq) return
       boardOrderAckedSeq = seq
       state.boardOrder = [...confirmedBoardOrder]
       showToast('err', err instanceof Error ? err.message : String(err))
@@ -559,7 +560,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   }
 
   function tickLiveTimes(): void {
-    if (document.hidden) return
+    if (disposed || document.hidden) return
     const nowMs = Date.now()
     document.querySelectorAll<HTMLElement>('[data-live-iso]').forEach((node) => {
       const iso = node.getAttribute('data-live-iso')
@@ -574,7 +575,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   }
 
   function startClock(): void {
-    if (clockTimer || document.hidden) return
+    if (disposed || clockTimer || document.hidden) return
     tickLiveTimes()
     clockTimer = setInterval(tickLiveTimes, 1000)
   }
@@ -586,12 +587,14 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     }
   }
 
-  document.addEventListener('visibilitychange', () => {
+  const onDocumentVisibilityChange = (): void => {
+    if (disposed) return
     if (document.hidden) stopClock()
     else startClock()
-  })
+  }
 
-  document.addEventListener('keydown', (ev) => {
+  const onDocumentKeyDown = (ev: KeyboardEvent): void => {
+    if (disposed) return
     if (
       !ev.isComposing &&
       !ev.repeat &&
@@ -604,9 +607,11 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       ev.preventDefault()
       void (orca.plugin.request('fleet.toggleDashboard', {}) as Promise<ActionResult>)
         .then((res) => {
+          if (disposed) return
           if (res && !res.ok && res.message) showToast('err', res.message)
         })
         .catch((err) => {
+          if (disposed) return
           showToast('err', err instanceof Error ? err.message : String(err))
         })
       return
@@ -633,17 +638,27 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         input.select()
       }
     }
-  })
+  }
 
-  document.addEventListener('focusout', () => {
-    setTimeout(() => {
+  const onDocumentFocusOut = (): void => {
+    if (disposed) return
+    if (focusoutTimer) clearTimeout(focusoutTimer)
+    focusoutTimer = setTimeout(() => {
+      focusoutTimer = null
+      if (disposed) return
       flushDeferredRender()
     }, 50)
-  })
+  }
 
-  document.addEventListener('dragend', () => {
+  const onDocumentDragEnd = (): void => {
+    if (disposed) return
     if (activeDrag) endBoardDrag()
-  })
+  }
+
+  document.addEventListener('visibilitychange', onDocumentVisibilityChange)
+  document.addEventListener('keydown', onDocumentKeyDown)
+  document.addEventListener('focusout', onDocumentFocusOut)
+  document.addEventListener('dragend', onDocumentDragEnd)
 
   function dismissToast(): void {
     if (toastTimer) {
@@ -656,6 +671,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   }
 
   function showToast(kind: 'ok' | 'err', text: string): void {
+    if (disposed) return
     state.toast = { kind, text }
     if (toastTimer) clearTimeout(toastTimer)
     toastTimer = setTimeout(() => {
@@ -720,11 +736,12 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   }
 
   async function runAction(key: string, fn: () => Promise<ActionResult>): Promise<void> {
-    if (state.busyAction) return
+    if (disposed || state.busyAction) return
     state.busyAction = key
     render()
     try {
       const res = await fn()
+      if (disposed) return
       showToast(res.ok ? 'ok' : 'err', res.message)
       if (res.ok && !STATIC_SCOPES.has(state.scope)) {
         void loadBoardDetail(state.scope, {
@@ -745,6 +762,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         })
       }
     } catch (err) {
+      if (disposed) return
       showToast('err', err instanceof Error ? err.message : String(err))
     } finally {
       state.busyAction = null
@@ -978,6 +996,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   }
 
   async function refreshCurrentView(): Promise<void> {
+    if (disposed) return
     manualRefreshCount += 1
     if (manualRefreshCount === 1) {
       manualRefreshSawUpdated = false
@@ -986,6 +1005,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     const snapshotPromise = (async () => {
       try {
         const res = (await orca.plugin.request('fleet.refresh', {})) as FleetStatePayload | undefined
+        if (disposed) return
         if (res && typeof res === 'object' && 'snapshot' in res) {
           if (!manualRefreshSawUpdated && typeof res.updatedAt === 'number' && res.updatedAt > 0) {
             lastManualRefreshUpdatedAt = res.updatedAt
@@ -997,6 +1017,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
           }
         }
       } catch (err) {
+        if (disposed) return
         showToast('err', err instanceof Error ? err.message : String(err))
       } finally {
         manualRefreshCount = Math.max(0, manualRefreshCount - 1)
@@ -1122,6 +1143,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   }
 
   function selectScope(nextScope: string): void {
+    if (disposed) return
     state.scope = nextScope
     state.queueFilter = ''
     state.queuePriority = ''
@@ -4402,6 +4424,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   }
 
   function render(): void {
+    if (disposed) return
     if (activeDrag) {
       endBoardDrag(false)
     }
@@ -4448,6 +4471,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     payload: FleetStatePayload,
     opts: { refreshActiveDetail?: boolean } = {}
   ): void {
+    if (disposed) return
     state.data = payload
     confirmedBoardOrder = Array.isArray(payload.boardOrder) ? [...payload.boardOrder] : []
     if (boardOrderSaveSeq === boardOrderAckedSeq) {
@@ -4477,7 +4501,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     }
   }
 
-  orca.plugin.on('fleet.updated', (payload) => {
+  const fleetUpdatedSub = orca.plugin.on('fleet.updated', (payload) => {
+    if (disposed) return
     const incoming = payload as FleetStatePayload
     if (isDeferringRender()) {
       state.pendingData = incoming
@@ -4494,7 +4519,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     applyIncomingData(incoming, { refreshActiveDetail: !fromManualRefresh })
   })
 
-  orca.plugin.on('fleet.focusScope', (payload) => {
+  const fleetFocusScopeSub = orca.plugin.on('fleet.focusScope', (payload) => {
+    if (disposed) return
     const msg = payload as { scope?: string; surface?: 'dashboard' | 'sidebar' | 'all' } | undefined
     const target = msg?.surface
     if (target && target !== 'all' && target !== surface) return
@@ -4507,7 +4533,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     }
   })
 
-  orca.on('theme', () => {
+  const themeSub = orca.on('theme', () => {
+    if (disposed) return
     if (isDeferringRender()) {
       pendingRender = true
       return
@@ -4521,6 +4548,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     if (surface === 'dashboard' && orca.document) {
       try {
         const doc = await orca.document.get()
+        if (disposed) return
         if (doc.content.kind === 'text' && doc.content.text.trim()) {
           const parsed = JSON.parse(doc.content.text) as { scope?: string }
           if (typeof parsed.scope === 'string' && parsed.scope) {
@@ -4530,22 +4558,28 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       } catch {
         // Ignore empty or non-JSON .fleet files
       }
+      if (disposed) return
     }
     if (surface === 'dashboard') {
       try {
         const requested = await orca.storage.get('requestedScope')
+        if (disposed) return
         if (typeof requested === 'string' && requested) {
           state.scope = requested
           await orca.storage.delete('requestedScope')
+          if (disposed) return
         }
       } catch {
         // Ignore storage read errors
       }
+      if (disposed) return
     }
 
+    if (disposed) return
     render()
     try {
       const initial = (await orca.plugin.request('fleet.snapshot', {})) as FleetStatePayload
+      if (disposed) return
       applyIncomingData(initial)
       if (state.scope === 'runs') {
         void loadRuns()
@@ -4553,11 +4587,13 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         void loadBoardDetail(state.scope)
       }
     } catch (err) {
+      if (disposed) return
       showToast('err', err instanceof Error ? err.message : String(err))
     }
   })()
 
   return () => {
+    if (disposed) return
     disposed = true
     stopClock()
     if (toastTimer) {
@@ -4568,5 +4604,19 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       clearTimeout(cancelConfirmTimer)
       cancelConfirmTimer = null
     }
+    if (focusoutTimer) {
+      clearTimeout(focusoutTimer)
+      focusoutTimer = null
+    }
+    clearDropIndicator()
+    activeDrag = null
+    pendingRender = false
+    document.removeEventListener('visibilitychange', onDocumentVisibilityChange)
+    document.removeEventListener('keydown', onDocumentKeyDown)
+    document.removeEventListener('focusout', onDocumentFocusOut)
+    document.removeEventListener('dragend', onDocumentDragEnd)
+    fleetUpdatedSub?.dispose?.()
+    fleetFocusScopeSub?.dispose?.()
+    themeSub?.dispose?.()
   }
 }
