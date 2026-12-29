@@ -6797,3 +6797,427 @@ test('worker read RPC handlers await initPromise before reading settings.boardBi
     rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('fleet.togglePause awaits initPromise, strips AGENT_SESSION_ENV_VARS, and passes board after --', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-toggle-pause-'))
+  const sessionEnvKeys = [
+    'T3CODE_THREAD_ID',
+    'ORCA_AGENT_SESSION_ID',
+    'BOARD_AGENT',
+    'BOARD_PARENT_AGENT',
+    'CLAUDE_CODE_SESSION_ID',
+    'OPENCODE_SESSION_ID',
+    'ANTIGRAVITY_CONVERSATION_ID',
+    'ACP_SESSION_ID',
+    'PI_SESSION_ID',
+    'HERDER_SESSION_ID'
+  ] as const
+  const envBackup: Record<string, string | undefined> = {}
+  for (const key of sessionEnvKeys) {
+    envBackup[key] = process.env[key]
+    process.env[key] = `leaked-${key.toLowerCase()}`
+  }
+
+  try {
+    let resolveSettings!: (v: Record<string, unknown>) => void
+    const settingsReady = new Promise<Record<string, unknown>>((resolve) => {
+      resolveSettings = resolve
+    })
+
+    const customBin = '/opt/custom/bin/board'
+    const calls: { bin: string; args: string[]; env: NodeJS.ProcessEnv }[] = []
+    const runner: CliRunner = async (bin, args, options) => {
+      calls.push({ bin, args, env: options.env })
+      if (args[0] === 'pause') {
+        return { stdout: JSON.stringify([{ slug: args[args.length - 1], status: 'paused' }]), stderr: '' }
+      }
+      if (args[0] === 'resume') {
+        return { stdout: JSON.stringify([{ slug: args[args.length - 1], status: 'active' }]), stderr: '' }
+      }
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    const handlers = new Map<
+      string,
+      (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+    >()
+    const fakeOrca = {
+      settings: {
+        get: () => settingsReady,
+        onDidChange: () => () => undefined
+      },
+      storage: {
+        get: async () => null,
+        set: async () => undefined,
+        delete: async () => undefined
+      },
+      host: {
+        call: async () => ({ workspaces: [], truncated: false })
+      },
+      panels: {
+        handle: (
+          name: string,
+          fn: (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+        ) => {
+          handlers.set(name, fn)
+        },
+        post: () => undefined
+      },
+      commands: { register: () => undefined },
+      events: { on: () => undefined },
+      log: () => undefined
+    }
+    createWorker({ runner, home: tmp, disableTimer: true })(fakeOrca as never)
+
+    try {
+      const pendingPause = handlers.get('fleet.togglePause')!(
+        { board: '-dash-board', pause: true },
+        {}
+      ) as Promise<ActionResult>
+
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(calls.length, 0, 'fleet.togglePause must wait for initPromise before invoking CLI')
+
+      resolveSettings({
+        boardBin: customBin,
+        pollIntervalSec: 15,
+        autoFollowWorkspace: false,
+        notifyOnNewAsk: false,
+        boardWebUrl: '',
+        boardUserHome: join(tmp, 'missing-user-home')
+      })
+
+      const pauseRes = await pendingPause
+      assert.equal(pauseRes.ok, true)
+      assert.equal(pauseRes.message, 'Paused -dash-board')
+
+      const pauseCall = calls.find((c) => c.args[0] === 'pause')
+      assert.ok(pauseCall, 'expected pause CLI call')
+      assert.equal(pauseCall.bin, customBin)
+      assert.deepEqual(pauseCall.args, ['pause', '--json', '--', '-dash-board'])
+      for (const key of sessionEnvKeys) {
+        assert.equal(pauseCall.env[key], undefined, `expected ${key} to be stripped from pause env`)
+      }
+
+      calls.length = 0
+      const resumeRes = (await handlers.get('fleet.togglePause')!(
+        { board: 'orca-plugins', pause: false },
+        {}
+      )) as ActionResult
+      assert.equal(resumeRes.ok, true)
+      assert.equal(resumeRes.message, 'Resumed orca-plugins')
+
+      const resumeCall = calls.find((c) => c.args[0] === 'resume')
+      assert.ok(resumeCall, 'expected resume CLI call')
+      assert.equal(resumeCall.bin, customBin)
+      assert.deepEqual(resumeCall.args, ['resume', '--json', '--', 'orca-plugins'])
+      for (const key of sessionEnvKeys) {
+        assert.equal(resumeCall.env[key], undefined, `expected ${key} to be stripped from resume env`)
+      }
+    } finally {
+      deactivate()
+    }
+  } finally {
+    for (const key of sessionEnvKeys) {
+      if (envBackup[key] === undefined) delete process.env[key]
+      else process.env[key] = envBackup[key]
+    }
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('fleet.answerAsk respects authGeneration and skips detectedApproverHomes when settings change mid-flight', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-answer-authgen-'))
+  try {
+    const disguisedApproverHome = join(tmp, '.config', 'board-user')
+    mkdirSync(disguisedApproverHome, { recursive: true })
+    writeFileSync(
+      join(disguisedApproverHome, 'config.toml'),
+      'server = "https://board.example.test"\n',
+      'utf8'
+    )
+    writeFileSync(join(disguisedApproverHome, 'token'), 'disguised-token\n', 'utf8')
+
+    const calls: { args: string[]; boardHome?: string; boardUserHome?: string }[] = []
+    let releaseFirstAnswer: () => void = () => {
+      throw new Error('releaseFirstAnswer was not initialized')
+    }
+    let firstAnswerStarted!: () => void
+    const firstAnswerStartedPromise = new Promise<void>((resolve) => {
+      firstAnswerStarted = resolve
+    })
+    let userAnswerAttempt = 0
+
+    const runner: CliRunner = async (_bin, args, options) => {
+      calls.push({
+        args,
+        boardHome: options.env.BOARD_HOME,
+        boardUserHome: options.env.BOARD_USER_HOME
+      })
+      if (args[0] === 'answer' && options.env.BOARD_HOME === disguisedApproverHome) {
+        userAnswerAttempt += 1
+        if (userAnswerAttempt === 1) {
+          firstAnswerStarted()
+          await new Promise<void>((resolve) => {
+            releaseFirstAnswer = resolve
+          })
+          throw new Error(
+            'board: forbidden: approver tokens may only call approved-change endpoints'
+          )
+        }
+        if (userAnswerAttempt === 2) {
+          return { stdout: JSON.stringify({ id: 274, status: 'answered' }), stderr: '' }
+        }
+        throw new Error('board: forbidden: approver tokens may only call approved-change endpoints')
+      }
+      if (args[0] === 'approved') {
+        return {
+          stdout: JSON.stringify({ id: 274, status: 'answered', answered_via: 'cli' }),
+          stderr: ''
+        }
+      }
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    let onSettingsChange: (() => void) | null = null
+    const triggerSettingsChange = (): void => {
+      assert.ok(onSettingsChange, 'expected worker to register settings.onDidChange')
+      onSettingsChange()
+    }
+    const handlers = new Map<
+      string,
+      (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+    >()
+    const fakeOrca = {
+      settings: {
+        get: async () => ({
+          boardBin: '/usr/local/bin/board',
+          boardUserHome: disguisedApproverHome,
+          boardWebUrl: 'https://board.example.test'
+        }),
+        onDidChange: (cb: () => void) => {
+          onSettingsChange = cb
+          return () => undefined
+        }
+      },
+      storage: {
+        get: async () => null,
+        set: async () => undefined,
+        delete: async () => undefined
+      },
+      host: {
+        call: async () => ({ workspaces: [], truncated: false })
+      },
+      panels: {
+        handle: (
+          name: string,
+          fn: (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+        ) => {
+          handlers.set(name, fn)
+        },
+        post: () => undefined
+      },
+      commands: { register: () => undefined },
+      events: { on: () => undefined },
+      log: () => undefined
+    }
+    createWorker({ runner, home: tmp, disableTimer: true })(fakeOrca as never)
+
+    try {
+      // 1. Mid-flight settings change increments authGeneration; stale approver-only error must NOT poison cache
+      const inFlight = handlers.get('fleet.answerAsk')!(
+        { askId: 274, answer: 'Acknowledge' },
+        {}
+      ) as Promise<ActionResult>
+      await firstAnswerStartedPromise
+      triggerSettingsChange()
+      releaseFirstAnswer()
+      const staleRes = await inFlight
+      assert.equal(staleRes.ok, true)
+
+      // 2. Next call in the new generation must still attempt --user answer with BOARD_HOME first
+      calls.length = 0
+      const nextGenRes = (await handlers.get('fleet.answerAsk')!(
+        { askId: 274, answer: 'Second answer' },
+        {}
+      )) as ActionResult
+      assert.equal(nextGenRes.ok, true)
+      const answerCalls = calls.filter((c) => c.args[0] === 'answer')
+      const approvedCalls = calls.filter((c) => c.args[0] === 'approved')
+      assert.equal(answerCalls.length, 1)
+      assert.equal(answerCalls[0].boardHome, disguisedApproverHome)
+      assert.equal(approvedCalls.length, 0)
+
+      // 3. Positive control: without settings change, an approver-only error DOES cache detectedApproverHomes
+      calls.length = 0
+      const sameGenRes = (await handlers.get('fleet.answerAsk')!(
+        { askId: 274, answer: 'Third answer' },
+        {}
+      )) as ActionResult
+      assert.equal(sameGenRes.ok, true)
+      assert.equal(calls.filter((c) => c.args[0] === 'answer').length, 1)
+      assert.equal(calls.filter((c) => c.args[0] === 'approved').length, 1)
+
+      calls.length = 0
+      const cachedApproverRes = (await handlers.get('fleet.answerAsk')!(
+        { askId: 274, answer: 'Fourth answer' },
+        {}
+      )) as ActionResult
+      assert.equal(cachedApproverRes.ok, true)
+      assert.equal(calls.filter((c) => c.args[0] === 'answer').length, 0)
+      assert.equal(calls.filter((c) => c.args[0] === 'approved').length, 1)
+    } finally {
+      deactivate()
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('agent-fleet.refresh command and workspace.changed event await initPromise before using settings', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-startup-init-'))
+  try {
+    let resolveSettings!: (v: Record<string, unknown>) => void
+    const settingsReady = new Promise<Record<string, unknown>>((resolve) => {
+      resolveSettings = resolve
+    })
+
+    const customBin = '/opt/custom/bin/board'
+    const seenBins: { cmd: string; bin: string }[] = []
+    const hostCalls: string[] = []
+    const posted: { event: string; payload: unknown }[] = []
+
+    const runner: CliRunner = async (bin, args) => {
+      seenBins.push({ cmd: args[0], bin })
+      if (args[0] === 'boards') {
+        return {
+          stdout: JSON.stringify([
+            {
+              slug: 'dotfiles',
+              title: 'dotfiles',
+              status: 'active',
+              autopilot: true,
+              parallel_tasks: 1,
+              open_asks: 0,
+              repos: ['github.com/syz51/dotfiles'],
+              counts: { open: 0, doing: 0, review: 0, blocked: 0, done: 1, ready: 0, ready_auto: 0 }
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    const commands = new Map<string, () => Promise<unknown>>()
+    const events = new Map<string, () => Promise<unknown>>()
+    const fakeOrca = {
+      settings: {
+        get: () => settingsReady,
+        onDidChange: () => () => undefined
+      },
+      storage: {
+        get: async (key: string) => (key === 'boardOrder' ? ['dotfiles', 'agent-board'] : null),
+        set: async () => undefined,
+        delete: async () => undefined
+      },
+      host: {
+        call: async (method: string) => {
+          hostCalls.push(method)
+          if (method === 'workspace.readContext') {
+            return { workspaceId: 'ws-dotfiles', displayName: 'dotfiles' }
+          }
+          if (method === 'workspace.list') {
+            return {
+              workspaces: [
+                {
+                  id: 'ws-dotfiles',
+                  kind: 'folder',
+                  name: 'dotfiles',
+                  project: 'dotfiles',
+                  path: '/tmp/dotfiles',
+                  branch: 'main',
+                  hostId: 'local'
+                }
+              ],
+              truncated: false
+            }
+          }
+          return {}
+        }
+      },
+      panels: {
+        handle: () => undefined,
+        post: (event: string, payload: unknown) => {
+          posted.push({ event, payload })
+        }
+      },
+      commands: {
+        register: (name: string, fn: () => Promise<unknown>) => {
+          commands.set(name, fn)
+        }
+      },
+      events: {
+        on: (name: string, fn: () => Promise<unknown>) => {
+          events.set(name, fn)
+        }
+      },
+      log: () => undefined
+    }
+    createWorker({ runner, home: tmp, disableTimer: true })(fakeOrca as never)
+
+    try {
+      const refreshCmd = commands.get('agent-fleet.refresh')
+      const wsChanged = events.get('workspace.changed')
+      assert.ok(refreshCmd, 'expected agent-fleet.refresh command to be registered')
+      assert.ok(wsChanged, 'expected workspace.changed event listener to be registered')
+
+      // Trigger both while initPromise is still pending
+      const pendingRefresh = refreshCmd()
+      const pendingWsChanged = wsChanged()
+
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(seenBins.length, 0, 'agent-fleet.refresh must wait for initPromise before calling CLI')
+      assert.equal(hostCalls.length, 0, 'workspace.changed must wait for initPromise before syncing workspace')
+      assert.equal(posted.length, 0, 'workspace.changed must wait for initPromise before posting panel state')
+
+      resolveSettings({
+        boardBin: customBin,
+        pollIntervalSec: 15,
+        autoFollowWorkspace: true,
+        notifyOnNewAsk: false,
+        boardWebUrl: '',
+        boardUserHome: join(tmp, 'missing-user-home')
+      })
+
+      const [refreshMessage] = await Promise.all([pendingRefresh, pendingWsChanged])
+      assert.equal(refreshMessage, 'Agent Fleet refreshed')
+      assert.ok(seenBins.length > 0)
+      assert.ok(
+        seenBins.every((entry) => entry.bin === customBin),
+        `expected agent-fleet.refresh to use custom boardBin ${customBin}, saw: ${JSON.stringify(seenBins)}`
+      )
+      assert.ok(hostCalls.includes('workspace.readContext'))
+      assert.ok(hostCalls.includes('workspace.list'))
+
+      const updatedEvents = posted.filter((p) => p.event === 'fleet.updated')
+      assert.ok(updatedEvents.length >= 1, 'expected fleet.updated event after initPromise resolves')
+      for (const evt of updatedEvents) {
+        const payload = evt.payload as FleetStatePayload
+        assert.equal(
+          payload.autoFollowWorkspace,
+          true,
+          'workspace.changed must read loaded autoFollowWorkspace=true, not DEFAULT_SETTINGS'
+        )
+        assert.deepEqual(payload.boardOrder, ['dotfiles', 'agent-board'])
+      }
+    } finally {
+      deactivate()
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
