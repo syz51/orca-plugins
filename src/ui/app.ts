@@ -324,6 +324,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   const asksLoadSeq = new Map<AskFilterStatus, number>()
   let inFlightRunsLoad: Promise<void> | null = null
   let runsLoadSeq = 0
+  const taskDetailSeq = new Map<string, number>()
+  const runLogsSeq = new Map<string, number>()
   let boardOrderSaveSeq = 0
   let boardOrderAckedSeq = 0
   let confirmedBoardOrder: string[] = []
@@ -731,7 +733,10 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         })
       }
       if (res.ok && state.activeTaskId) {
-        void fetchTaskDetail(state.activeTaskId)
+        const cached = state.taskDetails[state.activeTaskId]
+        void fetchTaskDetail(state.activeTaskId, {
+          silent: Boolean(cached?.detail && !cached.error)
+        })
       }
       if (res.ok && isViewingNonOpenAsks()) {
         void loadAsks(state.asksFilter, {
@@ -1000,30 +1005,46 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     await Promise.all(detailPromise ? [snapshotPromise, detailPromise] : [snapshotPromise])
   }
 
-  async function fetchRunLogs(runId: string): Promise<void> {
-    state.loadingRunLogId = runId
-    render()
+  async function fetchRunLogs(runId: string, opts: { silent?: boolean } = {}): Promise<void> {
+    const seq = (runLogsSeq.get(runId) ?? 0) + 1
+    runLogsSeq.set(runId, seq)
+    const silent = Boolean(opts.silent)
+    if (!silent) {
+      state.loadingRunLogId = runId
+      render()
+    }
     try {
       const res = (await orca.plugin.request('fleet.runLogs', {
         runId,
         limit: 150
       })) as RunLogsPayload
-      state.runLogsCache[runId] = res
+      if (runLogsSeq.get(runId) !== seq) return
+      const prev = state.runLogsCache[runId]
+      if (!silent || !res.error || !prev || prev.error) {
+        state.runLogsCache[runId] = res
+      }
     } catch (err) {
-      state.runLogsCache[runId] = {
-        runId,
-        events: [],
-        error: err instanceof Error ? err.message : String(err)
+      if (runLogsSeq.get(runId) !== seq) return
+      const prev = state.runLogsCache[runId]
+      if (!silent || !prev || prev.error) {
+        state.runLogsCache[runId] = {
+          runId,
+          events: [],
+          error: err instanceof Error ? err.message : String(err)
+        }
       }
     } finally {
-      if (state.loadingRunLogId === runId) state.loadingRunLogId = null
-      render()
+      if (runLogsSeq.get(runId) === seq) {
+        if (state.loadingRunLogId === runId) state.loadingRunLogId = null
+        renderAfterFetch(silent)
+      }
     }
   }
 
   function openRunLogs(runId: string): void {
     state.activeRunLogId = runId
-    void fetchRunLogs(runId)
+    const cached = state.runLogsCache[runId]
+    void fetchRunLogs(runId, { silent: Boolean(cached && !cached.error) })
     render()
   }
 
@@ -1032,27 +1053,44 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     render()
   }
 
-  async function fetchTaskDetail(taskId: string): Promise<void> {
-    state.loadingTaskId = taskId
-    render()
+  async function fetchTaskDetail(taskId: string, opts: { silent?: boolean } = {}): Promise<void> {
+    const seq = (taskDetailSeq.get(taskId) ?? 0) + 1
+    taskDetailSeq.set(taskId, seq)
+    const silent = Boolean(opts.silent)
+    if (!silent) {
+      state.loadingTaskId = taskId
+      render()
+    }
     try {
       const [res, runsRes] = await Promise.all([
         orca.plugin.request('fleet.taskDetail', { taskId }) as Promise<TaskDetailPayload>,
         (orca.plugin.request('fleet.runs', { taskId, limit: 15 }) as Promise<RunsListPayload>).catch(
-          () => ({ runs: [], error: null })
+          () => ({ runs: [], error: 'runs request failed' })
         )
       ])
-      state.taskDetails[taskId] = res
-      state.taskRunsCache[taskId] = runsRes.runs
+      if (taskDetailSeq.get(taskId) !== seq) return
+      const prev = state.taskDetails[taskId]
+      if (!silent || (Boolean(res.detail) && !res.error) || !prev || !prev.detail || prev.error) {
+        state.taskDetails[taskId] = res
+      }
+      if (Array.isArray(runsRes?.runs) && !runsRes.error) {
+        state.taskRunsCache[taskId] = runsRes.runs
+      }
     } catch (err) {
-      state.taskDetails[taskId] = {
-        taskId,
-        detail: null,
-        error: err instanceof Error ? err.message : String(err)
+      if (taskDetailSeq.get(taskId) !== seq) return
+      const prev = state.taskDetails[taskId]
+      if (!silent || !prev || !prev.detail || prev.error) {
+        state.taskDetails[taskId] = {
+          taskId,
+          detail: null,
+          error: err instanceof Error ? err.message : String(err)
+        }
       }
     } finally {
-      if (state.loadingTaskId === taskId) state.loadingTaskId = null
-      render()
+      if (taskDetailSeq.get(taskId) === seq) {
+        if (state.loadingTaskId === taskId) state.loadingTaskId = null
+        renderAfterFetch(silent)
+      }
     }
   }
 
@@ -1061,7 +1099,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       state.taskHistory.push(state.activeTaskId)
     }
     state.activeTaskId = taskId
-    void fetchTaskDetail(taskId)
+    const cached = state.taskDetails[taskId]
+    void fetchTaskDetail(taskId, { silent: Boolean(cached?.detail && !cached.error) })
     render()
   }
 
@@ -2137,6 +2176,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     )
 
     const body = el('div', { className: 'detail-body' })
+    const toastInDrawer = renderToastBanner()
+    if (toastInDrawer) body.appendChild(toastInDrawer)
     if (run) {
       const role = humanRunRole(run.kind)
       body.appendChild(
@@ -3858,7 +3899,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     if (state.data?.error) {
       canvas.appendChild(el('div', { className: 'banner banner-err' }, state.data.error))
     }
-    if (!state.activeTaskId) {
+    if (!state.activeTaskId && !state.activeRunLogId) {
       const toastNode = renderToastBanner()
       if (toastNode) canvas.appendChild(toastNode)
     }
@@ -4153,7 +4194,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     if (state.data?.error) {
       body.appendChild(el('div', { className: 'banner banner-err' }, state.data.error))
     }
-    if (!state.activeTaskId) {
+    if (!state.activeTaskId && !state.activeRunLogId) {
       const toastNode = renderToastBanner()
       if (toastNode) body.appendChild(toastNode)
     }
