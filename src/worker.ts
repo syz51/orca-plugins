@@ -248,6 +248,33 @@ function waitMs(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+function createCallerAbortError(): Error {
+  const err = new Error('Request cancelled')
+  err.name = 'AbortError'
+  return err
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(createCallerAbortError())
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(createCallerAbortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      }
+    )
+  })
+}
+
 function sanitizeStoredBoardOrder(raw: unknown): string[] {
   if (!Array.isArray(raw)) return []
   const seen = new Set<string>()
@@ -381,6 +408,9 @@ export function createWorker(
     let secretsFallbackLoggedKey: string | null = null
     let pollTimer: ReturnType<typeof setInterval> | null = null
     let inFlight: Promise<FleetStatePayload> | null = null
+    let activePollController: AbortController | null = null
+    let pendingFreshRefresh: Promise<FleetStatePayload> | null = null
+    let settingsSeq = 0
     let registeredAgentId: string | null = null
     let registerInFlight: Promise<void> | null = null
     let authGeneration = 0
@@ -450,8 +480,10 @@ export function createWorker(
     }
 
     const loadSettings = async (): Promise<void> => {
+      const seq = ++settingsSeq
       try {
         const raw = await orca.settings.get()
+        if (seq !== settingsSeq || disposed) return
         settings = {
           boardBin:
             typeof raw.boardBin === 'string' && raw.boardBin.trim()
@@ -470,6 +502,7 @@ export function createWorker(
           autoFollowWorkspace: Boolean(raw.autoFollowWorkspace)
         }
       } catch {
+        if (seq !== settingsSeq || disposed) return
         settings = { ...DEFAULT_SETTINGS }
       }
     }
@@ -505,6 +538,7 @@ export function createWorker(
     const syncFocusedWorkspace = async (): Promise<void> => {
       try {
         const ctx = await orca.host.call('workspace.readContext')
+        if (disposed) return
         if (!ctx) {
           focusedBoard = null
           return
@@ -512,8 +546,10 @@ export function createWorker(
         const wsList = await orca.host
           .call('workspace.list')
           .catch(() => ({ workspaces: [], truncated: false }))
+        if (disposed) return
         const homeWs = findHomeWorkspace(wsList.workspaces)
         await rememberPreviousWorkspace(ctx.workspaceId, homeWs?.id)
+        if (disposed) return
         const matchedWs = ctx.workspaceId
           ? wsList.workspaces.find((w) => w.id === ctx.workspaceId)
           : undefined
@@ -528,6 +564,7 @@ export function createWorker(
     }
 
     const updateStatusBar = async (): Promise<void> => {
+      if (disposed) return
       const bar = computeStatusBar(updatedAt > 0 ? snapshot : null, lastError, Date.now(), {
         consecutiveFailures
       })
@@ -550,6 +587,7 @@ export function createWorker(
         secretsFallbackLoggedKey = null
         return items
       } catch (err) {
+        if (signal?.aborted || disposed) return []
         if (isApproverOnlyError(err) && authGeneration === gen) {
           detectedApproverHomes.add(userHome)
         }
@@ -562,75 +600,147 @@ export function createWorker(
       }
     }
 
-    const refresh = async (signal?: AbortSignal): Promise<FleetStatePayload> => {
-      if (inFlight) return inFlight
-      inFlight = (async () => {
+    const runSinglePoll = (): Promise<FleetStatePayload> => {
+      if (disposed) return Promise.resolve(buildState())
+      const controller = new AbortController()
+      activePollController = controller
+      let pollPromise: Promise<FleetStatePayload> | null = null
+      pollPromise = (async () => {
+        let shouldPublish = true
         try {
-          const [baseSnapshot, secrets] = await Promise.all([
-            client.fetchSnapshot(settings.boardBin, signal),
-            pollPendingSecrets(signal)
-          ])
-          const next: FleetSnapshot = { ...baseSnapshot, secrets }
-          const prevAsks = seenAskIds
-          snapshot = next
-          updatedAt = Date.now()
-          lastError = null
-          consecutiveFailures = 0
-          seenAskIds = new Set(next.asks.map((a) => a.id))
+          try {
+            const [baseSnapshot, secrets] = await Promise.all([
+              client.fetchSnapshot(settings.boardBin, controller.signal),
+              pollPendingSecrets(controller.signal)
+            ])
+            if (disposed || controller.signal.aborted) {
+              shouldPublish = false
+            } else {
+              const next: FleetSnapshot = { ...baseSnapshot, secrets }
+              const prevAsks = seenAskIds
+              snapshot = next
+              updatedAt = Date.now()
+              lastError = null
+              consecutiveFailures = 0
+              seenAskIds = new Set(next.asks.map((a) => a.id))
 
-          const newSecrets = next.secrets.filter((s) => !notifiedSecretIds.has(s.requestId))
-          for (const s of newSecrets) {
-            notifiedSecretIds.add(s.requestId)
-          }
-          while (notifiedSecretIds.size > MAX_NOTIFIED_SECRET_IDS) {
-            const oldest = notifiedSecretIds.values().next().value
-            if (oldest === undefined) break
-            notifiedSecretIds.delete(oldest)
-          }
-          if (newSecrets.length > 0) {
-            const first = newSecrets[0]
-            const summary = first.label || first.requestId
-            const title =
-              newSecrets.length === 1
-                ? `Secret requested (${first.device})`
-                : `${newSecrets.length} secrets requested`
-            const detail = first.reason ? `${summary} — ${first.reason}` : summary
-            const body = (
-              newSecrets.length === 1
-                ? `${detail} · Open Agent Fleet to submit securely.`
-                : `${summary} (${first.device}) + ${newSecrets.length - 1} more · Open Agent Fleet.`
-            ).slice(0, 180)
-            void orca.host
-              .call('notifications.show', { title, body })
-              .catch(() => undefined)
-          }
+              const newSecrets = next.secrets.filter((s) => !notifiedSecretIds.has(s.requestId))
+              for (const s of newSecrets) {
+                notifiedSecretIds.add(s.requestId)
+              }
+              while (notifiedSecretIds.size > MAX_NOTIFIED_SECRET_IDS) {
+                const oldest = notifiedSecretIds.values().next().value
+                if (oldest === undefined) break
+                notifiedSecretIds.delete(oldest)
+              }
+              if (newSecrets.length > 0 && !disposed) {
+                const first = newSecrets[0]
+                const summary = first.label || first.requestId
+                const title =
+                  newSecrets.length === 1
+                    ? `Secret requested (${first.device})`
+                    : `${newSecrets.length} secrets requested`
+                const detail = first.reason ? `${summary} — ${first.reason}` : summary
+                const body = (
+                  newSecrets.length === 1
+                    ? `${detail} · Open Agent Fleet to submit securely.`
+                    : `${summary} (${first.device}) + ${newSecrets.length - 1} more · Open Agent Fleet.`
+                ).slice(0, 180)
+                void orca.host
+                  .call('notifications.show', { title, body })
+                  .catch(() => undefined)
+              }
 
-          if (settings.notifyOnNewAsk && prevAsks) {
-            const added = next.asks.filter((a) => !prevAsks.has(a.id))
-            if (added.length > 0) {
-              const first = added[0]
-              void orca.host
-                .call('notifications.show', {
-                  title: `Board ask #${first.id} (${first.board})`,
-                  body: first.question.slice(0, 140)
-                })
-                .catch(() => undefined)
+              if (settings.notifyOnNewAsk && prevAsks && !disposed) {
+                const added = next.asks.filter((a) => !prevAsks.has(a.id))
+                if (added.length > 0) {
+                  const first = added[0]
+                  void orca.host
+                    .call('notifications.show', {
+                      title: `Board ask #${first.id} (${first.board})`,
+                      body: first.question.slice(0, 140)
+                    })
+                    .catch(() => undefined)
+                }
+              }
+              await syncFocusedWorkspace()
+              if (disposed || controller.signal.aborted) {
+                shouldPublish = false
+              }
+            }
+          } catch (err) {
+            if (disposed || controller.signal.aborted) {
+              shouldPublish = false
+            } else {
+              consecutiveFailures += 1
+              lastError = err instanceof Error ? err.message : String(err)
+              orca.log(`refresh failed (${consecutiveFailures}): ${lastError}`)
             }
           }
-          await syncFocusedWorkspace()
-        } catch (err) {
-          consecutiveFailures += 1
-          lastError = err instanceof Error ? err.message : String(err)
-          orca.log(`refresh failed (${consecutiveFailures}): ${lastError}`)
+
+          if (!shouldPublish || disposed || controller.signal.aborted) {
+            return buildState()
+          }
+          await updateStatusBar()
+          if (disposed || controller.signal.aborted) {
+            return buildState()
+          }
+          const payload = buildState()
+          orca.panels.post('fleet.updated', payload)
+          return payload
         } finally {
-          inFlight = null
+          if (activePollController === controller) {
+            activePollController = null
+          }
+          if (inFlight === pollPromise) {
+            inFlight = null
+          }
         }
-        await updateStatusBar()
-        const payload = buildState()
-        orca.panels.post('fleet.updated', payload)
-        return payload
       })()
-      return inFlight
+      inFlight = pollPromise
+      return pollPromise
+    }
+
+    const refresh = (
+      refreshOpts: { fresh?: boolean; signal?: AbortSignal } = {}
+    ): Promise<FleetStatePayload> => {
+      const { fresh = false, signal } = refreshOpts
+      if (signal?.aborted) {
+        return Promise.reject(createCallerAbortError())
+      }
+      if (disposed) {
+        return Promise.resolve(buildState())
+      }
+
+      let target: Promise<FleetStatePayload>
+      if (fresh) {
+        if (pendingFreshRefresh) {
+          target = pendingFreshRefresh
+        } else if (inFlight) {
+          const prev = inFlight
+          const queued = prev.then(() => {
+            if (pendingFreshRefresh === queued) {
+              pendingFreshRefresh = null
+            }
+            if (disposed) {
+              return buildState()
+            }
+            return runSinglePoll()
+          })
+          pendingFreshRefresh = queued
+          target = queued
+        } else {
+          target = runSinglePoll()
+        }
+      } else if (inFlight) {
+        target = inFlight
+      } else if (pendingFreshRefresh) {
+        target = pendingFreshRefresh
+      } else {
+        target = runSinglePoll()
+      }
+
+      return raceWithAbort(target, signal)
     }
 
     const openHomeDashboard = async (
@@ -750,16 +860,16 @@ export function createWorker(
     const initPromise = Promise.all([loadSettings(), loadBoardOrder()]).then(() => undefined)
 
     orca.panels.handle('fleet.snapshot', async (input, { signal }) => {
-      await initPromise
+      await raceWithAbort(initPromise, signal)
       if (input?.force || updatedAt === 0) {
-        return refresh(signal)
+        return refresh({ fresh: Boolean(input?.force), signal })
       }
       return buildState()
     })
 
     orca.panels.handle('fleet.refresh', async (_input, { signal }) => {
-      await initPromise
-      return refresh(signal)
+      await raceWithAbort(initPromise, signal)
+      return refresh({ fresh: true, signal })
     })
 
     orca.panels.handle('fleet.boardDetail', async ({ board }, { signal }) => {
@@ -1074,7 +1184,7 @@ export function createWorker(
         }) as Promise<Record<string, unknown> | null>
 
       const finishSurface = async (out: Record<string, unknown> | null): Promise<ActionResult> => {
-        void refresh()
+        void refresh({ fresh: true })
 
         const hostKind = typeof out?.host_kind === 'string' ? out.host_kind : 'Orca'
         const surfacedDevice = typeof out?.device === 'string' ? out.device : targetDevice
@@ -1176,7 +1286,7 @@ export function createWorker(
           const knownCwds = collectTaskCwds(freshRuns, taskId, localDevice, false)
           const existing = await tryFocusWorkspaceForTask(taskId, { knownCwds }, [], signal)
           if (existing) {
-            void refresh()
+            void refresh({ fresh: true })
             return {
               ok: true,
               message: `Opened existing chat for ${taskId}`,
@@ -1256,7 +1366,7 @@ export function createWorker(
         }) as Promise<Record<string, unknown> | null>
 
       const okResult = (out: Record<string, unknown> | null): ActionResult => {
-        void refresh()
+        void refresh({ fresh: true })
         return {
           ok: true,
           message: action === 'steer' ? `Sent steer to ${runId}` : `Cancelled ${runId}`,
@@ -1400,7 +1510,7 @@ export function createWorker(
             signal
           })) as Record<string, unknown> | null
         }
-        await refresh()
+        await refresh({ fresh: true })
         return { ok: true, message: `Answered ask #${askId}`, detail: out ?? undefined }
       } catch (err) {
         if (authMode === 'none' && isUserOnlyError(err)) {
@@ -1428,7 +1538,7 @@ export function createWorker(
           positionalArgs: [board],
           signal
         })
-        await refresh()
+        await refresh({ fresh: true })
         return { ok: true, message: `${pause ? 'Paused' : 'Resumed'} ${board}` }
       } catch (err) {
         return { ok: false, message: err instanceof Error ? err.message : String(err) }
@@ -1460,7 +1570,7 @@ export function createWorker(
 
       try {
         const committed = await persistPromise
-        if (committed && seq === boardOrderSeq) {
+        if (committed && seq === boardOrderSeq && !disposed) {
           orca.panels.post('fleet.updated', buildState())
         }
         return {
@@ -1519,13 +1629,15 @@ export function createWorker(
 
     orca.commands.register('agent-fleet.refresh', async () => {
       await initPromise
-      const state = await refresh()
+      const state = await refresh({ fresh: true })
       return state.error ? `Refresh failed: ${state.error}` : 'Agent Fleet refreshed'
     })
 
     orca.events.on('workspace.changed', async () => {
       await initPromise
+      if (disposed) return
       await syncFocusedWorkspace()
+      if (disposed) return
       const payload = buildState()
       orca.panels.post('fleet.updated', payload)
       if (settings.autoFollowWorkspace && focusedBoard) {
@@ -1534,14 +1646,18 @@ export function createWorker(
     })
 
     orca.settings.onDidChange(() => {
-      authGeneration += 1
+      if (disposed) return
+      const gen = ++authGeneration
       detectedApproverHomes.clear()
       registeredAgentId = null
       secretsFallbackLoggedKey = null
+      activePollController?.abort()
+      activePollController = null
       client.close()
       void loadSettings().then(() => {
+        if (disposed || authGeneration !== gen) return
         restartTimer()
-        return refresh()
+        return refresh({ fresh: true })
       })
     })
 
@@ -1551,10 +1667,13 @@ export function createWorker(
         clearInterval(pollTimer)
         pollTimer = null
       }
+      activePollController?.abort()
+      activePollController = null
       client.close()
     }
 
     void initPromise.then(() => {
+      if (disposed) return
       restartTimer()
       return refresh()
     })
