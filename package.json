@@ -1,6 +1,12 @@
 {
   "name": "agent-fleet",
   "private": true,
+  "scripts": {
+    "postinstall": "sh -c 'if command -v orca >/dev/null 2>&1; then orca plugin types .; fi'",
+    "types": "orca plugin types .",
+    "typecheck": "sh -c 'set -e; if [ ! -f node_modules/@types/node/package.json ] || [ bun.lock -nt node_modules ]; then bun install --frozen-lockfile; else orca plugin types .; fi; ([ -f .orca/types/tsconfig.json ] && [ -f .orca/types/orca-worker/index.d.ts ] && [ -f .orca/types/orca-testing/index.d.ts ]) || orca plugin types .' && bunx --bun tsc --noEmit",
+    "verify": "sh -c 'set -ef; p=\"\"; old_ifs=$IFS; IFS=:; for d in $PATH; do case \"$d\" in */bun-node-*) ;; *) p=\"${p:+$p:}$d\" ;; esac; done; IFS=$old_ifs; set +f; export PATH=\"$p\"; orca plugin validate . --json && orca plugin check . --json && orca plugin inspect . --json && orca plugin test . --json' && bun run typecheck"
+  },
   "devDependencies": {
     "@types/node": "^26.6.12"
   }
