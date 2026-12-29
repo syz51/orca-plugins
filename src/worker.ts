@@ -1370,6 +1370,7 @@ export function createWorker(
       if (!Number.isInteger(askId) || askId <= 0 || !trimmed) {
         return { ok: false, message: 'Ask ID and answer are required' }
       }
+      const gen = authGeneration
       const userHome = expandHome(settings.boardUserHome, home)
       const authMode = resolveAnswerAuthMode()
       try {
@@ -1386,7 +1387,7 @@ export function createWorker(
             })) as Record<string, unknown> | null
           } catch (err) {
             if (isApproverOnlyError(err)) {
-              detectedApproverHomes.add(userHome)
+              if (authGeneration === gen) detectedApproverHomes.add(userHome)
               out = await answerAskWithApprover(askId, trimmed, userHome, signal)
             } else {
               throw err
@@ -1417,11 +1418,16 @@ export function createWorker(
     })
 
     orca.panels.handle('fleet.togglePause', async ({ board, pause }, { signal }) => {
+      await initPromise
       if (!board || !BOARD_SLUG_RE.test(board)) {
         return { ok: false, message: 'Invalid board slug' }
       }
       try {
-        await client.runJson(settings.boardBin, [pause ? 'pause' : 'resume', board], { signal })
+        await client.runJson(settings.boardBin, [pause ? 'pause' : 'resume'], {
+          isolateAgentEnv: true,
+          positionalArgs: [board],
+          signal
+        })
         await refresh()
         return { ok: true, message: `${pause ? 'Paused' : 'Resumed'} ${board}` }
       } catch (err) {
@@ -1512,11 +1518,13 @@ export function createWorker(
     })
 
     orca.commands.register('agent-fleet.refresh', async () => {
+      await initPromise
       const state = await refresh()
       return state.error ? `Refresh failed: ${state.error}` : 'Agent Fleet refreshed'
     })
 
     orca.events.on('workspace.changed', async () => {
+      await initPromise
       await syncFocusedWorkspace()
       const payload = buildState()
       orca.panels.post('fleet.updated', payload)
