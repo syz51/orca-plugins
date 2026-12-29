@@ -7221,3 +7221,871 @@ test('agent-fleet.refresh command and workspace.changed event await initPromise 
     rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('aborting fleet.snapshot or fleet.refresh caller signal does not abort shared worker poll or degrade status bar', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-abort-iso-'))
+  const userHome = join(tmp, '.local', 'share', 'agent-board-user')
+  mkdirSync(userHome, { recursive: true })
+  writeFileSync(join(userHome, 'token'), 'user-token\n', 'utf8')
+
+  try {
+    let pollPhase = 1
+    let runCount = 1
+    let failRuns = false
+    const seenSignals = new Map<number, { cmd: string; signal?: AbortSignal }[]>()
+    const gateStartedResolvers = new Map<number, () => void>()
+    const gatePromises = new Map<number, Promise<void>>()
+    const setupGate = (phase: number): { started: Promise<void>; release: () => void } => {
+      let release!: () => void
+      let startedResolve!: () => void
+      const started = new Promise<void>((resolve) => {
+        startedResolve = resolve
+      })
+      gateStartedResolvers.set(phase, startedResolve)
+      const gatePromise = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      gatePromises.set(phase, gatePromise)
+      return { started, release: () => release() }
+    }
+
+    const gate1 = setupGate(1)
+    const gate2 = setupGate(2)
+
+    const runner: CliRunner = async (_bin, args, options) => {
+      const cmd = args[0]
+      const phase = pollPhase
+      if (!seenSignals.has(phase)) seenSignals.set(phase, [])
+      seenSignals.get(phase)!.push({ cmd, signal: options.signal })
+
+      if (cmd === 'runs' && failRuns) {
+        throw new Error('transient network failure')
+      }
+
+      if (cmd === 'runs' && gatePromises.has(phase)) {
+        gateStartedResolvers.get(phase)?.()
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => reject(new Error('Request cancelled'))
+          if (options.signal?.aborted) {
+            onAbort()
+            return
+          }
+          options.signal?.addEventListener('abort', onAbort, { once: true })
+          void gatePromises.get(phase)!.then(() => {
+            options.signal?.removeEventListener('abort', onAbort)
+            resolve()
+          })
+        })
+      }
+
+      if (cmd === 'runs') {
+        const runs = Array.from({ length: runCount }, (_, idx) => ({
+          id: `run-${idx + 1}`,
+          board: 'orca-plugins',
+          task_id: `orca-plugins-${idx + 1}`,
+          title: `Task ${idx + 1}`,
+          kind: 'worker',
+          origin: 'managed',
+          runner: 'acp',
+          device: 'yizhemacbook-pro',
+          state: 'running',
+          started_at: '2026-12-29T00:00:00Z'
+        }))
+        return { stdout: JSON.stringify(runs), stderr: '' }
+      }
+      if (cmd === 'asks') {
+        return {
+          stdout: JSON.stringify([
+            {
+              id: 42,
+              board: 'orca-plugins',
+              task: 'orca-plugins-26',
+              kind: 'decision',
+              status: 'open',
+              question: 'Confirm?',
+              options: ['Yes'],
+              agent: 'antigravity:1',
+              created_at: '2026-12-29T00:00:00Z'
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      if (cmd === 'boards') {
+        return {
+          stdout: JSON.stringify([
+            {
+              slug: 'orca-plugins',
+              title: 'orca-plugins',
+              status: 'active',
+              autopilot: true,
+              parallel_tasks: 2,
+              open_asks: 1,
+              repos: ['github.com/syz51/orca-plugins'],
+              counts: { open: 1, doing: 1, review: 0, blocked: 0, done: 5, ready: 1, ready_auto: 1 }
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      if (cmd === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    const statusBarUpdates: { id: string; text?: string; tone?: string; tooltip?: string }[] = []
+    const posted: { event: string; payload: unknown }[] = []
+    const logs: string[] = []
+    const handlers = new Map<
+      string,
+      (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+    >()
+    const fakeOrca = {
+      settings: {
+        get: async () => ({
+          boardBin: '/usr/local/bin/board',
+          boardUserHome: userHome,
+          boardWebUrl: 'https://board.example.test',
+          pollIntervalSec: 15,
+          notifyOnNewAsk: false,
+          autoFollowWorkspace: false
+        }),
+        onDidChange: () => () => undefined
+      },
+      storage: {
+        get: async () => null,
+        set: async () => undefined,
+        delete: async () => undefined
+      },
+      host: {
+        call: async (method: string, params?: Record<string, unknown>) => {
+          if (method === 'statusBar.update' && params) {
+            statusBarUpdates.push(params as { id: string; text?: string; tone?: string; tooltip?: string })
+            return { ok: true }
+          }
+          if (method === 'workspace.readContext') return null
+          return { workspaces: [], truncated: false }
+        }
+      },
+      panels: {
+        handle: (
+          name: string,
+          fn: (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+        ) => {
+          handlers.set(name, fn)
+        },
+        post: (event: string, payload: unknown) => {
+          posted.push({ event, payload })
+        }
+      },
+      commands: { register: () => undefined },
+      events: { on: () => undefined },
+      log: (msg: string) => {
+        logs.push(msg)
+      }
+    }
+
+    createWorker({ runner, home: tmp, disableTimer: true })(fakeOrca as never)
+
+    try {
+      // (1) Startup poll (phase 1) is in flight; two panel fleet.snapshot callers join it and caller1 aborts
+      await gate1.started
+      const ac1 = new AbortController()
+      const ac2 = new AbortController()
+      const snap1 = handlers.get('fleet.snapshot')!({}, { signal: ac1.signal }) as Promise<FleetStatePayload>
+      const snap2 = handlers.get('fleet.snapshot')!({}, { signal: ac2.signal }) as Promise<FleetStatePayload>
+
+      ac1.abort()
+      await assert.rejects(() => snap1, (err: unknown) => {
+        assert.ok(err instanceof Error)
+        assert.equal(err.name, 'AbortError')
+        assert.match(err.message, /Request cancelled/)
+        return true
+      })
+
+      // Shared worker poll signals (runs + secrets) must remain unaborted
+      const phase1Signals = seenSignals.get(1) ?? []
+      assert.ok(phase1Signals.some((entry) => entry.cmd === 'runs'))
+      assert.ok(phase1Signals.some((entry) => entry.cmd === 'secrets'))
+      assert.ok(
+        phase1Signals.every((entry) => entry.signal && !entry.signal.aborted),
+        'aborting caller1 must not abort worker poll signals'
+      )
+
+      gate1.release()
+      const state2 = await snap2
+      assert.equal(state2.error, null)
+      assert.equal(state2.snapshot.runs.length, 1)
+      assert.equal(state2.snapshot.asks.length, 1)
+      assert.equal(logs.filter((l) => l.includes('refresh failed')).length, 0)
+
+      // (2) Panel fleet.refresh starts phase 2 and aborts mid-poll; worker poll must finish cleanly
+      pollPhase = 2
+      runCount = 2
+      const acRefresh = new AbortController()
+      const postedBeforeRefresh = posted.length
+      const refreshCall = handlers.get('fleet.refresh')!(
+        {},
+        { signal: acRefresh.signal }
+      ) as Promise<FleetStatePayload>
+
+      await gate2.started
+      acRefresh.abort()
+      await assert.rejects(() => refreshCall, /Request cancelled/)
+
+      const phase2Signals = seenSignals.get(2) ?? []
+      assert.ok(phase2Signals.some((entry) => entry.cmd === 'runs'))
+      assert.ok(phase2Signals.some((entry) => entry.cmd === 'secrets'))
+      assert.ok(
+        phase2Signals.every((entry) => entry.signal && !entry.signal.aborted),
+        'aborting fleet.refresh caller must not abort shared worker poll'
+      )
+
+      gate2.release()
+      // Wait for background poll 2 to finish broadcasting fleet.updated
+      for (let i = 0; i < 40 && posted.length === postedBeforeRefresh; i += 1) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      assert.ok(posted.length > postedBeforeRefresh, 'shared poll should still publish fleet.updated')
+      const latestAfterAbort = posted[posted.length - 1].payload as FleetStatePayload
+      assert.equal(latestAfterAbort.error, null)
+      assert.equal(latestAfterAbort.snapshot.runs.length, 2)
+      assert.equal(logs.filter((l) => l.includes('refresh failed')).length, 0)
+
+      // (3) Already-aborted caller rejects immediately without starting a poll
+      const callsBeforePreAborted = seenSignals.get(2)?.length ?? 0
+      const preAborted = new AbortController()
+      preAborted.abort()
+      await assert.rejects(
+        () => handlers.get('fleet.refresh')!({}, { signal: preAborted.signal }),
+        /Request cancelled/
+      )
+      assert.equal(seenSignals.get(2)?.length ?? 0, callsBeforePreAborted)
+
+      // (4) Prove consecutiveFailures remained 0: one real failure stays at failure 1 (no "stale" escalation)
+      pollPhase = 3
+      failRuns = true
+      const failedState = (await handlers.get('fleet.refresh')!({}, {})) as FleetStatePayload
+      assert.equal(failedState.error, 'transient network failure')
+      const lastFleetBar = [...statusBarUpdates].reverse().find((u) => u.id === 'fleet')
+      assert.ok(lastFleetBar, 'expected fleet status bar update')
+      assert.ok(
+        !lastFleetBar.text?.includes('stale') && lastFleetBar.text !== 'Fleet offline',
+        `expected consecutiveFailures=1 (not stale/offline), got status bar: ${JSON.stringify(lastFleetBar)}`
+      )
+    } finally {
+      deactivate()
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('post-mutation handlers and settings.onDidChange during an in-flight poll trigger a fresh follow-up refresh', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-fresh-followup-'))
+  const userHome = join(tmp, '.local', 'share', 'agent-board-user')
+  mkdirSync(userHome, { recursive: true })
+  writeFileSync(join(userHome, 'token'), 'user-token\n', 'utf8')
+
+  try {
+    let currentSettings = {
+      boardBin: '/opt/board-v1',
+      boardUserHome: userHome,
+      boardWebUrl: 'https://v1.example.test',
+      pollIntervalSec: 15,
+      notifyOnNewAsk: false,
+      autoFollowWorkspace: false
+    }
+
+    let openAsks: Record<string, unknown>[] = [
+      {
+        id: 274,
+        board: 'dotfiles',
+        task: 'dotfiles-456',
+        kind: 'action',
+        status: 'open',
+        question: 'Approve change?',
+        options: ['Acknowledge'],
+        agent: 'script:test',
+        created_at: '2026-12-29T00:00:00Z'
+      }
+    ]
+    let dotfilesStatus = 'active'
+    let pollCounter = 0
+    const pollHistory: { pollNum: number; bin: string; aborted: boolean }[] = []
+
+    interface PollGate {
+      started: Promise<void>
+      release: () => void
+      ignoreAbort?: boolean
+    }
+    const gates = new Map<number, { promise: Promise<void>; startResolve: () => void; ignoreAbort: boolean }>()
+    const armGate = (targetPollNum: number, ignoreAbort = false): PollGate => {
+      let release!: () => void
+      let startResolve!: () => void
+      const started = new Promise<void>((resolve) => {
+        startResolve = resolve
+      })
+      const promise = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      gates.set(targetPollNum, { promise, startResolve, ignoreAbort })
+      return { started, release: () => release(), ignoreAbort }
+    }
+
+    const runner: CliRunner = async (bin, args, options) => {
+      const cmd = args[0]
+      if (cmd === 'runs') {
+        const pollNum = ++pollCounter
+        const record = { pollNum, bin, aborted: false }
+        pollHistory.push(record)
+        const gate = gates.get(pollNum)
+        if (gate) {
+          gate.startResolve()
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => {
+              record.aborted = true
+              if (!gate.ignoreAbort) {
+                reject(new Error('Request cancelled'))
+              }
+            }
+            if (options.signal?.aborted) {
+              onAbort()
+              if (!gate.ignoreAbort) return
+            }
+            options.signal?.addEventListener('abort', onAbort, { once: true })
+            void gate.promise.then(() => {
+              options.signal?.removeEventListener('abort', onAbort)
+              if (options.signal?.aborted) record.aborted = true
+              resolve()
+            })
+          })
+        }
+        return { stdout: '[]', stderr: '' }
+      }
+      if (cmd === 'asks') {
+        // Snapshot openAsks at the moment asks runs (after runs unblocks, or capture pre-mutation state)
+        return { stdout: JSON.stringify(openAsks), stderr: '' }
+      }
+      if (cmd === 'boards') {
+        return {
+          stdout: JSON.stringify([
+            {
+              slug: 'dotfiles',
+              title: 'dotfiles',
+              status: dotfilesStatus,
+              autopilot: true,
+              parallel_tasks: 2,
+              open_asks: openAsks.length,
+              repos: ['github.com/syz51/dotfiles'],
+              counts: { open: 1, doing: 0, review: 0, blocked: 0, done: 2, ready: 1, ready_auto: 1 }
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      if (cmd === 'answer') {
+        openAsks = []
+        return { stdout: JSON.stringify({ id: 274, status: 'answered' }), stderr: '' }
+      }
+      if (cmd === 'pause') {
+        dotfilesStatus = 'paused'
+        return { stdout: JSON.stringify([{ slug: 'dotfiles', status: 'paused' }]), stderr: '' }
+      }
+      if (cmd === 'resume') {
+        dotfilesStatus = 'active'
+        return { stdout: JSON.stringify([{ slug: 'dotfiles', status: 'active' }]), stderr: '' }
+      }
+      if (cmd === 'steer') {
+        return { stdout: JSON.stringify({ wake_id: 'w-1', run_id: 'run-1' }), stderr: '' }
+      }
+      if (cmd === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    // Also capture pre-mutation asks/boards for gated polls so Poll N truly returns stale pre-mutation state
+    const staleSnapshots = new Map<number, { asks: Record<string, unknown>[]; dotfilesStatus: string }>()
+    const wrappedRunner: CliRunner = async (bin, args, options) => {
+      if (args[0] === 'runs') {
+        const nextNum = pollCounter + 1
+        staleSnapshots.set(nextNum, {
+          asks: [...openAsks],
+          dotfilesStatus
+        })
+      }
+      const res = await runner(bin, args, options)
+      if (args[0] === 'asks' && gates.has(pollCounter)) {
+        const stale = staleSnapshots.get(pollCounter)
+        if (stale) return { stdout: JSON.stringify(stale.asks), stderr: '' }
+      }
+      if (args[0] === 'boards' && gates.has(pollCounter)) {
+        const stale = staleSnapshots.get(pollCounter)
+        if (stale) {
+          return {
+            stdout: JSON.stringify([
+              {
+                slug: 'dotfiles',
+                title: 'dotfiles',
+                status: stale.dotfilesStatus,
+                autopilot: true,
+                parallel_tasks: 2,
+                open_asks: stale.asks.length,
+                repos: ['github.com/syz51/dotfiles'],
+                counts: { open: 1, doing: 0, review: 0, blocked: 0, done: 2, ready: 1, ready_auto: 1 }
+              }
+            ]),
+            stderr: ''
+          }
+        }
+      }
+      return res
+    }
+
+    let onSettingsChange: (() => void) | null = null
+    const triggerSettingsChange = (): void => {
+      assert.ok(onSettingsChange, 'expected settings.onDidChange callback')
+      onSettingsChange()
+    }
+    const posted: { event: string; payload: unknown }[] = []
+    const logs: string[] = []
+    const handlers = new Map<
+      string,
+      (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+    >()
+    const fakeOrca = {
+      settings: {
+        get: async () => ({ ...currentSettings }),
+        onDidChange: (cb: () => void) => {
+          onSettingsChange = cb
+          return () => undefined
+        }
+      },
+      storage: {
+        get: async () => null,
+        set: async () => undefined,
+        delete: async () => undefined
+      },
+      host: {
+        call: async () => ({ workspaces: [], truncated: false })
+      },
+      panels: {
+        handle: (
+          name: string,
+          fn: (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+        ) => {
+          handlers.set(name, fn)
+        },
+        post: (event: string, payload: unknown) => {
+          posted.push({ event, payload })
+        }
+      },
+      commands: { register: () => undefined },
+      events: { on: () => undefined },
+      log: (msg: string) => {
+        logs.push(msg)
+      }
+    }
+
+    createWorker({ runner: wrappedRunner, home: tmp, disableTimer: true })(fakeOrca as never)
+
+    try {
+      // Wait for initial poll #1 to finish
+      const initial = (await handlers.get('fleet.snapshot')!({}, {})) as FleetStatePayload
+      assert.equal(initial.snapshot.asks.length, 1)
+      assert.equal(initial.snapshot.boards[0]?.status, 'active')
+      assert.equal(pollCounter, 1)
+
+      // (1) fleet.answerAsk while poll #2 is already in flight triggers follow-up poll #3
+      const gate2 = armGate(2)
+      const bgPoll2 = handlers.get('fleet.refresh')!({}, {}) as Promise<FleetStatePayload>
+      await gate2.started
+
+      let answerSettled = false
+      const answerPromise = (
+        handlers.get('fleet.answerAsk')!({ askId: 274, answer: 'Acknowledge' }, {}) as Promise<ActionResult>
+      ).then((r) => {
+        answerSettled = true
+        return r
+      })
+
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(answerSettled, false, 'fleet.answerAsk must await follow-up poll after in-flight poll #2')
+
+      gate2.release()
+      const [stalePoll2State, answerRes] = await Promise.all([bgPoll2, answerPromise])
+      assert.equal(stalePoll2State.snapshot.asks.length, 1, 'in-flight poll #2 returned pre-mutation snapshot')
+      assert.equal(answerRes.ok, true)
+      assert.equal(pollCounter, 3, 'fleet.answerAsk must have triggered follow-up poll #3')
+
+      const postAnswerState = (await handlers.get('fleet.snapshot')!({}, {})) as FleetStatePayload
+      assert.equal(postAnswerState.snapshot.asks.length, 0, 'cached state must reflect post-answer snapshot')
+      const lastBroadcastAfterAnswer = posted[posted.length - 1].payload as FleetStatePayload
+      assert.equal(lastBroadcastAfterAnswer.snapshot.asks.length, 0)
+
+      // (2) fleet.togglePause while poll #4 is already in flight triggers follow-up poll #5
+      const gate4 = armGate(4)
+      const bgPoll4 = handlers.get('fleet.refresh')!({}, {}) as Promise<FleetStatePayload>
+      await gate4.started
+
+      let pauseSettled = false
+      const pausePromise = (
+        handlers.get('fleet.togglePause')!({ board: 'dotfiles', pause: true }, {}) as Promise<ActionResult>
+      ).then((r) => {
+        pauseSettled = true
+        return r
+      })
+
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(pauseSettled, false, 'fleet.togglePause must await follow-up poll after in-flight poll #4')
+
+      gate4.release()
+      const [, pauseRes] = await Promise.all([bgPoll4, pausePromise])
+      assert.equal(pauseRes.ok, true)
+      assert.equal(pollCounter, 5, 'fleet.togglePause must have triggered follow-up poll #5')
+
+      const postPauseState = (await handlers.get('fleet.snapshot')!({}, {})) as FleetStatePayload
+      assert.equal(postPauseState.snapshot.boards[0]?.status, 'paused')
+
+      // (3) Multiple concurrent post-mutation fresh requests during poll #6 coalesce into a single follow-up poll #7
+      const gate6 = armGate(6)
+      const bgPoll6 = handlers.get('fleet.refresh')!({}, {}) as Promise<FleetStatePayload>
+      await gate6.started
+
+      const steerPromise = handlers.get('fleet.steer')!(
+        { runId: 'run-1', message: 'continue' },
+        {}
+      ) as Promise<ActionResult>
+      const resumePromise = handlers.get('fleet.togglePause')!(
+        { board: 'dotfiles', pause: false },
+        {}
+      ) as Promise<ActionResult>
+      await steerPromise
+      await new Promise((r) => setTimeout(r, 15))
+
+      gate6.release()
+      const [, resumeRes] = await Promise.all([bgPoll6, resumePromise])
+      assert.equal(resumeRes.ok, true)
+      assert.equal(pollCounter, 7, 'multiple fresh refreshes queued behind poll #6 must coalesce to one poll #7')
+      const postResumeState = (await handlers.get('fleet.snapshot')!({}, {})) as FleetStatePayload
+      assert.equal(postResumeState.snapshot.boards[0]?.status, 'active')
+
+      // (4) settings.onDidChange while poll #8 is in flight aborts stale poll cleanly and runs poll #9 with new settings
+      const gate8 = armGate(8)
+      const bgPoll8 = handlers.get('fleet.refresh')!({}, {}) as Promise<FleetStatePayload>
+      await gate8.started
+
+      currentSettings = {
+        ...currentSettings,
+        boardBin: '/opt/board-v2',
+        boardWebUrl: 'https://v2.example.test'
+      }
+      const postedBeforeSettings = posted.length
+      triggerSettingsChange()
+
+      await bgPoll8
+      for (let i = 0; i < 40 && pollCounter < 9; i += 1) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      for (let i = 0; i < 40 && posted.length === postedBeforeSettings; i += 1) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+
+      assert.equal(pollHistory[7]?.aborted, true, 'settings.onDidChange should abort superseded poll #8')
+      assert.equal(pollCounter, 9, 'settings.onDidChange must trigger follow-up poll #9')
+      assert.equal(pollHistory[8]?.bin, '/opt/board-v2', 'follow-up poll #9 must use new boardBin')
+      const postSettingsState = (await handlers.get('fleet.snapshot')!({}, {})) as FleetStatePayload
+      assert.equal(postSettingsState.webUrl, 'https://v2.example.test')
+      assert.equal(postSettingsState.error, null)
+      assert.equal(logs.filter((l) => l.includes('refresh failed')).length, 0)
+
+      // (5) Even when an in-flight poll ignores AbortSignal and resolves late, settings.onDidChange discards stale output and runs follow-up poll #11
+      const gate10 = armGate(10, true)
+      const bgPoll10 = handlers.get('fleet.refresh')!({}, {}) as Promise<FleetStatePayload>
+      await gate10.started
+
+      currentSettings = {
+        ...currentSettings,
+        boardBin: '/opt/board-v3',
+        boardWebUrl: 'https://v3.example.test'
+      }
+      const postedBeforeV3 = posted.length
+      triggerSettingsChange()
+      await new Promise((r) => setTimeout(r, 15))
+      gate10.release()
+      await bgPoll10
+      for (let i = 0; i < 40 && (pollCounter < 11 || posted.length === postedBeforeV3); i += 1) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      assert.equal(pollCounter, 11, 'follow-up poll #11 must run after late-resolving poll #10')
+      assert.equal(pollHistory[10]?.bin, '/opt/board-v3')
+      assert.equal(posted.length, postedBeforeV3 + 1, 'superseded poll #10 must not post stale fleet.updated')
+      const broadcastV3 = posted[posted.length - 1].payload as FleetStatePayload
+      assert.equal(broadcastV3.webUrl, 'https://v3.example.test')
+      assert.equal(broadcastV3.error, null)
+      const latestV3 = (await handlers.get('fleet.snapshot')!({}, {})) as FleetStatePayload
+      assert.equal(latestV3.webUrl, 'https://v3.example.test')
+      assert.equal(latestV3.error, null)
+    } finally {
+      deactivate()
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('deactivate() during an in-flight refresh aborts the poll and suppresses post-dispose statusBar and fleet.updated writes', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-dispose-'))
+  const userHome = join(tmp, '.local', 'share', 'agent-board-user')
+  mkdirSync(userHome, { recursive: true })
+  writeFileSync(join(userHome, 'token'), 'user-token\n', 'utf8')
+
+  try {
+    // Subtest A: runner honors AbortSignal; deactivate() aborts active fetchSnapshot + pollPendingSecrets,
+    // suppresses statusBar/fleet.updated/log writes, and prevents any queued fresh follow-up from starting.
+    {
+      let pollCount = 0
+      let gateStartedResolve!: () => void
+      const gateStarted = new Promise<void>((resolve) => {
+        gateStartedResolve = resolve
+      })
+      const activeSignals: { cmd: string; signal?: AbortSignal }[] = []
+
+      const runner: CliRunner = async (_bin, args, options) => {
+        const cmd = args[0]
+        if (cmd === 'runs') pollCount += 1
+        if (pollCount === 2 && (cmd === 'runs' || cmd === 'secrets')) {
+          activeSignals.push({ cmd, signal: options.signal })
+          if (activeSignals.length >= 2) gateStartedResolve()
+          return new Promise((_resolve, reject) => {
+            const onAbort = () => reject(new Error('Request cancelled'))
+            if (options.signal?.aborted) {
+              onAbort()
+              return
+            }
+            options.signal?.addEventListener('abort', onAbort, { once: true })
+          })
+        }
+        if (cmd === 'usage') return { stdout: 'null', stderr: '' }
+        return { stdout: '[]', stderr: '' }
+      }
+
+      const statusBarUpdates: unknown[] = []
+      const posted: { event: string; payload: unknown }[] = []
+      const notifications: unknown[] = []
+      const logs: string[] = []
+      const handlers = new Map<
+        string,
+        (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+      >()
+      const commands = new Map<string, () => Promise<unknown>>()
+      const fakeOrca = {
+        settings: {
+          get: async () => ({
+            boardBin: '/usr/local/bin/board',
+            boardUserHome: userHome,
+            boardWebUrl: 'https://board.example.test',
+            pollIntervalSec: 15,
+            notifyOnNewAsk: true,
+            autoFollowWorkspace: false
+          }),
+          onDidChange: () => () => undefined
+        },
+        storage: {
+          get: async () => null,
+          set: async () => undefined,
+          delete: async () => undefined
+        },
+        host: {
+          call: async (method: string, params?: unknown) => {
+            if (method === 'statusBar.update') statusBarUpdates.push(params)
+            if (method === 'notifications.show') notifications.push(params)
+            if (method === 'workspace.readContext') return null
+            return { workspaces: [], truncated: false }
+          }
+        },
+        panels: {
+          handle: (
+            name: string,
+            fn: (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+          ) => {
+            handlers.set(name, fn)
+          },
+          post: (event: string, payload: unknown) => {
+            posted.push({ event, payload })
+          }
+        },
+        commands: {
+          register: (name: string, fn: () => Promise<unknown>) => {
+            commands.set(name, fn)
+          }
+        },
+        events: { on: () => undefined },
+        log: (msg: string) => {
+          logs.push(msg)
+        }
+      }
+
+      createWorker({ runner, home: tmp, disableTimer: true })(fakeOrca as never)
+      await handlers.get('fleet.snapshot')!({}, {})
+      assert.equal(pollCount, 1)
+
+      const inFlightRefresh = handlers.get('fleet.refresh')!({}, {})
+      await gateStarted
+      assert.equal(pollCount, 2)
+
+      // Queue a follow-up fresh refresh behind poll #2 to verify it is NOT executed after deactivate()
+      const queuedFollowUp = commands.get('agent-fleet.refresh')!()
+
+      const statusBarCountBefore = statusBarUpdates.length
+      const postedCountBefore = posted.length
+      const notifCountBefore = notifications.length
+      const logCountBefore = logs.length
+
+      deactivate()
+
+      assert.ok(activeSignals.length >= 2, 'expected both runs and secrets to be in flight')
+      assert.ok(
+        activeSignals.every((s) => s.signal?.aborted === true),
+        'deactivate() must immediately abort active poll signals'
+      )
+
+      await Promise.all([inFlightRefresh, queuedFollowUp])
+      await new Promise((r) => setTimeout(r, 20))
+
+      assert.equal(pollCount, 2, 'queued follow-up refresh must not start after deactivate()')
+      assert.equal(statusBarUpdates.length, statusBarCountBefore, 'must not update statusBar after deactivate()')
+      assert.equal(posted.length, postedCountBefore, 'must not post fleet.updated after deactivate()')
+      assert.equal(notifications.length, notifCountBefore, 'must not show notifications after deactivate()')
+      assert.equal(logs.length, logCountBefore, 'must not log abort errors after deactivate()')
+    }
+
+    // Subtest B: runner ignores AbortSignal and resolves AFTER deactivate() with new asks/secrets
+    {
+      let pollCount = 0
+      let releasePoll2!: () => void
+      const poll2Gate = new Promise<void>((resolve) => {
+        releasePoll2 = resolve
+      })
+      let poll2StartedResolve!: () => void
+      const poll2Started = new Promise<void>((resolve) => {
+        poll2StartedResolve = resolve
+      })
+
+      const runner: CliRunner = async (_bin, args) => {
+        const cmd = args[0]
+        if (cmd === 'runs') {
+          pollCount += 1
+          if (pollCount === 2) {
+            poll2StartedResolve()
+            await poll2Gate
+          }
+          return { stdout: '[]', stderr: '' }
+        }
+        if (cmd === 'asks' && pollCount >= 2) {
+          return {
+            stdout: JSON.stringify([
+              {
+                id: 999,
+                board: 'orca-plugins',
+                kind: 'decision',
+                status: 'open',
+                question: 'Late post-dispose ask',
+                options: ['Ok'],
+                agent: 'a:1',
+                created_at: '2026-12-29T00:00:00Z'
+              }
+            ]),
+            stderr: ''
+          }
+        }
+        if (cmd === 'secrets' && pollCount >= 2) {
+          return {
+            stdout: JSON.stringify([
+              {
+                request_id: 'sec-late',
+                device: 'pro',
+                label: 'Late secret',
+                reason: 'test',
+                fields: [],
+                status: 'pending',
+                created_at: '2026-12-29T00:00:00Z',
+                expires_at: '2026-12-29T01:00:00Z'
+              }
+            ]),
+            stderr: ''
+          }
+        }
+        if (cmd === 'usage') return { stdout: 'null', stderr: '' }
+        return { stdout: '[]', stderr: '' }
+      }
+
+      const statusBarUpdates: unknown[] = []
+      const posted: unknown[] = []
+      const notifications: unknown[] = []
+      const handlers = new Map<
+        string,
+        (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+      >()
+      const fakeOrca = {
+        settings: {
+          get: async () => ({
+            boardBin: '/usr/local/bin/board',
+            boardUserHome: userHome,
+            boardWebUrl: 'https://board.example.test',
+            pollIntervalSec: 15,
+            notifyOnNewAsk: true,
+            autoFollowWorkspace: false
+          }),
+          onDidChange: () => () => undefined
+        },
+        storage: {
+          get: async () => null,
+          set: async () => undefined,
+          delete: async () => undefined
+        },
+        host: {
+          call: async (method: string, params?: unknown) => {
+            if (method === 'statusBar.update') statusBarUpdates.push(params)
+            if (method === 'notifications.show') notifications.push(params)
+            if (method === 'workspace.readContext') return null
+            return { workspaces: [], truncated: false }
+          }
+        },
+        panels: {
+          handle: (
+            name: string,
+            fn: (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+          ) => {
+            handlers.set(name, fn)
+          },
+          post: (event: string, payload: unknown) => {
+            posted.push({ event, payload })
+          }
+        },
+        commands: { register: () => undefined },
+        events: { on: () => undefined },
+        log: () => undefined
+      }
+
+      createWorker({ runner, home: tmp, disableTimer: true })(fakeOrca as never)
+      await handlers.get('fleet.snapshot')!({}, {})
+
+      const inFlightRefresh = handlers.get('fleet.refresh')!({}, {})
+      await poll2Started
+
+      const statusBarBefore = statusBarUpdates.length
+      const postedBefore = posted.length
+      const notifsBefore = notifications.length
+
+      deactivate()
+      releasePoll2()
+      await inFlightRefresh
+      await new Promise((r) => setTimeout(r, 20))
+
+      assert.equal(statusBarUpdates.length, statusBarBefore, 'late poll resolution must not update statusBar after deactivate()')
+      assert.equal(posted.length, postedBefore, 'late poll resolution must not post fleet.updated after deactivate()')
+      assert.equal(notifications.length, notifsBefore, 'late poll resolution must not fire notifications after deactivate()')
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
