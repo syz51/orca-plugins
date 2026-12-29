@@ -662,7 +662,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       if (disposed) return
       toastTimer = null
       state.toast = null
-      if (activeDrag) {
+      if (isDeferringRender()) {
         pendingRender = true
         return
       }
@@ -1343,7 +1343,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
               if (disposed) return
               if (state.confirmCancelRunId === run.id) {
                 state.confirmCancelRunId = null
-                if (activeDrag) {
+                if (isDeferringRender()) {
                   pendingRender = true
                   return
                 }
@@ -4508,7 +4508,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   })
 
   orca.on('theme', () => {
-    if (activeDrag) {
+    if (isDeferringRender()) {
       pendingRender = true
       return
     }

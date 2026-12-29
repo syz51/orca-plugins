@@ -1305,6 +1305,7 @@ function mountUiHarness(
 ) {
   const doc = new MockDocument()
   const pluginListeners = new Map<string, ((payload: unknown) => void)[]>()
+  const orcaListeners = new Map<string, ((payload: unknown) => void)[]>()
   const requests: {
     method: string
     input: Record<string, unknown>
@@ -1335,7 +1336,11 @@ function mountUiHarness(
         pluginListeners.set(event, list)
       }
     },
-    on: () => {},
+    on: (event: string, fn: (payload: unknown) => void) => {
+      const list = orcaListeners.get(event) ?? []
+      list.push(fn)
+      orcaListeners.set(event, list)
+    },
     storage: {
       get: async (key: string) => {
         storageReads.push(key)
@@ -1361,6 +1366,11 @@ function mountUiHarness(
     storageDeletes,
     emit(event: string, payload: unknown): void {
       for (const fn of pluginListeners.get(event) ?? []) {
+        fn(payload)
+      }
+    },
+    emitOrca(event: string, payload?: unknown): void {
+      for (const fn of orcaListeners.get(event) ?? []) {
         fn(payload)
       }
     },
@@ -8559,5 +8569,195 @@ test('Run Log Drawer renders Copy ID toast banner in Sidebar and Dashboard overl
     } else {
       delete (globalThis as Record<string, unknown>).navigator
     }
+  }
+})
+
+test('toastTimer, cancelConfirmTimer, and theme events defer re-renders while typing in Ask/Steer/Note inputs and flush on focusout', async () => {
+  let nextTimerId = 1
+  const pendingTimers = new Map<number, { fn: () => void; ms: number }>()
+  const origSetTimeout = globalThis.setTimeout
+  const origClearTimeout = globalThis.clearTimeout
+
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) => {
+    const id = nextTimerId++
+    pendingTimers.set(id, { fn: () => fn(...args), ms })
+    return id as unknown as ReturnType<typeof setTimeout>
+  }) as typeof setTimeout
+
+  globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout> | undefined) => {
+    if (typeof id === 'number') pendingTimers.delete(id)
+  }) as typeof clearTimeout
+
+  const fireTimer = (ms: number): void => {
+    const entry = [...pendingTimers.entries()].find(([, t]) => t.ms === ms)
+    assert.ok(entry, `expected a pending ${ms}ms timer`)
+    pendingTimers.delete(entry[0])
+    entry[1].fn()
+  }
+
+  const baseSnap = makeUiSnapshot({ updatedAt: 1000 })
+  const snapshotWithAsk: FleetStatePayload = {
+    ...baseSnap,
+    snapshot: {
+      ...baseSnap.snapshot,
+      asks: [
+        {
+          id: 501,
+          board: 'agent-board',
+          task: 'agent-board-1',
+          kind: 'decision',
+          status: 'open',
+          question: 'Ship focus fix now?',
+          options: ['Yes', 'Later'],
+          agent: 'worker:1',
+          createdAt: '2026-12-26T12:00:00Z',
+          answer: null,
+          answeredAt: null,
+          answeredVia: null
+        }
+      ]
+    }
+  }
+
+  const ui = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return snapshotWithAsk
+    if (method === 'fleet.surface') {
+      return { ok: true, message: 'Opened chat' } satisfies ActionResult
+    }
+    if (method === 'fleet.taskDetail') {
+      return makeUiTaskDetail(String(input.taskId), 'Focus Preservation Task')
+    }
+    if (method === 'fleet.runs') return { runs: [], error: null } satisfies RunsListPayload
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    // 1. Toast auto-dismiss defers while typing in Ask reply input and flushes on focusout
+    const openChatBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Open Chat')[0]
+    assert.ok(openChatBtn, 'expected Open Chat button')
+    openChatBtn.click()
+    await flushMicrotasks()
+
+    assert.equal(ui.doc.root.querySelectorAll('.banner-ok').length, 1)
+    assert.ok(ui.doc.root.textContent.includes('Opened chat'))
+
+    const askInput = ui.doc.root
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.getAttribute('placeholder') ?? '').includes('Write a reply'))
+    assert.ok(askInput, 'expected Ask reply input')
+    askInput.focus()
+    askInput.value = 'Draft ask reply'
+    askInput.dispatchEvent('input')
+
+    fireTimer(3500)
+    assert.equal(ui.doc.activeElement, askInput, 'toast expiry must not steal focus while typing in Ask input')
+    assert.equal(ui.doc.root.contains(askInput), true)
+    assert.equal(ui.doc.root.querySelectorAll('.banner-ok').length, 1, 'toast banner dismissal must stay deferred until blur')
+
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('focusout')
+    fireTimer(50)
+    assert.equal(ui.doc.root.querySelectorAll('.banner-ok').length, 0, 'deferred toast dismissal must flush on focusout')
+    const askInputAfterToast = ui.doc.root
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.getAttribute('placeholder') ?? '').includes('Write a reply'))
+    assert.ok(askInputAfterToast)
+    assert.equal(askInputAfterToast.value, 'Draft ask reply')
+
+    // 2. Cancel-confirm expiry defers while typing in Steer input and flushes on focusout
+    const steerBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Steer')[0]
+    assert.ok(steerBtn, 'expected Steer button')
+    steerBtn.click()
+
+    const stopBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Stop')[0]
+    assert.ok(stopBtn, 'expected Stop button')
+    stopBtn.click()
+    assert.ok(
+      ui.doc.root.findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Confirm stop?').length === 1,
+      'expected Confirm stop? button after clicking Stop'
+    )
+
+    const steerInput = ui.doc.root
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.getAttribute('placeholder') ?? '').includes('Send instruction'))
+    assert.ok(steerInput, 'expected Steer input')
+    steerInput.focus()
+    steerInput.value = 'Check test output before pushing'
+    steerInput.dispatchEvent('input')
+
+    fireTimer(4000)
+    assert.equal(ui.doc.activeElement, steerInput, 'cancelConfirmTimer must not steal focus while typing in Steer input')
+    assert.equal(ui.doc.root.contains(steerInput), true)
+    assert.equal(
+      ui.doc.root.findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Confirm stop?').length,
+      1,
+      'Confirm stop? reset must stay deferred until blur'
+    )
+
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('focusout')
+    fireTimer(50)
+    assert.equal(
+      ui.doc.root.findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Confirm stop?').length,
+      0,
+      'deferred cancel-confirm reset must flush on focusout'
+    )
+    assert.equal(
+      ui.doc.root.findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Stop').length,
+      1
+    )
+    const steerInputAfterCancel = ui.doc.root
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.getAttribute('placeholder') ?? '').includes('Send instruction'))
+    assert.ok(steerInputAfterCancel)
+    assert.equal(steerInputAfterCancel.value, 'Check test output before pushing')
+
+    // 3. Theme change defers while typing in Task Detail note input and flushes on focusout
+    const liveCard = ui.doc.root
+      .querySelectorAll('.card')
+      .find((el) => el.textContent.includes('agent-board-1'))
+    assert.ok(liveCard, 'expected live run card')
+    liveCard.click()
+    await flushMicrotasks()
+
+    const noteInput = ui.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.getAttribute('placeholder') ?? '').includes('Add a note to agent-board-1'))
+    assert.ok(noteInput, 'expected Task Detail note input')
+    noteInput.focus()
+    noteInput.value = 'In-progress detail note'
+    noteInput.dispatchEvent('input')
+
+    const appRootBeforeTheme = ui.doc.root.children[0]
+    ui.emitOrca('theme', { theme: 'light' })
+    assert.equal(ui.doc.activeElement, noteInput, 'theme event must not steal focus while typing in Task Detail note input')
+    assert.equal(ui.doc.root.contains(noteInput), true)
+    assert.equal(ui.doc.root.children[0], appRootBeforeTheme, 'theme re-render must stay deferred until blur')
+
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('focusout')
+    fireTimer(50)
+    assert.notEqual(ui.doc.root.children[0], appRootBeforeTheme, 'deferred theme re-render must flush on focusout')
+    const noteInputAfterTheme = ui.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.getAttribute('placeholder') ?? '').includes('Add a note to agent-board-1'))
+    assert.ok(noteInputAfterTheme)
+    assert.equal(noteInputAfterTheme.value, 'In-progress detail note')
+
+    // When not typing, theme event re-renders immediately
+    const appRootAfterFlush = ui.doc.root.children[0]
+    ui.emitOrca('theme', { theme: 'dark' })
+    assert.notEqual(ui.doc.root.children[0], appRootAfterFlush, 'theme event should re-render immediately when not typing')
+  } finally {
+    ui.cleanup()
+    globalThis.setTimeout = origSetTimeout
+    globalThis.clearTimeout = origClearTimeout
   }
 })
