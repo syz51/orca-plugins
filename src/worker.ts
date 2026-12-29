@@ -411,6 +411,7 @@ export function createWorker(
     let activePollController: AbortController | null = null
     let pendingFreshRefresh: Promise<FleetStatePayload> | null = null
     let settingsSeq = 0
+    let workspaceSyncSeq = 0
     let registeredAgentId: string | null = null
     let registerInFlight: Promise<void> | null = null
     let authGeneration = 0
@@ -535,21 +536,22 @@ export function createWorker(
       await orca.storage.set('lastNonFleetWorkspaceId', workspaceId).catch(() => undefined)
     }
 
-    const syncFocusedWorkspace = async (): Promise<void> => {
+    const syncFocusedWorkspace = async (): Promise<boolean> => {
+      const seq = ++workspaceSyncSeq
       try {
         const ctx = await orca.host.call('workspace.readContext')
-        if (disposed) return
+        if (disposed || seq !== workspaceSyncSeq) return false
         if (!ctx) {
           focusedBoard = null
-          return
+          return true
         }
         const wsList = await orca.host
           .call('workspace.list')
           .catch(() => ({ workspaces: [], truncated: false }))
-        if (disposed) return
+        if (disposed || seq !== workspaceSyncSeq) return false
         const homeWs = findHomeWorkspace(wsList.workspaces)
         await rememberPreviousWorkspace(ctx.workspaceId, homeWs?.id)
-        if (disposed) return
+        if (disposed || seq !== workspaceSyncSeq) return false
         const matchedWs = ctx.workspaceId
           ? wsList.workspaces.find((w) => w.id === ctx.workspaceId)
           : undefined
@@ -558,8 +560,10 @@ export function createWorker(
           matchedWs?.project ?? ctx.displayName,
           snapshot.boards
         )
+        return true
       } catch {
         // Ignore transient workspace read errors
+        return false
       }
     }
 
@@ -1636,8 +1640,8 @@ export function createWorker(
     orca.events.on('workspace.changed', async () => {
       await initPromise
       if (disposed) return
-      await syncFocusedWorkspace()
-      if (disposed) return
+      const applied = await syncFocusedWorkspace()
+      if (disposed || !applied || updatedAt === 0) return
       const payload = buildState()
       orca.panels.post('fleet.updated', payload)
       if (settings.autoFollowWorkspace && focusedBoard) {
