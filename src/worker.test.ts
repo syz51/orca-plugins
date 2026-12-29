@@ -9514,3 +9514,473 @@ test('IME composition Enter does not submit Board queue filter, Global search, T
     }
   }
 })
+
+test('out-of-order concurrent workspace.changed and poll syncFocusedWorkspace calls never overwrite focus or emit stale events', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-ws-sync-seq-'))
+  try {
+    const { runner } = makeMockCli()
+    const workspaces = [
+      {
+        id: 'ws-home',
+        kind: 'folder' as const,
+        name: 'Home',
+        project: 'Home',
+        path: join(tmp, 'orca', 'projects', 'Home'),
+        branch: null,
+        hostId: 'local'
+      },
+      {
+        id: 'ws-ab',
+        kind: 'worktree' as const,
+        name: 'main',
+        project: 'agent-board',
+        path: '/Users/demo/Developer/agent-board',
+        branch: 'main',
+        hostId: 'local'
+      },
+      {
+        id: 'ws-dot',
+        kind: 'folder' as const,
+        name: 'dotfiles',
+        project: 'dotfiles',
+        path: '/Users/demo/.config',
+        branch: 'main',
+        hostId: 'local'
+      }
+    ]
+
+    type WsCtx = { workspaceId: string; branch: string; displayName: string; terminals: [] }
+    let readCtxHandler: () => WsCtx | Promise<WsCtx> = () => ({
+      workspaceId: 'ws-ab',
+      branch: 'main',
+      displayName: 'agent-board',
+      terminals: []
+    })
+    let listWsHandler: () =>
+      | { workspaces: typeof workspaces; truncated: boolean }
+      | Promise<{ workspaces: typeof workspaces; truncated: boolean }> = () => ({
+      workspaces,
+      truncated: false
+    })
+
+    const posted: { event: string; payload: unknown }[] = []
+    const storageWrites: { key: string; value: unknown }[] = []
+    const storageMap = new Map<string, unknown>()
+    const handlers = new Map<string, (input: Record<string, unknown>, ctx: { signal: AbortSignal }) => Promise<unknown>>()
+    const events = new Map<string, () => Promise<unknown>>()
+
+    const fakeOrca = {
+      settings: {
+        get: async () => ({
+          boardBin: '/usr/local/bin/board',
+          boardUserHome: join(tmp, 'missing-user-home'),
+          boardWebUrl: '',
+          pollIntervalSec: 15,
+          notifyOnNewAsk: false,
+          autoFollowWorkspace: true
+        }),
+        onDidChange: () => () => undefined
+      },
+      storage: {
+        get: async (key: string) => storageMap.get(key) ?? null,
+        set: async (key: string, value: unknown) => {
+          storageWrites.push({ key, value })
+          storageMap.set(key, value)
+        },
+        delete: async (key: string) => {
+          storageMap.delete(key)
+        }
+      },
+      host: {
+        call: async (method: string) => {
+          if (method === 'workspace.readContext') return await readCtxHandler()
+          if (method === 'workspace.list') return await listWsHandler()
+          return { ok: true }
+        }
+      },
+      panels: {
+        handle: (
+          name: string,
+          fn: (input: Record<string, unknown>, ctx: { signal: AbortSignal }) => Promise<unknown>
+        ) => {
+          handlers.set(name, fn)
+        },
+        post: (event: string, payload: unknown) => {
+          posted.push({ event, payload })
+        }
+      },
+      commands: { register: () => undefined },
+      events: {
+        on: (name: string, fn: () => Promise<unknown>) => {
+          events.set(name, fn)
+        }
+      },
+      log: () => undefined
+    }
+
+    createWorker({ runner, home: tmp, disableTimer: true })(fakeOrca as never)
+
+    try {
+      const wsChanged = events.get('workspace.changed')
+      const getSnapshot = handlers.get('fleet.snapshot')
+      assert.ok(wsChanged, 'expected workspace.changed listener')
+      assert.ok(getSnapshot, 'expected fleet.snapshot handler')
+
+      // Wait for initial refresh to complete so updatedAt > 0
+      const initial = (await getSnapshot({}, { signal: new AbortController().signal })) as FleetStatePayload
+      assert.ok(initial.updatedAt > 0)
+      assert.equal(initial.focusedBoard, 'agent-board')
+      assert.equal(storageMap.get('lastNonFleetWorkspaceId'), 'ws-ab')
+
+      // 1. Rapid workspace.changed: #1 stalls in workspace.readContext, #2 finishes first with dotfiles
+      let resolveStaleCtx!: (ctx: WsCtx) => void
+      let ctxCall = 0
+      readCtxHandler = () => {
+        ctxCall += 1
+        if (ctxCall === 1) {
+          return new Promise<WsCtx>((resolve) => {
+            resolveStaleCtx = resolve
+          })
+        }
+        return {
+          workspaceId: 'ws-dot',
+          branch: 'main',
+          displayName: 'dotfiles',
+          terminals: []
+        }
+      }
+
+      const beforeRapid = posted.length
+      const writesBeforeRapid = storageWrites.length
+      const slowChange = wsChanged()
+      await flushMicrotasks()
+      const fastChange = wsChanged()
+      await fastChange
+
+      const afterFastPosts = posted.slice(beforeRapid)
+      assert.deepEqual(
+        afterFastPosts.filter((p) => p.event === 'fleet.focusScope').map((p) => p.payload),
+        [{ scope: 'dotfiles' }]
+      )
+      assert.equal(
+        (afterFastPosts.find((p) => p.event === 'fleet.updated')?.payload as FleetStatePayload | undefined)
+          ?.focusedBoard,
+        'dotfiles'
+      )
+      assert.equal(storageMap.get('lastNonFleetWorkspaceId'), 'ws-dot')
+
+      // Now resolve the older #1 workspace.readContext with stale ws-ab
+      const postsBeforeStaleResolve = posted.length
+      const writesBeforeStaleResolve = storageWrites.length
+      resolveStaleCtx({
+        workspaceId: 'ws-ab',
+        branch: 'main',
+        displayName: 'agent-board',
+        terminals: []
+      })
+      await slowChange
+
+      assert.equal(
+        posted.length,
+        postsBeforeStaleResolve,
+        'superseded workspace.changed must not post fleet.updated or fleet.focusScope'
+      )
+      assert.equal(
+        storageWrites.length,
+        writesBeforeStaleResolve,
+        'superseded workspace.changed must not overwrite lastNonFleetWorkspaceId'
+      )
+      assert.equal(storageMap.get('lastNonFleetWorkspaceId'), 'ws-dot')
+      const stateAfterRapid = (await getSnapshot({}, { signal: new AbortController().signal })) as FleetStatePayload
+      assert.equal(stateAfterRapid.focusedBoard, 'dotfiles')
+      assert.ok(storageWrites.length > writesBeforeRapid)
+
+      // 2. Rapid workspace.changed: #1 stalls in workspace.list, #2 finishes first with agent-board
+      let resolveStaleList!: (res: { workspaces: typeof workspaces; truncated: boolean }) => void
+      let listCall = 0
+      let listCtxCall = 0
+      readCtxHandler = () => {
+        listCtxCall += 1
+        return listCtxCall === 1
+          ? { workspaceId: 'ws-dot', branch: 'main', displayName: 'dotfiles', terminals: [] }
+          : { workspaceId: 'ws-ab', branch: 'main', displayName: 'agent-board', terminals: [] }
+      }
+      listWsHandler = () => {
+        listCall += 1
+        if (listCall === 1) {
+          return new Promise((resolve) => {
+            resolveStaleList = resolve
+          })
+        }
+        return { workspaces, truncated: false }
+      }
+
+      const slowListChange = wsChanged()
+      await flushMicrotasks()
+      const fastListChange = wsChanged()
+      await fastListChange
+
+      assert.equal(storageMap.get('lastNonFleetWorkspaceId'), 'ws-ab')
+      const postsBeforeListResolve = posted.length
+      const writesBeforeListResolve = storageWrites.length
+      resolveStaleList({ workspaces, truncated: false })
+      await slowListChange
+
+      assert.equal(
+        posted.length,
+        postsBeforeListResolve,
+        'workspace.changed superseded during workspace.list must not post events'
+      )
+      assert.equal(
+        storageWrites.length,
+        writesBeforeListResolve,
+        'workspace.changed superseded during workspace.list must not overwrite lastNonFleetWorkspaceId'
+      )
+      assert.equal(storageMap.get('lastNonFleetWorkspaceId'), 'ws-ab')
+      const stateAfterListRace = (await getSnapshot({}, { signal: new AbortController().signal })) as FleetStatePayload
+      assert.equal(stateAfterListRace.focusedBoard, 'agent-board')
+
+      // 3. Poll syncFocusedWorkspace overlaps with newer workspace.changed
+      listWsHandler = () => ({ workspaces, truncated: false })
+      let resolvePollCtx!: (ctx: WsCtx) => void
+      let pollCtxReady!: () => void
+      const pollCtxEntered = new Promise<void>((resolve) => {
+        pollCtxReady = resolve
+      })
+      let overlapCtxCall = 0
+      readCtxHandler = () => {
+        overlapCtxCall += 1
+        if (overlapCtxCall === 1) {
+          pollCtxReady()
+          return new Promise<WsCtx>((resolve) => {
+            resolvePollCtx = resolve
+          })
+        }
+        return {
+          workspaceId: 'ws-dot',
+          branch: 'main',
+          displayName: 'dotfiles',
+          terminals: []
+        }
+      }
+
+      const beforeOverlap = posted.length
+      const pollPromise = getSnapshot({ force: true }, { signal: new AbortController().signal }) as Promise<FleetStatePayload>
+      await pollCtxEntered
+
+      // Newer workspace.changed completes while poll's syncFocusedWorkspace is suspended
+      await wsChanged()
+      assert.equal(storageMap.get('lastNonFleetWorkspaceId'), 'ws-dot')
+
+      const writesBeforePollResolve = storageWrites.length
+      resolvePollCtx({
+        workspaceId: 'ws-ab',
+        branch: 'main',
+        displayName: 'agent-board',
+        terminals: []
+      })
+      const pollResult = await pollPromise
+
+      assert.equal(pollResult.focusedBoard, 'dotfiles', 'stale poll sync must not overwrite focusedBoard')
+      assert.equal(
+        storageWrites.length,
+        writesBeforePollResolve,
+        'stale poll sync must not overwrite lastNonFleetWorkspaceId'
+      )
+      assert.equal(storageMap.get('lastNonFleetWorkspaceId'), 'ws-dot')
+
+      const overlapPosts = posted.slice(beforeOverlap)
+      assert.deepEqual(
+        overlapPosts.filter((p) => p.event === 'fleet.focusScope').map((p) => p.payload),
+        [{ scope: 'dotfiles' }],
+        'stale poll sync must not trigger stale focusScope'
+      )
+      const updatedAfterOverlap = overlapPosts
+        .filter((p) => p.event === 'fleet.updated')
+        .map((p) => (p.payload as FleetStatePayload).focusedBoard)
+      assert.ok(updatedAfterOverlap.length >= 2)
+      assert.ok(
+        updatedAfterOverlap.every((board) => board === 'dotfiles'),
+        `expected all post-switch fleet.updated payloads to keep dotfiles, saw: ${JSON.stringify(updatedAfterOverlap)}`
+      )
+    } finally {
+      deactivate()
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('workspace.changed while updatedAt === 0 suppresses EMPTY_SNAPSHOT broadcast and still works normally after initial snapshot', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-pre-snapshot-ws-'))
+  try {
+    let releaseFirstPoll!: () => void
+    const firstPollGate = new Promise<void>((resolve) => {
+      releaseFirstPoll = resolve
+    })
+    let pollStarted!: () => void
+    const firstPollStarted = new Promise<void>((resolve) => {
+      pollStarted = resolve
+    })
+    let blockedOnce = false
+    const { runner: baseRunner } = makeMockCli()
+    const runner: CliRunner = async (bin, args, options) => {
+      if (!blockedOnce) {
+        blockedOnce = true
+        pollStarted()
+      }
+      await firstPollGate
+      return baseRunner(bin, args, options)
+    }
+
+    const workspaces = [
+      {
+        id: 'ws-home',
+        kind: 'folder' as const,
+        name: 'Home',
+        project: 'Home',
+        path: join(tmp, 'orca', 'projects', 'Home'),
+        branch: null,
+        hostId: 'local'
+      },
+      {
+        id: 'ws-ab',
+        kind: 'worktree' as const,
+        name: 'main',
+        project: 'agent-board',
+        path: '/Users/demo/Developer/agent-board',
+        branch: 'main',
+        hostId: 'local'
+      },
+      {
+        id: 'ws-dot',
+        kind: 'folder' as const,
+        name: 'dotfiles',
+        project: 'dotfiles',
+        path: '/Users/demo/.config',
+        branch: 'main',
+        hostId: 'local'
+      }
+    ]
+
+    let currentCtx = {
+      workspaceId: 'ws-dot',
+      branch: 'main',
+      displayName: 'dotfiles',
+      terminals: []
+    }
+    const posted: { event: string; payload: unknown }[] = []
+    const storageMap = new Map<string, unknown>()
+    const events = new Map<string, () => Promise<unknown>>()
+    const handlers = new Map<string, (input: Record<string, unknown>, ctx: { signal: AbortSignal }) => Promise<unknown>>()
+
+    const fakeOrca = {
+      settings: {
+        get: async () => ({
+          boardBin: '/usr/local/bin/board',
+          boardUserHome: join(tmp, 'missing-user-home'),
+          boardWebUrl: '',
+          pollIntervalSec: 15,
+          notifyOnNewAsk: false,
+          autoFollowWorkspace: true
+        }),
+        onDidChange: () => () => undefined
+      },
+      storage: {
+        get: async (key: string) => storageMap.get(key) ?? null,
+        set: async (key: string, value: unknown) => {
+          storageMap.set(key, value)
+        },
+        delete: async (key: string) => {
+          storageMap.delete(key)
+        }
+      },
+      host: {
+        call: async (method: string) => {
+          if (method === 'workspace.readContext') return currentCtx
+          if (method === 'workspace.list') return { workspaces, truncated: false }
+          return { ok: true }
+        }
+      },
+      panels: {
+        handle: (
+          name: string,
+          fn: (input: Record<string, unknown>, ctx: { signal: AbortSignal }) => Promise<unknown>
+        ) => {
+          handlers.set(name, fn)
+        },
+        post: (event: string, payload: unknown) => {
+          posted.push({ event, payload })
+        }
+      },
+      commands: { register: () => undefined },
+      events: {
+        on: (name: string, fn: () => Promise<unknown>) => {
+          events.set(name, fn)
+        }
+      },
+      log: () => undefined
+    }
+
+    createWorker({ runner, home: tmp, disableTimer: true })(fakeOrca as never)
+
+    try {
+      const wsChanged = events.get('workspace.changed')
+      const getSnapshot = handlers.get('fleet.snapshot')
+      assert.ok(wsChanged, 'expected workspace.changed listener')
+      assert.ok(getSnapshot, 'expected fleet.snapshot handler')
+
+      // Wait until initPromise has resolved and the initial poll is in flight (updatedAt === 0)
+      await firstPollStarted
+      await wsChanged()
+
+      assert.equal(
+        posted.length,
+        0,
+        `workspace.changed before initial snapshot must not post EMPTY_SNAPSHOT, saw: ${JSON.stringify(posted)}`
+      )
+      assert.equal(
+        storageMap.get('lastNonFleetWorkspaceId'),
+        'ws-dot',
+        'pre-snapshot workspace.changed should still remember lastNonFleetWorkspaceId'
+      )
+
+      // Release initial poll and verify the first fleet.updated carries real snapshot data
+      releaseFirstPoll()
+      const loaded = (await getSnapshot({}, { signal: new AbortController().signal })) as FleetStatePayload
+      assert.ok(loaded.updatedAt > 0)
+      assert.equal(loaded.focusedBoard, 'dotfiles')
+
+      const initialUpdates = posted.filter((p) => p.event === 'fleet.updated')
+      assert.equal(initialUpdates.length, 1)
+      const firstPayload = initialUpdates[0].payload as FleetStatePayload
+      assert.ok(firstPayload.updatedAt > 0, 'first fleet.updated must never have updatedAt === 0')
+      assert.ok(firstPayload.snapshot.boards.length > 0)
+      assert.equal(firstPayload.focusedBoard, 'dotfiles')
+
+      // Normal workspace.changed after initial snapshot updates focusedBoard, posts fleet.updated & fleet.focusScope
+      const beforeNormal = posted.length
+      currentCtx = {
+        workspaceId: 'ws-ab',
+        branch: 'main',
+        displayName: 'agent-board',
+        terminals: []
+      }
+      await wsChanged()
+
+      const normalPosts = posted.slice(beforeNormal)
+      const normalUpdated = normalPosts.filter((p) => p.event === 'fleet.updated')
+      assert.equal(normalUpdated.length, 1)
+      assert.equal((normalUpdated[0].payload as FleetStatePayload).focusedBoard, 'agent-board')
+      assert.ok((normalUpdated[0].payload as FleetStatePayload).updatedAt > 0)
+      assert.deepEqual(
+        normalPosts.filter((p) => p.event === 'fleet.focusScope').map((p) => p.payload),
+        [{ scope: 'agent-board' }]
+      )
+    } finally {
+      deactivate()
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
