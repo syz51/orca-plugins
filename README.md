@@ -21,11 +21,20 @@ Approve the listed capabilities (`workspace:read`, `workspace:write`, `storage:o
 
 ## Verify
 
+Run the full verification suite (`orca plugin validate/check/inspect/test` plus self-bootstrapping TypeScript typecheck):
+
+```sh
+bun run verify
+```
+
+Or run individual checks:
+
 ```sh
 orca plugin validate . --json
 orca plugin check . --json
+orca plugin inspect . --json
 orca plugin test . --json
-bun install
-orca plugin types .
-bunx --bun tsc --noEmit
+bun run typecheck
 ```
+
+`bun run typecheck` runs `bun install --frozen-lockfile` (when `node_modules` is missing or behind `bun.lock`) and `orca plugin types .` before `bunx --bun tsc --noEmit`, so it works in a fresh worktree without hitting `TS5083`.
