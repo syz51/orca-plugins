@@ -10422,3 +10422,286 @@ test('workspace.changed while updatedAt === 0 suppresses EMPTY_SNAPSHOT broadcas
     rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('dashboard boot document and requestedScope reads do not clobber live fleet.focusScope or user scope selection', async () => {
+  const snapshot = makeUiSnapshot({
+    updatedAt: 2000,
+    snapshot: {
+      ...makeUiSnapshot().snapshot,
+      asks: [
+        {
+          id: 701,
+          board: 'agent-board',
+          task: 'agent-board-1',
+          kind: 'decision',
+          status: 'open',
+          question: 'Live Asks Scope Question',
+          options: ['Proceed'],
+          agent: 'antigravity:test',
+          createdAt: '2026-12-30T01:00:00Z',
+          answer: null,
+          answeredAt: null,
+          answeredVia: null
+        }
+      ]
+    }
+  })
+
+  const boardDetail: BoardDetailPayload = {
+    board: 'agent-board',
+    tasks: [makeUiTask('agent-board-77', 'Zoomed Board Live Focus Task', 'agent-board')],
+    iceboxTasks: [],
+    recentDone: [],
+    recentDropped: [],
+    error: null
+  }
+
+  const runsPayload: RunsListPayload = {
+    runs: [
+      {
+        id: 'run-boot-1',
+        board: 'agent-board',
+        taskId: 'agent-board-77',
+        title: 'Cold Boot Runs Item',
+        kind: 'worker',
+        origin: 'managed',
+        runner: 'acp',
+        device: 'sunmacbook-air',
+        state: 'running',
+        startedAt: '2026-12-30T01:00:00Z',
+        updatedAt: '2026-12-30T01:01:00Z',
+        cwd: null,
+        attachHint: null,
+        locks: []
+      }
+    ],
+    error: null
+  }
+
+  const activeNavText = (root: MockElement): string[] =>
+    root
+      .findAll((n) => n.className.split(/\s+/).includes('nav-item') && n.className.split(/\s+/).includes('active'))
+      .map((n) => n.textContent)
+
+  // 1. fleet.focusScope arrives while orca.document.get() is pending (static target 'fleet')
+  {
+    let resolveDoc!: (v: { content: { kind: 'text'; text: string } }) => void
+    const storage: Record<string, unknown> = { requestedScope: 'fleet' }
+    const ui = mountUiHarness(
+      'dashboard',
+      (method) => {
+        if (method === 'fleet.snapshot') return snapshot
+        return {}
+      },
+      {
+        storage,
+        documentGet: () =>
+          new Promise((resolve) => {
+            resolveDoc = resolve
+          })
+      }
+    )
+    try {
+      ui.emit('fleet.focusScope', { scope: 'fleet', surface: 'dashboard' })
+      await flushMicrotasks()
+      assert.equal('requestedScope' in storage, false)
+
+      resolveDoc({ content: { kind: 'text', text: '{"scope":"all"}' } })
+      await flushMicrotasks()
+
+      assert.ok(ui.doc.root.textContent.includes('Fleet Devices'), 'expected live fleet scope to survive document.get()')
+      assert.ok(
+        activeNavText(ui.doc.root).some((t) => t.includes('Quota & Fleet')),
+        `expected Quota & Fleet nav item active, got: ${JSON.stringify(activeNavText(ui.doc.root))}`
+      )
+      assert.equal('requestedScope' in storage, false)
+    } finally {
+      ui.cleanup()
+    }
+  }
+
+  // 2. fleet.focusScope arrives while orca.document.get() is pending (board target 'agent-board', stale requestedScope)
+  {
+    let resolveDoc!: (v: { content: { kind: 'text'; text: string } }) => void
+    const storage: Record<string, unknown> = { requestedScope: 'runs' }
+    const ui = mountUiHarness(
+      'dashboard',
+      (method, input) => {
+        if (method === 'fleet.snapshot') return snapshot
+        if (method === 'fleet.boardDetail' && input.board === 'agent-board') return boardDetail
+        return {}
+      },
+      {
+        storage,
+        documentGet: () =>
+          new Promise((resolve) => {
+            resolveDoc = resolve
+          })
+      }
+    )
+    try {
+      ui.emit('fleet.focusScope', { scope: 'agent-board', surface: 'dashboard' })
+      await flushMicrotasks()
+
+      resolveDoc({ content: { kind: 'text', text: '{"scope":"all"}' } })
+      await flushMicrotasks()
+
+      assert.ok(
+        ui.doc.root.textContent.includes('Zoomed Board Live Focus Task'),
+        'expected zoomed board detail to survive document.get()'
+      )
+      assert.ok(
+        activeNavText(ui.doc.root).some((t) => t.includes('agent-board')),
+        `expected agent-board nav item active, got: ${JSON.stringify(activeNavText(ui.doc.root))}`
+      )
+      assert.equal('requestedScope' in storage, false)
+    } finally {
+      ui.cleanup()
+    }
+  }
+
+  // 3. fleet.focusScope arrives while orca.storage.get('requestedScope') is pending (resolves older value)
+  {
+    let resolveStorage!: (v: unknown) => void
+    const storage: Record<string, unknown> = { requestedScope: 'fleet' }
+    const ui = mountUiHarness(
+      'dashboard',
+      (method) => {
+        if (method === 'fleet.snapshot') return snapshot
+        return {}
+      },
+      {
+        storage,
+        documentGet: async () => ({ content: { kind: 'text', text: '{"scope":"all"}' } }),
+        storageGet: () =>
+          new Promise((resolve) => {
+            resolveStorage = resolve
+          })
+      }
+    )
+    try {
+      await flushMicrotasks()
+      assert.deepEqual(ui.storageReads, ['requestedScope'])
+
+      ui.emit('fleet.focusScope', { scope: 'asks', surface: 'dashboard' })
+      await flushMicrotasks()
+
+      // Older storage read resolves after live focusScope
+      resolveStorage('fleet')
+      await flushMicrotasks()
+
+      assert.ok(
+        ui.doc.root.textContent.includes('Live Asks Scope Question'),
+        'expected live asks scope to survive late requestedScope resolution'
+      )
+      assert.ok(!ui.doc.root.textContent.includes('Fleet Devices'), 'older requestedScope must not overwrite live asks scope')
+      assert.ok(
+        activeNavText(ui.doc.root).some((t) => t.includes('Needs You')),
+        `expected Needs You nav item active, got: ${JSON.stringify(activeNavText(ui.doc.root))}`
+      )
+      assert.equal('requestedScope' in storage, false)
+    } finally {
+      ui.cleanup()
+    }
+  }
+
+  // 4. User clicks a nav scope while orca.storage.get('requestedScope') is pending (still cleans up stale requestedScope)
+  {
+    let resolveStorage!: (v: unknown) => void
+    const storage: Record<string, unknown> = { requestedScope: 'fleet' }
+    const ui = mountUiHarness(
+      'dashboard',
+      (method) => {
+        if (method === 'fleet.snapshot') return snapshot
+        return {}
+      },
+      {
+        storage,
+        documentGet: async () => ({ content: { kind: 'text', text: '{"scope":"all"}' } }),
+        storageGet: () =>
+          new Promise((resolve) => {
+            resolveStorage = resolve
+          })
+      }
+    )
+    try {
+      await flushMicrotasks()
+      // Early fleet.updated renders the nav rail before storage.get resolves
+      ui.emit('fleet.updated', snapshot)
+      const asksBtn = ui.doc.root.findAll(
+        (n) => n.className.split(/\s+/).includes('nav-item') && n.textContent.includes('Needs You')
+      )[0]
+      assert.ok(asksBtn, 'expected Needs You nav button after early fleet.updated')
+      asksBtn.click()
+      await flushMicrotasks()
+
+      resolveStorage('fleet')
+      await flushMicrotasks()
+
+      assert.ok(ui.doc.root.textContent.includes('Live Asks Scope Question'))
+      assert.ok(!ui.doc.root.textContent.includes('Fleet Devices'))
+      assert.equal('requestedScope' in storage, false, 'stale requestedScope must still be cleaned up')
+    } finally {
+      ui.cleanup()
+    }
+  }
+
+  // 5. Normal cold boot from .fleet document scope (no concurrent events) still works identically
+  {
+    const ui = mountUiHarness(
+      'dashboard',
+      (method) => {
+        if (method === 'fleet.snapshot') return snapshot
+        if (method === 'fleet.runs') return runsPayload
+        return {}
+      },
+      {
+        documentGet: async () => ({ content: { kind: 'text', text: '{"scope":"runs"}' } })
+      }
+    )
+    try {
+      await flushMicrotasks()
+      assert.ok(ui.doc.root.textContent.includes('Cold Boot Runs Item'))
+      assert.ok(
+        activeNavText(ui.doc.root).some((t) => t.includes('Runs & Logs')),
+        `expected Runs & Logs nav item active, got: ${JSON.stringify(activeNavText(ui.doc.root))}`
+      )
+    } finally {
+      ui.cleanup()
+    }
+  }
+
+  // 6. Normal cold boot from requestedScope (ignoring sidebar-targeted focusScope) still works identically
+  {
+    let resolveStorage!: (v: unknown) => void
+    const storage: Record<string, unknown> = { requestedScope: 'fleet' }
+    const ui = mountUiHarness(
+      'dashboard',
+      (method) => {
+        if (method === 'fleet.snapshot') return snapshot
+        return {}
+      },
+      {
+        storage,
+        documentGet: async () => ({ content: { kind: 'text', text: '{"scope":"all"}' } }),
+        storageGet: () =>
+          new Promise((resolve) => {
+            resolveStorage = resolve
+          })
+      }
+    )
+    try {
+      await flushMicrotasks()
+      // Sidebar-targeted focusScope must not block dashboard requestedScope
+      ui.emit('fleet.focusScope', { scope: 'asks', surface: 'sidebar' })
+      resolveStorage('fleet')
+      await flushMicrotasks()
+
+      assert.ok(ui.doc.root.textContent.includes('Fleet Devices'))
+      assert.equal('requestedScope' in storage, false)
+      assert.deepEqual(ui.storageDeletes, ['requestedScope'])
+    } finally {
+      ui.cleanup()
+    }
+  }
+})
