@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Verify plugin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        timeout-minutes: 3
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
+        with:
+          bun-version: 1.5.0
+
+      # Pin the headless Orca server release archive by version and SHA-256 so CI runs
+      # `orca plugin validate/check/inspect/test/types` without Electron or a display server.
+      - name: Pick Orca CLI archive
+        id: orca
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=v1.4.328
+          case "$(uname -m)" in
+            x86_64)
+              archive=orca-server-linux-x64.tar.gz
+              checksum=44e69c82941aac93f6ccbf0424425af09b1ed18eddeb22a29a41be8edfbd159a
+              ;;
+            aarch64|arm64)
+              archive=orca-server-linux-arm64.tar.gz
+              checksum=444c006207cad6147a6010317c1e94015b56283b70514b5c63f76e8b376b0d95
+              ;;
+            *)
+              echo "Unsupported runner architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          {
+            echo "version=$version"
+            echo "archive=$archive"
+            echo "checksum=$checksum"
+            echo "cache=$RUNNER_TEMP/orca-cache"
+            echo "install=$RUNNER_TEMP/orca-server"
+            echo "bin=$RUNNER_TEMP/orca-bin"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Orca CLI archive
+        id: orca-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 2
+        continue-on-error: true
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 1
+        with:
+          path: ${{ steps.orca.outputs.cache }}
+          key: orca-server-${{ steps.orca.outputs.version }}-${{ steps.orca.outputs.archive }}-${{ steps.orca.outputs.checksum }}
+
+      - name: Install Orca CLI
+        shell: bash
+        env:
+          version: ${{ steps.orca.outputs.version }}
+          archive: ${{ steps.orca.outputs.archive }}
+          checksum: ${{ steps.orca.outputs.checksum }}
+          cache: ${{ steps.orca.outputs.cache }}
+          install: ${{ steps.orca.outputs.install }}
+          bin: ${{ steps.orca.outputs.bin }}
+        run: |
+          set -euo pipefail
+          if [ -f "$cache/$archive" ]; then
+            echo "Orca archive: cache hit"
+          else
+            echo "Orca archive: cache miss, downloading"
+            mkdir -p "$cache"
+            curl --fail --silent --show-error --location \
+              --retry 6 --retry-delay 15 --retry-max-time 90 --retry-all-errors \
+              --connect-timeout 15 --speed-limit 100000 --speed-time 20 --max-time 180 \
+              "https://github.com/stablyai/orca/releases/download/$version/$archive" \
+              --output "$cache/$archive.tmp"
+            mv "$cache/$archive.tmp" "$cache/$archive"
+          fi
+          (cd "$cache" && printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check)
+          rm -rf "$install"
+          mkdir -p "$install" "$bin"
+          tar -xzf "$cache/$archive" -C "$install" --strip-components=1
+          # Linux packages name the CLI `orca-ide`; package.json invokes `orca`.
+          ln -sf "$install/bin/orca-ide" "$bin/orca"
+          "$bin/orca" --version
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Save Orca CLI archive
+        if: steps.orca-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 2
+        continue-on-error: true
+        with:
+          path: ${{ steps.orca.outputs.cache }}
+          key: orca-server-${{ steps.orca.outputs.version }}-${{ steps.orca.outputs.archive }}-${{ steps.orca.outputs.checksum }}
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Verify plugin, tests, and types
+        run: bun run verify
