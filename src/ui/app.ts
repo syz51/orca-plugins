@@ -26,6 +26,7 @@ import {
   partitionBoardTiers,
   partitionFleetWork,
   reorderBoardGroup,
+  resolveBoardActiveTasks,
   stripStaleProposalPrefix,
   taskTierBadge,
   type LiveWorkItem,
@@ -2778,12 +2779,12 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     const detail = state.boardDetail[board.slug]
     const isLoading = state.loadingBoard === board.slug && !detail
     const boardAsks = snap.asks.filter((a) => a.board === board.slug)
-    const snapBoardActive = snap.activeTasks.filter((t) => t.board === board.slug)
-    const detailActive = (detail?.tasks ?? []).filter(
-      (t) => t.status === 'doing' || t.status === 'review'
+    const mergedActive = resolveBoardActiveTasks(
+      board,
+      snap.activeTasks,
+      detail?.tasks,
+      Boolean(detail?.error)
     )
-    const mergedActive =
-      snapBoardActive.length > 0 ? snapBoardActive : detail && !detail.error ? detailActive : []
     const { liveItems, waitingTasks } = partitionFleetWork(snap.runs, mergedActive, board.slug)
 
     const tiers = partitionBoardTiers(
