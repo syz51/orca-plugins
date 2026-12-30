@@ -4,6 +4,7 @@ import { basename, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   BoardClient,
+  DEFAULT_RUN_LOGS_LIMIT,
   computeStatusBar,
   detectBoardDevice,
   detectBoardUserAuthMode,
@@ -1004,7 +1005,12 @@ export function createWorker(
         return { runId: runId ?? '', events: [], error: 'Invalid run ID' }
       }
       try {
-        const events = await client.fetchRunLogs(settings.boardBin, runId, limit ?? 120, signal)
+        const events = await client.fetchRunLogs(
+          settings.boardBin,
+          runId,
+          limit ?? DEFAULT_RUN_LOGS_LIMIT,
+          signal
+        )
         return { runId, events, error: null }
       } catch (err) {
         return {

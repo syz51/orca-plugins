@@ -5,9 +5,11 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import {
+  ACTIVE_RUNS_LIMIT,
   BoardClient,
   BoardHttpError,
   DEFAULT_CLI_TIMEOUT_MS,
+  DEFAULT_RUN_LOGS_LIMIT,
   SNAPSHOT_CLI_CONCURRENCY,
   SNAPSHOT_HTTP_CONCURRENCY,
   STATUS_BAR_OFFLINE_FAILURES,
@@ -23,6 +25,7 @@ import {
   hasBoardUserToken,
   isSurfaceConflictError,
   matchBoardForWorkspace,
+  mergeRuns,
   parseAsks,
   parseBoards,
   parseDevices,
@@ -4592,7 +4595,7 @@ test('BoardClient raises default runJson timeoutMs to >=30s and bounds CLI fetch
     assert.equal(snap.leases.length, 1)
     assert.equal(snap.devices.length, 1)
     assert.ok(snap.usage?.sevenDay)
-    assert.equal(startedCmds.length, 7)
+    assert.equal(startedCmds.length, 8)
     assert.ok(DEFAULT_CLI_TIMEOUT_MS >= 30000)
     assert.ok(seenTimeouts.every((ms) => ms >= 30000))
     assert.ok(
@@ -4660,7 +4663,7 @@ test('BoardClient uses keep-alive HTTP transport with socket reuse, quota bucket
       }
 
       const url = req.url ?? ''
-      if (url === '/v1/runs?limit=40') {
+      if (url === '/v1/runs?limit=40' || url === '/v1/runs?active=true&limit=100') {
         finish(200, [
           {
             id: 'run-http-1',
@@ -4757,22 +4760,23 @@ test('BoardClient uses keep-alive HTTP transport with socket reuse, quota bucket
     assert.equal(detectBoardQuotaProvider('[thread_model]\nprovider = "codex"\n'), 'openai')
     assert.equal(detectBoardQuotaProvider('[acp_runner]\nmodel = "claude-sonnet"\n'), 'anthropic')
 
-    // Run two full snapshots over default keep-alive HTTP transport (14 HTTP requests total)
+    // Run two full snapshots over default keep-alive HTTP transport (16 HTTP requests total)
     client = new BoardClient(defaultCliRunner, tmp, { env: {} })
     const snap1 = await client.fetchSnapshot('/nonexistent/board-should-not-run')
     const snap2 = await client.fetchSnapshot('/nonexistent/board-should-not-run')
 
+    assert.equal(snap1.runs.length, 1)
     assert.equal(snap1.runs[0]?.id, 'run-http-1')
     assert.equal(snap1.boards[0]?.slug, 'orca-plugins')
     assert.equal(snap1.activeTasks[0]?.id, 'orca-plugins-17')
     assert.equal(snap1.usage?.sevenDay?.percent, 44)
     assert.equal(snap2.runs[0]?.id, 'run-http-1')
-    assert.equal(seenPaths.length, 14)
+    assert.equal(seenPaths.length, 16)
     assert.ok(seenAuth.every((h) => h === 'Bearer test-device-token'))
     assert.ok(maxInFlight <= 2, `expected bounded HTTP concurrency <= 2, got ${maxInFlight}`)
     assert.ok(
       connectionCount <= 2,
-      `expected keep-alive socket reuse (<= 2 TCP connections for 14 requests), got ${connectionCount}`
+      `expected keep-alive socket reuse (<= 2 TCP connections for 16 requests), got ${connectionCount}`
     )
 
     // 401 from HTTP cleanly falls back to CLI runner
@@ -4786,7 +4790,7 @@ test('BoardClient uses keep-alive HTTP transport with socket reuse, quota bucket
     })
     const fallbackSnap = await fallbackClient.fetchSnapshot('/usr/local/bin/board')
     assert.equal(fallbackSnap.runs[0]?.id, 'run-abc123')
-    assert.equal(fallbackCalls.length, 7)
+    assert.equal(fallbackCalls.length, 8)
 
     // TLS cert verification error also cleanly falls back to CLI runner
     const { runner: tlsCliRunner, calls: tlsCliCalls } = makeMockCli()
@@ -4799,7 +4803,7 @@ test('BoardClient uses keep-alive HTTP transport with socket reuse, quota bucket
     })
     const tlsSnap = await tlsFallbackClient.fetchSnapshot('/usr/local/bin/board')
     assert.equal(tlsSnap.runs[0]?.id, 'run-abc123')
-    assert.equal(tlsCliCalls.length, 7)
+    assert.equal(tlsCliCalls.length, 8)
 
     // Timeout error from HTTP does NOT double-wait via CLI fallback
     const { runner: noFallbackRunner, calls: noFallbackCalls } = makeMockCli()
@@ -6419,17 +6423,24 @@ test('BoardClient routes fetchBoardDetail, searchTasks, fetchAsks, fetchRuns, fe
     assert.equal(seenUrls[8].searchParams.get('status'), null)
     assert.equal(seenUrls[8].searchParams.get('limit'), '60')
 
-    // 4. fetchRuns: maps taskId -> task query param
+    // 4. fetchRuns: maps taskId -> task query param and merges active runs
     const runsHttp = await client.fetchRuns('/nonexistent/board', {
       board: 'orca-plugins',
       taskId: 'orca-plugins-20',
       limit: 50
     })
+    assert.equal(runsHttp.length, 1)
     assert.equal(runsHttp[0]?.id, 'run-20-alpha')
     assert.equal(seenUrls[9].pathname, '/v1/runs')
     assert.equal(seenUrls[9].searchParams.get('board'), 'orca-plugins')
     assert.equal(seenUrls[9].searchParams.get('task'), 'orca-plugins-20')
     assert.equal(seenUrls[9].searchParams.get('limit'), '50')
+    assert.equal(seenUrls[9].searchParams.get('active'), null)
+    assert.equal(seenUrls[10].pathname, '/v1/runs')
+    assert.equal(seenUrls[10].searchParams.get('board'), 'orca-plugins')
+    assert.equal(seenUrls[10].searchParams.get('task'), 'orca-plugins-20')
+    assert.equal(seenUrls[10].searchParams.get('active'), 'true')
+    assert.equal(seenUrls[10].searchParams.get('limit'), String(ACTIVE_RUNS_LIMIT))
 
     // 5. fetchRunLogs: hits /v1/runs/{id}/events?limit=... and sorts by seq
     const logsHttp = await client.fetchRunLogs('/nonexistent/board', 'run-20-alpha', 80)
@@ -6437,8 +6448,8 @@ test('BoardClient routes fetchBoardDetail, searchTasks, fetchAsks, fetchRuns, fe
       logsHttp.map((e) => e.seq),
       [1, 2]
     )
-    assert.equal(seenUrls[10].pathname, '/v1/runs/run-20-alpha/events')
-    assert.equal(seenUrls[10].searchParams.get('limit'), '80')
+    assert.equal(seenUrls[11].pathname, '/v1/runs/run-20-alpha/events')
+    assert.equal(seenUrls[11].searchParams.get('limit'), '80')
 
     // 6. fetchTaskDetail: hits /v1/tasks/{id} and resolves handles/notes/evidence
     const taskDetailHttp = await client.fetchTaskDetail('/nonexistent/board', 'orca-plugins-20')
@@ -6446,15 +6457,15 @@ test('BoardClient routes fetchBoardDetail, searchTasks, fetchAsks, fetchRuns, fe
     assert.equal(taskDetailHttp?.ownerHandle, 'antigravity:6739')
     assert.equal(taskDetailHttp?.prUrl, 'https://github.com/syz51/orca-plugins/pull/20')
     assert.deepEqual(taskDetailHttp?.blocks, ['orca-plugins-21'])
-    assert.equal(seenUrls[11].pathname, '/v1/tasks/orca-plugins-20')
+    assert.equal(seenUrls[12].pathname, '/v1/tasks/orca-plugins-20')
 
-    // Keep-alive socket reuse and headers across all 12 HTTP requests
-    assert.equal(seenUrls.length, 12)
+    // Keep-alive socket reuse and headers across all 13 HTTP requests
+    assert.equal(seenUrls.length, 13)
     assert.ok(seenAuth.every((h) => h === 'Bearer detail-token'))
     assert.ok(seenAccept.every((h) => h === 'application/json'))
     assert.ok(
       connectionCount <= 2,
-      `expected keep-alive socket reuse (<= 2 TCP connections for 12 requests), got ${connectionCount}`
+      `expected keep-alive socket reuse (<= 2 TCP connections for 13 requests), got ${connectionCount}`
     )
 
     // Verify searchTasks respects httpConcurrency=1
@@ -6704,7 +6715,7 @@ test('BoardClient detail/list reads fall back cleanly to bounded CLI on missing 
           const r = await c.fetchRuns('/usr/local/bin/board', { board: 'orca-plugins' })
           assert.equal(r[0]?.id, 'run-cli-1')
         },
-        expectedCliCalls: 1
+        expectedCliCalls: 2
       },
       {
         name: '501 -> fetchRunLogs',
@@ -7617,7 +7628,7 @@ test('post-mutation handlers and settings.onDidChange during an in-flight poll t
 
     const runner: CliRunner = async (bin, args, options) => {
       const cmd = args[0]
-      if (cmd === 'runs') {
+      if (cmd === 'runs' && !args.includes('--active')) {
         const pollNum = ++pollCounter
         const record = { pollNum, bin, aborted: false }
         pollHistory.push(record)
@@ -7688,7 +7699,7 @@ test('post-mutation handlers and settings.onDidChange during an in-flight poll t
     // Also capture pre-mutation asks/boards for gated polls so Poll N truly returns stale pre-mutation state
     const staleSnapshots = new Map<number, { asks: Record<string, unknown>[]; dotfilesStatus: string }>()
     const wrappedRunner: CliRunner = async (bin, args, options) => {
-      if (args[0] === 'runs') {
+      if (args[0] === 'runs' && !args.includes('--active')) {
         const nextNum = pollCounter + 1
         staleSnapshots.set(nextNum, {
           asks: [...openAsks],
@@ -7934,8 +7945,9 @@ test('deactivate() during an in-flight refresh aborts the poll and suppresses po
 
       const runner: CliRunner = async (_bin, args, options) => {
         const cmd = args[0]
-        if (cmd === 'runs') pollCount += 1
-        if (pollCount === 2 && (cmd === 'runs' || cmd === 'secrets')) {
+        const isPrimaryRuns = cmd === 'runs' && !args.includes('--active')
+        if (isPrimaryRuns) pollCount += 1
+        if (pollCount === 2 && (isPrimaryRuns || cmd === 'secrets')) {
           activeSignals.push({ cmd, signal: options.signal })
           if (activeSignals.length >= 2) gateStartedResolve()
           return new Promise((_resolve, reject) => {
@@ -8055,7 +8067,7 @@ test('deactivate() during an in-flight refresh aborts the poll and suppresses po
 
       const runner: CliRunner = async (_bin, args) => {
         const cmd = args[0]
-        if (cmd === 'runs') {
+        if (cmd === 'runs' && !args.includes('--active')) {
           pollCount += 1
           if (pollCount === 2) {
             poll2StartedResolve()
@@ -10754,7 +10766,7 @@ test('settings.onDidChange cancels stale pendingFreshRefresh during reload and w
         secretsCalls.push({ bin, boardHome: options.env.BOARD_HOME })
         return { stdout: '[]', stderr: '' }
       }
-      if (cmd === 'runs') {
+      if (cmd === 'runs' && !args.includes('--active')) {
         const pollNum = ++pollCounter
         const record = { pollNum, bin, aborted: false }
         pollHistory.push(record)
@@ -10951,7 +10963,7 @@ test('settings.onDidChange immediately clears pollTimer, converges rapid consecu
 
     const pollBins: string[] = []
     const runner: CliRunner = async (bin, args) => {
-      if (args[0] === 'runs') {
+      if (args[0] === 'runs' && !args.includes('--active')) {
         pollBins.push(bin)
         return { stdout: '[]', stderr: '' }
       }
@@ -11492,5 +11504,407 @@ test('pendingData queueing enforces updatedAt monotonicity across bootFleetApp, 
     } finally {
       ui.cleanup()
     }
+  }
+})
+
+test('fetchSnapshot (HTTP and CLI) retains long-running active runs beyond limit=40 in Running Now and status bar count', async () => {
+  const terminalRuns = Array.from({ length: 40 }, (_, i) => ({
+    id: `run-term-${String(i + 1).padStart(2, '0')}`,
+    board: 'agent-board',
+    task_id: `agent-board-${2000 + i}`,
+    title: `verdict agent-board-${2000 + i}`,
+    kind: 'verdict',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'sunmacbook-air',
+    state: 'succeeded',
+    started_at: `2026-12-30T15:${String(59 - i).padStart(2, '0')}:00Z`,
+    updated_at: `2026-12-30T15:${String(59 - i).padStart(2, '0')}:30Z`
+  }))
+  // Also include a run that appears in both recent (older heartbeat) and active (newer heartbeat)
+  const overlapRecentRun = {
+    id: 'run-overlap-live',
+    board: 'orca-plugins',
+    task_id: 'orca-plugins-39',
+    title: 'work orca-plugins-39 Merge active runs',
+    kind: 'worker',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'yizhemacbook-pro',
+    state: 'starting',
+    started_at: '2026-12-30T15:58:00Z',
+    updated_at: '2026-12-30T15:58:05Z'
+  }
+  const overlapActiveRun = {
+    ...overlapRecentRun,
+    state: 'running',
+    updated_at: '2026-12-30T16:05:00Z'
+  }
+  const recent40 = [overlapRecentRun, ...terminalRuns.slice(0, 39)]
+  const longRunningLive = {
+    id: 'run-long-live',
+    board: 'kb-rag',
+    task_id: 'kb-rag-312',
+    title: 'work kb-rag-312 Long running indexing worker',
+    kind: 'worker',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'intel-mbp',
+    state: 'running',
+    started_at: '2026-12-30T14:54:57Z',
+    updated_at: '2026-12-30T16:05:47Z'
+  }
+  const doingTasks = [
+    {
+      id: 'kb-rag-312',
+      board: 'kb-rag',
+      title: 'Long running indexing worker',
+      status: 'doing',
+      effective_priority: 'p2',
+      updated_at: '2026-12-30T14:54:57Z'
+    },
+    {
+      id: 'orca-plugins-39',
+      board: 'orca-plugins',
+      title: 'Merge active runs',
+      status: 'doing',
+      effective_priority: 'p2',
+      updated_at: '2026-12-30T15:58:00Z'
+    }
+  ]
+  const boards = [
+    {
+      slug: 'kb-rag',
+      title: 'kb-rag',
+      status: 'active',
+      autopilot: true,
+      parallel_tasks: 2,
+      open_asks: 0,
+      repos: ['github.com/knowledge-base-rag/kb-rag'],
+      counts: { open: 1, doing: 1, review: 0, blocked: 0, done: 10, ready: 0, ready_auto: 0 }
+    },
+    {
+      slug: 'orca-plugins',
+      title: 'orca-plugins',
+      status: 'active',
+      autopilot: true,
+      parallel_tasks: 2,
+      open_asks: 0,
+      repos: ['github.com/syz51/orca-plugins'],
+      counts: { open: 1, doing: 1, review: 0, blocked: 0, done: 10, ready: 0, ready_auto: 0 }
+    }
+  ]
+
+  const assertActiveRetention = (snap: Awaited<ReturnType<BoardClient['fetchSnapshot']>>) => {
+    assert.equal(snap.runs.length, 41)
+    assert.equal(
+      snap.runs.filter((r) => r.id === 'run-overlap-live').length,
+      1,
+      'overlapping active run must be deduplicated'
+    )
+    assert.equal(
+      snap.runs.find((r) => r.id === 'run-overlap-live')?.state,
+      'running',
+      'fresher timestamp on active run should replace older recent copy'
+    )
+
+    const part = partitionFleetWork(snap.runs, snap.activeTasks)
+    assert.deepEqual(
+      part.liveItems.map((item) => item.run.id),
+      ['run-overlap-live', 'run-long-live']
+    )
+    assert.equal(
+      part.waitingTasks.length,
+      0,
+      'doing tasks with active workers must not fall into Waiting / Claimed · no active worker'
+    )
+
+    const bar = computeStatusBar(snap, null, Date.parse('2026-12-30T16:06:00Z'))
+    assert.equal(bar.fleet.text, '2 active')
+    assert.ok(bar.fleet.tooltip.includes('2 active runs'))
+  }
+
+  // 1. HTTP path
+  const seenHttpUrls: string[] = []
+  const httpClient = new BoardClient(defaultCliRunner, '/nonexistent-home', {
+    httpConfig: { baseUrl: 'http://127.0.0.1:4321', token: 'tok', quotaProvider: 'antigravity' },
+    httpGet: async (url) => {
+      seenHttpUrls.push(url)
+      if (url.endsWith('/v1/runs?limit=40')) return recent40
+      if (url.endsWith(`/v1/runs?active=true&limit=${ACTIVE_RUNS_LIMIT}`)) {
+        return [overlapActiveRun, longRunningLive]
+      }
+      if (url.endsWith('/v1/asks?status=open&limit=40')) return []
+      if (url.endsWith('/v1/boards')) return boards
+      if (url.endsWith('/v1/tasks?status=doing,review&limit=40')) return doingTasks
+      return []
+    }
+  })
+  const httpSnap = await httpClient.fetchSnapshot('/usr/local/bin/board')
+  assert.ok(seenHttpUrls.includes('http://127.0.0.1:4321/v1/runs?limit=40'))
+  assert.ok(seenHttpUrls.includes(`http://127.0.0.1:4321/v1/runs?active=true&limit=${ACTIVE_RUNS_LIMIT}`))
+  assertActiveRetention(httpSnap)
+
+  // 2. CLI path
+  const seenCliArgs: string[][] = []
+  const cliClient = new BoardClient(
+    async (_bin, args) => {
+      seenCliArgs.push(args)
+      if (args[0] === 'runs' && args.includes('--active')) {
+        return { stdout: JSON.stringify([overlapActiveRun, longRunningLive]), stderr: '' }
+      }
+      if (args[0] === 'runs') {
+        return { stdout: JSON.stringify(recent40), stderr: '' }
+      }
+      if (args[0] === 'boards') return { stdout: JSON.stringify(boards), stderr: '' }
+      if (args[0] === 'ls') return { stdout: JSON.stringify(doingTasks), stderr: '' }
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    },
+    '/nonexistent-home',
+    { httpConfig: null }
+  )
+  const cliSnap = await cliClient.fetchSnapshot('/usr/local/bin/board')
+  assert.ok(seenCliArgs.some((a) => a.join(' ') === 'runs --limit 40 --json'))
+  assert.ok(seenCliArgs.some((a) => a.join(' ') === `runs --active --limit ${ACTIVE_RUNS_LIMIT} --json`))
+  assertActiveRetention(cliSnap)
+
+  // 3. mergeRuns keeps terminal state from recent when recent has newer updatedAt than stale active
+  const mergedStaleActive = mergeRuns(
+    parseRuns([
+      {
+        id: 'run-raced',
+        state: 'succeeded',
+        started_at: '2026-12-30T15:00:00Z',
+        updated_at: '2026-12-30T16:00:05Z'
+      }
+    ]),
+    parseRuns([
+      {
+        id: 'run-raced',
+        state: 'running',
+        started_at: '2026-12-30T15:00:00Z',
+        updated_at: '2026-12-30T16:00:00Z'
+      }
+    ])
+  )
+  assert.equal(mergedStaleActive.length, 1)
+  assert.equal(mergedStaleActive[0]?.state, 'succeeded')
+})
+
+test('fetchRuns (HTTP and CLI) merges active runs with matching filters and degrades gracefully if active query fails', async () => {
+  const recentOnly = [
+    {
+      id: 'run-recent-1',
+      board: 'kb-rag',
+      task_id: 'kb-rag-300',
+      title: 'verdict kb-rag-300',
+      kind: 'verdict',
+      state: 'succeeded',
+      started_at: '2026-12-30T16:00:00Z'
+    }
+  ]
+  const olderActive = [
+    {
+      id: 'run-old-active',
+      board: 'kb-rag',
+      task_id: 'kb-rag-300',
+      title: 'work kb-rag-300',
+      kind: 'worker',
+      state: 'running',
+      started_at: '2026-12-30T14:00:00Z'
+    }
+  ]
+
+  // HTTP path: merges active runs with matching board/task filters
+  const httpUrls: URL[] = []
+  const httpClient = new BoardClient(defaultCliRunner, '/nonexistent-home', {
+    httpConfig: { baseUrl: 'http://127.0.0.1:4321', token: 'tok', quotaProvider: 'antigravity' },
+    httpGet: async (url) => {
+      const parsed = new URL(url)
+      httpUrls.push(parsed)
+      return parsed.searchParams.get('active') === 'true' ? olderActive : recentOnly
+    }
+  })
+  const httpRuns = await httpClient.fetchRuns('/usr/local/bin/board', {
+    board: 'kb-rag',
+    taskId: 'kb-rag-300',
+    limit: 20
+  })
+  assert.deepEqual(
+    httpRuns.map((r) => r.id),
+    ['run-recent-1', 'run-old-active']
+  )
+  assert.equal(httpUrls.length, 2)
+  assert.equal(httpUrls[0].searchParams.get('limit'), '20')
+  assert.equal(httpUrls[0].searchParams.get('active'), null)
+  assert.equal(httpUrls[1].searchParams.get('active'), 'true')
+  assert.equal(httpUrls[1].searchParams.get('limit'), String(ACTIVE_RUNS_LIMIT))
+  assert.equal(httpUrls[1].searchParams.get('board'), 'kb-rag')
+  assert.equal(httpUrls[1].searchParams.get('task'), 'kb-rag-300')
+
+  // HTTP path: optional active=true failure does not fail fetchRuns
+  const degradedHttpClient = new BoardClient(defaultCliRunner, '/nonexistent-home', {
+    httpConfig: { baseUrl: 'http://127.0.0.1:4321', token: 'tok', quotaProvider: 'antigravity' },
+    httpGet: async (url) => {
+      if (url.includes('active=true')) throw new BoardHttpError('bad request', 'http', 400)
+      return recentOnly
+    }
+  })
+  const degradedRuns = await degradedHttpClient.fetchRuns('/usr/local/bin/board', { board: 'kb-rag' })
+  assert.deepEqual(
+    degradedRuns.map((r) => r.id),
+    ['run-recent-1']
+  )
+
+  // CLI path: merges active runs with matching flags
+  const cliArgs: string[][] = []
+  const cliClient = new BoardClient(
+    async (_bin, args) => {
+      cliArgs.push(args)
+      return { stdout: JSON.stringify(args.includes('--active') ? olderActive : recentOnly), stderr: '' }
+    },
+    '/nonexistent-home',
+    { httpConfig: null }
+  )
+  const cliRuns = await cliClient.fetchRuns('/usr/local/bin/board', {
+    board: 'kb-rag',
+    taskId: 'kb-rag-300',
+    limit: 20
+  })
+  assert.deepEqual(
+    cliRuns.map((r) => r.id),
+    ['run-recent-1', 'run-old-active']
+  )
+  assert.ok(cliArgs.some((a) => a.join(' ') === 'runs --limit 20 --board kb-rag --task kb-rag-300 --json'))
+  assert.ok(
+    cliArgs.some(
+      (a) => a.join(' ') === `runs --active --limit ${ACTIVE_RUNS_LIMIT} --board kb-rag --task kb-rag-300 --json`
+    )
+  )
+})
+
+test('fetchRunLogs defaults to 200 events across BoardClient (HTTP/CLI), worker RPC, and UI drawer', async () => {
+  assert.equal(DEFAULT_RUN_LOGS_LIMIT, 200)
+
+  // 1. BoardClient HTTP default limit = 200
+  const seenHttpUrls: URL[] = []
+  const httpClient = new BoardClient(defaultCliRunner, '/nonexistent-home', {
+    httpConfig: { baseUrl: 'http://127.0.0.1:4321', token: 'tok', quotaProvider: 'antigravity' },
+    httpGet: async (url) => {
+      seenHttpUrls.push(new URL(url))
+      return [
+        { seq: 579, run_id: 'run-tail', kind: 'tool', at: '2026-12-30T16:01:14Z', summary: 'latest' }
+      ]
+    }
+  })
+  const httpEvents = await httpClient.fetchRunLogs('/usr/local/bin/board', 'run-tail')
+  assert.equal(httpEvents[0]?.seq, 579)
+  assert.equal(seenHttpUrls[0]?.pathname, '/v1/runs/run-tail/events')
+  assert.equal(seenHttpUrls[0]?.searchParams.get('limit'), '200')
+
+  // 2. BoardClient CLI default limit = 200
+  const seenCliArgs: string[][] = []
+  const cliClient = new BoardClient(
+    async (_bin, args) => {
+      seenCliArgs.push(args)
+      return {
+        stdout: JSON.stringify([
+          { seq: 579, run_id: 'run-tail', kind: 'tool', at: '2026-12-30T16:01:14Z', summary: 'latest' }
+        ]),
+        stderr: ''
+      }
+    },
+    '/nonexistent-home',
+    { httpConfig: null }
+  )
+  const cliEvents = await cliClient.fetchRunLogs('/usr/local/bin/board', 'run-tail')
+  assert.equal(cliEvents[0]?.seq, 579)
+  assert.equal(seenCliArgs[0]?.join(' '), 'logs run-tail --limit 200 --json')
+
+  // 3. Worker fleet.runLogs handler default limit = 200 when omitted
+  const tmp = mkdtempSync(join(tmpdir(), 'af-runlogs-200-'))
+  try {
+    const workerCalls: string[][] = []
+    const worker = await mountWorker(
+      {
+        default: createWorker({
+          runner: async (_bin, args) => {
+            workerCalls.push(args)
+            if (args[0] === 'logs') {
+              return {
+                stdout: JSON.stringify([
+                  { seq: 579, run_id: 'run-tail', kind: 'tool', at: '2026-12-30T16:01:14Z', summary: 'latest' }
+                ]),
+                stderr: ''
+              }
+            }
+            if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+            return { stdout: '[]', stderr: '' }
+          },
+          home: tmp,
+          disableTimer: true
+        })
+      },
+      {
+        host: mockHost({
+          results: {
+            'workspace.readContext': null,
+            'workspace.list': { workspaces: [], truncated: false },
+            'statusBar.update': { ok: true }
+          }
+        })
+      }
+    )
+    try {
+      const res = (await worker.request('fleet.runLogs', { runId: 'run-tail' })) as RunLogsPayload
+      assert.equal(res.error, null)
+      assert.equal(res.events[0]?.seq, 579)
+      assert.ok(workerCalls.some((a) => a.join(' ') === 'logs run-tail --limit 200 --json'))
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+
+  // 4. UI Run Logs drawer requests limit=200
+  const runLogRequests: { runId?: string; limit?: number }[] = []
+  const ui = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return makeUiSnapshot({ updatedAt: 1000 })
+    if (method === 'fleet.runs') return { runs: [], error: null } satisfies RunsListPayload
+    if (method === 'fleet.runLogs') {
+      runLogRequests.push(input as { runId?: string; limit?: number })
+      return {
+        runId: 'run-1',
+        events: [
+          {
+            seq: 579,
+            runId: 'run-1',
+            kind: 'tool',
+            at: '2026-12-30T16:01:14Z',
+            summary: 'live tail event',
+            meta: {}
+          }
+        ],
+        error: null
+      } satisfies RunLogsPayload
+    }
+    return {}
+  })
+  try {
+    await flushMicrotasks()
+    const logsBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Logs')
+    assert.ok(logsBtn, 'expected Logs button on live run card')
+    logsBtn.click()
+    await flushMicrotasks()
+    assert.equal(runLogRequests.length, 1)
+    assert.equal(runLogRequests[0]?.runId, 'run-1')
+    assert.equal(runLogRequests[0]?.limit, 200)
+    assert.ok(ui.doc.root.textContent.includes('live tail event'))
+  } finally {
+    ui.cleanup()
   }
 })

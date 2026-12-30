@@ -1109,7 +1109,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     try {
       const res = (await orca.plugin.request('fleet.runLogs', {
         runId,
-        limit: 150
+        limit: 200
       })) as RunLogsPayload
       if (runLogsSeq.get(runId) !== seq) return
       const prev = state.runLogsCache[runId]
