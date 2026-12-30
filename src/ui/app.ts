@@ -4158,6 +4158,22 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       } else {
         for (const s of secrets) askSec.appendChild(renderSecretCard(s))
         for (const a of asks.slice(0, 8)) askSec.appendChild(renderAskCard(a))
+        if (asks.length > 8) {
+          askSec.appendChild(
+            el(
+              'button',
+              {
+                className: 'btn',
+                type: 'button',
+                onClick: () => {
+                  state.asksFilter = 'open'
+                  selectScope('asks')
+                }
+              },
+              `View all ${asks.length} open asks →`
+            )
+          )
+        }
       }
       rightCol.appendChild(askSec)
 
