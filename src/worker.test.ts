@@ -1211,6 +1211,30 @@ class MockDocument {
   }
 }
 
+class MockWindow {
+  listeners = new Map<string, ((ev: unknown) => void)[]>()
+
+  addEventListener(type: string, fn: (ev: unknown) => void): void {
+    const list = this.listeners.get(type) ?? []
+    list.push(fn)
+    this.listeners.set(type, list)
+  }
+
+  removeEventListener(type: string, fn: (ev: unknown) => void): void {
+    const list = this.listeners.get(type)
+    if (!list) return
+    const next = list.filter((entry) => entry !== fn)
+    if (next.length === 0) this.listeners.delete(type)
+    else this.listeners.set(type, next)
+  }
+
+  dispatchEvent(type: string, ev: unknown = {}): void {
+    for (const fn of [...(this.listeners.get(type) ?? [])]) {
+      fn(ev)
+    }
+  }
+}
+
 function makeUiSnapshot(overrides: Partial<FleetStatePayload> = {}): FleetStatePayload {
   return {
     snapshot: {
@@ -1316,6 +1340,7 @@ function mountUiHarness(
   } = {}
 ) {
   const doc = new MockDocument()
+  const win = new MockWindow()
   const pluginListeners = new Map<string, ((payload: unknown) => void)[]>()
   const orcaListeners = new Map<string, ((payload: unknown) => void)[]>()
   const disposedSubs: string[] = []
@@ -1330,9 +1355,11 @@ function mountUiHarness(
 
   const g = globalThis as Record<string, unknown>
   const prevDoc = g.document
+  const prevWin = g.window
   const prevOrca = g.orca
 
   g.document = doc
+  g.window = win
   g.orca = {
     plugin: {
       request: async (
@@ -1400,6 +1427,7 @@ function mountUiHarness(
 
   return {
     doc,
+    win,
     requests,
     storageReads,
     storageDeletes,
@@ -1421,6 +1449,8 @@ function mountUiHarness(
       disposeApp()
       if (prevDoc === undefined) delete g.document
       else g.document = prevDoc
+      if (prevWin === undefined) delete g.window
+      else g.window = prevWin
       if (prevOrca === undefined) delete g.orca
       else g.orca = prevOrca
     }
@@ -8825,13 +8855,26 @@ test('bootFleetApp dispose() removes document listeners, disposes Orca subscript
   try {
     await flushMicrotasks()
 
-    const docTypes = ['visibilitychange', 'keydown', 'focusout', 'dragend'] as const
+    const docTypes = [
+      'visibilitychange',
+      'keydown',
+      'focusout',
+      'pointerdown',
+      'mousedown',
+      'pointerup',
+      'mouseup',
+      'pointercancel',
+      'dragend'
+    ] as const
     const savedDocHandlers = new Map<string, (ev: unknown) => void>()
     for (const type of docTypes) {
       const list = ui.doc.listeners.get(type) ?? []
       assert.equal(list.length, 1, `expected 1 document ${type} listener before dispose`)
       savedDocHandlers.set(type, list[0])
     }
+    const savedWindowBlur = (ui.win.listeners.get('blur') ?? [])[0]
+    assert.equal(ui.win.listeners.get('blur')?.length ?? 0, 1, 'expected 1 window blur listener before dispose')
+    assert.ok(savedWindowBlur, 'expected window blur listener before dispose')
 
     const savedUpdated = (ui.pluginListeners.get('fleet.updated') ?? [])[0]
     const savedFocusScope = (ui.pluginListeners.get('fleet.focusScope') ?? [])[0]
@@ -8862,6 +8905,11 @@ test('bootFleetApp dispose() removes document listeners, disposes Orca subscript
         `expected document ${type} listener to be removed on dispose`
       )
     }
+    assert.equal(
+      ui.win.listeners.get('blur')?.length ?? 0,
+      0,
+      'expected window blur listener to be removed on dispose'
+    )
     assert.deepEqual(ui.disposedSubs, ['fleet.updated', 'fleet.focusScope', 'theme'])
     assert.equal(ui.pluginListeners.get('fleet.updated')?.length ?? 0, 0)
     assert.equal(ui.pluginListeners.get('fleet.focusScope')?.length ?? 0, 0)
@@ -8897,7 +8945,13 @@ test('bootFleetApp dispose() removes document listeners, disposes Orca subscript
     ui.doc.hidden = false
     savedDocHandlers.get('visibilitychange')!({})
     savedDocHandlers.get('focusout')!({})
+    savedDocHandlers.get('pointerdown')!({ button: 0 })
+    savedDocHandlers.get('mousedown')!({ button: 0 })
+    savedDocHandlers.get('pointerup')!({})
+    savedDocHandlers.get('mouseup')!({})
+    savedDocHandlers.get('pointercancel')!({})
     savedDocHandlers.get('dragend')!({})
+    savedWindowBlur({})
 
     savedUpdated(
       makeUiSnapshot({
@@ -8984,6 +9038,390 @@ test('bootFleetApp dispose() cancels pending focusout deferred-render timer', as
     assert.ok(!ui.doc.root.textContent.includes('Deferred update cancelled by dispose'))
   } finally {
     ui.cleanup()
+  }
+})
+
+test('deferred focusout re-renders stay paused during >50ms pointer press so Ask, Steer, and Note clicks are not dropped', async () => {
+  let nextTimerId = 1
+  const pendingTimers = new Map<number, { fn: () => void; ms: number }>()
+  const origSetTimeout = globalThis.setTimeout
+  const origClearTimeout = globalThis.clearTimeout
+
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) => {
+    const id = nextTimerId++
+    pendingTimers.set(id, { fn: () => fn(...args), ms })
+    return id as unknown as ReturnType<typeof setTimeout>
+  }) as typeof setTimeout
+
+  globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout> | undefined) => {
+    if (typeof id === 'number') pendingTimers.delete(id)
+  }) as typeof clearTimeout
+
+  const fireTimer = (ms: number): void => {
+    const entry = [...pendingTimers.entries()].find(([, t]) => t.ms === ms)
+    assert.ok(entry, `expected a pending ${ms}ms timer`)
+    pendingTimers.delete(entry[0])
+    entry[1].fn()
+  }
+
+  const baseSnap = makeUiSnapshot({ updatedAt: 1000 })
+  const makeSnapWithAskAndRunTitle = (updatedAt: number, runTitle: string): FleetStatePayload => ({
+    ...baseSnap,
+    updatedAt,
+    snapshot: {
+      ...baseSnap.snapshot,
+      runs: [{ ...baseSnap.snapshot.runs[0], title: runTitle }],
+      asks: [
+        {
+          id: 601,
+          board: 'agent-board',
+          task: 'agent-board-1',
+          kind: 'decision',
+          status: 'open',
+          question: 'Ship pointer press fix?',
+          options: ['Yes', 'Later'],
+          agent: 'worker:1',
+          createdAt: '2026-12-26T12:00:00Z',
+          answer: null,
+          answeredAt: null,
+          answeredVia: null
+        }
+      ]
+    }
+  })
+
+  const ui = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return makeSnapWithAskAndRunTitle(1000, 'work agent-board-1 Initial run')
+    if (method === 'fleet.answerAsk') return { ok: true, message: 'Answered ask' } satisfies ActionResult
+    if (method === 'fleet.steer') return { ok: true, message: 'Sent steer' } satisfies ActionResult
+    if (method === 'fleet.addNote') return { ok: true, message: 'Added note' } satisfies ActionResult
+    if (method === 'fleet.taskDetail') return makeUiTaskDetail(String(input.taskId), 'Pointer Press Task')
+    if (method === 'fleet.runs') return { runs: [], error: null } satisfies RunsListPayload
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    // 1. Ask reply submit: buffered fleet.updated while typing survives >50ms hold, click submits, then 0ms timer flushes
+    const askInput = ui.doc.root
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.getAttribute('placeholder') ?? '').includes('Write a reply'))
+    assert.ok(askInput, 'expected Ask reply input')
+    const answerBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Answer')[0]
+    assert.ok(answerBtn, 'expected Answer button')
+
+    askInput.focus()
+    askInput.value = 'Approve now'
+    askInput.dispatchEvent('input')
+
+    const rootBeforeAskClick = ui.doc.root.children[0]
+    ui.emit('fleet.updated', makeSnapWithAskAndRunTitle(2000, 'work agent-board-1 Deferred Ask Poll'))
+    assert.equal(ui.doc.root.children[0], rootBeforeAskClick)
+    assert.ok(!ui.doc.root.textContent.includes('Deferred Ask Poll'))
+
+    // Simulate >50ms click dwell: pointerdown -> mousedown -> focusout -> 50ms timer fires while held
+    ui.doc.dispatchEvent('pointerdown', { button: 0 })
+    ui.doc.dispatchEvent('mousedown', { button: 0 })
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('focusout')
+    fireTimer(50)
+
+    assert.equal(
+      ui.doc.root.children[0],
+      rootBeforeAskClick,
+      'focusout timer must not replace DOM while pointer is held'
+    )
+    assert.equal(
+      ui.doc.root.contains(answerBtn),
+      true,
+      'Answer button must stay attached until pointer release so browser click fires'
+    )
+    assert.ok(!ui.doc.root.textContent.includes('Deferred Ask Poll'))
+
+    // Release pointer: pointerup -> mouseup -> synchronous click -> 0ms timer flushes deferred update
+    ui.doc.dispatchEvent('pointerup', { button: 0 })
+    ui.doc.dispatchEvent('mouseup', { button: 0 })
+    assert.equal(
+      ui.doc.root.contains(answerBtn),
+      true,
+      'Answer button must still be attached when synchronous click dispatches after mouseup'
+    )
+    answerBtn.click()
+    assert.ok(
+      ui.requests.some(
+        (r) => r.method === 'fleet.answerAsk' && r.input.askId === 601 && r.input.answer === 'Approve now'
+      ),
+      'Answer click must fire before deferred render flushes'
+    )
+
+    fireTimer(0)
+    await flushMicrotasks()
+    assert.ok(
+      ui.doc.root.textContent.includes('Deferred Ask Poll'),
+      'buffered fleet.updated must flush cleanly right after pointer release'
+    )
+
+    // 2. Steer drawer submit + buffered theme pendingRender across >50ms hold
+    const steerBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Steer')[0]
+    assert.ok(steerBtn, 'expected Steer button')
+    steerBtn.click()
+
+    const steerInput = ui.doc.root
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.getAttribute('placeholder') ?? '').includes('Send instruction'))
+    assert.ok(steerInput, 'expected Steer input')
+    const sendBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Send')[0]
+    assert.ok(sendBtn, 'expected Send button')
+
+    steerInput.focus()
+    steerInput.value = 'Run full verify'
+    steerInput.dispatchEvent('input')
+
+    const rootBeforeSteerClick = ui.doc.root.children[0]
+    ui.emitOrca('theme', { theme: 'light' })
+    assert.equal(ui.doc.root.children[0], rootBeforeSteerClick, 'theme update should defer while typing')
+
+    ui.doc.dispatchEvent('mousedown', { button: 0 })
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('focusout')
+    fireTimer(50)
+
+    assert.equal(ui.doc.root.children[0], rootBeforeSteerClick, 'deferred theme render must wait for mouseup')
+    assert.equal(ui.doc.root.contains(sendBtn), true, 'Send button must remain attached during >50ms hold')
+
+    ui.doc.dispatchEvent('mouseup', { button: 0 })
+    sendBtn.click()
+    assert.ok(
+      ui.requests.some(
+        (r) => r.method === 'fleet.steer' && r.input.runId === 'run-1' && r.input.message === 'Run full verify'
+      ),
+      'Send click must fire before deferred render flushes'
+    )
+    fireTimer(0)
+    await flushMicrotasks()
+
+    // 3. Task Detail note submit + buffered toast auto-dismiss across >50ms hold
+    // (Toast from Sent steer is currently visible with a 3500ms timer)
+    assert.equal(ui.doc.root.querySelectorAll('.banner-ok').length, 1)
+    const liveCard = ui.doc.root
+      .querySelectorAll('.card')
+      .find((el) => el.textContent.includes('agent-board-1'))
+    assert.ok(liveCard, 'expected live run card')
+    liveCard.click()
+    await flushMicrotasks()
+
+    const noteInput = ui.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.getAttribute('placeholder') ?? '').includes('Add a note to agent-board-1'))
+    assert.ok(noteInput, 'expected Task Detail note input')
+    const addNoteBtn = ui.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Add Note')[0]
+    assert.ok(addNoteBtn, 'expected Add Note button')
+
+    noteInput.focus()
+    noteInput.value = 'Verified pointer press deferral'
+    noteInput.dispatchEvent('input')
+
+    // Toast expiry arrives while typing -> deferred into pendingRender
+    fireTimer(3500)
+    assert.equal(ui.doc.root.querySelectorAll('.banner-ok').length, 1, 'toast dismissal must stay deferred')
+
+    const rootBeforeNoteClick = ui.doc.root.children[0]
+    ui.doc.dispatchEvent('pointerdown', { button: 0 })
+    ui.doc.dispatchEvent('mousedown', { button: 0 })
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('focusout')
+    fireTimer(50)
+
+    assert.equal(ui.doc.root.children[0], rootBeforeNoteClick, 'deferred toast dismissal must wait for pointer release')
+    assert.equal(ui.doc.root.contains(addNoteBtn), true, 'Add Note button must remain attached during >50ms hold')
+
+    ui.doc.dispatchEvent('pointerup', { button: 0 })
+    ui.doc.dispatchEvent('mouseup', { button: 0 })
+    addNoteBtn.click()
+    assert.ok(
+      ui.requests.some(
+        (r) =>
+          r.method === 'fleet.addNote' &&
+          r.input.taskId === 'agent-board-1' &&
+          r.input.text === 'Verified pointer press deferral'
+      ),
+      'Add Note click must fire before deferred render flushes'
+    )
+    fireTimer(0)
+    await flushMicrotasks()
+  } finally {
+    ui.cleanup()
+    globalThis.setTimeout = origSetTimeout
+    globalThis.clearTimeout = origClearTimeout
+  }
+})
+
+test('deferred updates flush on pointercancel, window blur, and cancel pending pointer release timer on dispose', async () => {
+  let nextTimerId = 1
+  const pendingTimers = new Map<number, { fn: () => void; ms: number }>()
+  const origSetTimeout = globalThis.setTimeout
+  const origClearTimeout = globalThis.clearTimeout
+
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) => {
+    const id = nextTimerId++
+    pendingTimers.set(id, { fn: () => fn(...args), ms })
+    return id as unknown as ReturnType<typeof setTimeout>
+  }) as typeof setTimeout
+
+  globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout> | undefined) => {
+    if (typeof id === 'number') pendingTimers.delete(id)
+  }) as typeof clearTimeout
+
+  const fireTimer = (ms: number): void => {
+    const entry = [...pendingTimers.entries()].find(([, t]) => t.ms === ms)
+    assert.ok(entry, `expected a pending ${ms}ms timer`)
+    pendingTimers.delete(entry[0])
+    entry[1].fn()
+  }
+
+  const baseSnap = makeUiSnapshot({ updatedAt: 1000 })
+  const makeSnap = (updatedAt: number, title: string): FleetStatePayload => ({
+    ...baseSnap,
+    updatedAt,
+    snapshot: {
+      ...baseSnap.snapshot,
+      runs: [{ ...baseSnap.snapshot.runs[0], title }]
+    }
+  })
+
+  const ui = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot') return makeSnap(1000, 'work agent-board-1 Initial')
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const searchInput = () => ui.doc.getElementById('af-global-search')!
+
+    // 1. pointercancel flushes buffered pendingData immediately
+    searchInput().focus()
+    ui.emit('fleet.updated', makeSnap(2000, 'work agent-board-1 Flushed on pointercancel'))
+    ui.doc.dispatchEvent('pointerdown', { button: 0 })
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('focusout')
+    fireTimer(50)
+    assert.ok(!ui.doc.root.textContent.includes('Flushed on pointercancel'))
+
+    ui.doc.dispatchEvent('pointercancel', {})
+    assert.ok(
+      ui.doc.root.textContent.includes('Flushed on pointercancel'),
+      'pointercancel must clear active pointer flag and flush deferred update'
+    )
+
+    // 2. window blur flushes buffered pendingRender (theme change) immediately
+    searchInput().focus()
+    const rootBeforeBlur = ui.doc.root.children[0]
+    ui.emitOrca('theme', { theme: 'light' })
+    ui.doc.dispatchEvent('mousedown', { button: 0 })
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('focusout')
+    fireTimer(50)
+    assert.equal(ui.doc.root.children[0], rootBeforeBlur)
+
+    ui.win.dispatchEvent('blur', {})
+    assert.notEqual(
+      ui.doc.root.children[0],
+      rootBeforeBlur,
+      'window blur must clear active pointer flag and flush deferred render'
+    )
+
+    // 2b. pointerup/mouseup 0ms timer flushes buffered pendingRender (theme) without requiring a button click
+    searchInput().focus()
+    const rootBeforePointerUp = ui.doc.root.children[0]
+    ui.emitOrca('theme', { theme: 'dark' })
+    ui.doc.dispatchEvent('pointerdown', { button: 0 })
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('focusout')
+    fireTimer(50)
+    assert.equal(ui.doc.root.children[0], rootBeforePointerUp)
+
+    ui.doc.dispatchEvent('pointerup', { button: 0 })
+    assert.equal(
+      ui.doc.root.children[0],
+      rootBeforePointerUp,
+      'pointerup must wait for 0ms timer so synchronous click finishes first'
+    )
+    fireTimer(0)
+    assert.notEqual(
+      ui.doc.root.children[0],
+      rootBeforePointerUp,
+      '0ms pointer release timer must flush deferred pendingRender'
+    )
+
+    // 2c. dragend clears pointerActive and flushes deferred update if a native drag suppressed mouseup
+    searchInput().focus()
+    ui.emit('fleet.updated', makeSnap(2500, 'work agent-board-1 Flushed on dragend'))
+    ui.doc.dispatchEvent('mousedown', { button: 0 })
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('focusout')
+    fireTimer(50)
+    assert.ok(!ui.doc.root.textContent.includes('Flushed on dragend'))
+    ui.doc.dispatchEvent('dragend', {})
+    assert.ok(
+      ui.doc.root.textContent.includes('Flushed on dragend'),
+      'dragend must clear active pointer flag and flush deferred update'
+    )
+
+    // 3. Non-primary button (right-click) does not activate pointer deferral
+    searchInput().focus()
+    ui.emit('fleet.updated', makeSnap(3000, 'work agent-board-1 Not blocked by right-click'))
+    ui.doc.dispatchEvent('pointerdown', { button: 2 })
+    ui.doc.dispatchEvent('mousedown', { button: 2 })
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('focusout')
+    fireTimer(50)
+    assert.ok(
+      ui.doc.root.textContent.includes('Not blocked by right-click'),
+      'right-click must not block deferred focusout flush'
+    )
+
+    // 4. dispose() cancels an armed 0ms pointer-release timer and prevents post-dispose renders
+    searchInput().focus()
+    ui.emit('fleet.updated', makeSnap(4000, 'work agent-board-1 Cancelled by dispose'))
+    ui.doc.dispatchEvent('pointerdown', { button: 0 })
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('focusout')
+    fireTimer(50)
+    assert.ok(!ui.doc.root.textContent.includes('Cancelled by dispose'))
+
+    let rendersAfterDispose = 0
+    const origReplaceChildren = ui.doc.root.replaceChildren.bind(ui.doc.root)
+    ui.doc.root.replaceChildren = (...nodes: MockNode[]) => {
+      rendersAfterDispose += 1
+      origReplaceChildren(...nodes)
+    }
+
+    ui.doc.dispatchEvent('pointerup', { button: 0 })
+    assert.ok(
+      [...pendingTimers.values()].some((t) => t.ms === 0),
+      'expected 0ms pointer release timer after pointerup'
+    )
+
+    ui.dispose()
+    assert.equal(
+      [...pendingTimers.values()].some((t) => t.ms === 0),
+      false,
+      'dispose() must cancel pending 0ms pointer release timer'
+    )
+    assert.equal(rendersAfterDispose, 0)
+    assert.ok(!ui.doc.root.textContent.includes('Cancelled by dispose'))
+  } finally {
+    ui.cleanup()
+    globalThis.setTimeout = origSetTimeout
+    globalThis.clearTimeout = origClearTimeout
   }
 })
 

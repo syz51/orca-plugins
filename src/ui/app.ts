@@ -317,6 +317,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   let cancelConfirmTimer: ReturnType<typeof setTimeout> | null = null
   let clockTimer: ReturnType<typeof setInterval> | null = null
   let focusoutTimer: ReturnType<typeof setTimeout> | null = null
+  let pointerReleaseTimer: ReturnType<typeof setTimeout> | null = null
+  let pointerActive = false
   let disposed = false
   let searchSeq = 0
   let pendingRender = false
@@ -371,7 +373,21 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   }
 
   function isDeferringRender(): boolean {
-    return isTypingInField() || activeDrag !== null
+    return isTypingInField() || activeDrag !== null || pointerActive
+  }
+
+  function clearPointerReleaseTimer(): void {
+    if (pointerReleaseTimer) {
+      clearTimeout(pointerReleaseTimer)
+      pointerReleaseTimer = null
+    }
+  }
+
+  function clearPointerActive(flush: boolean): void {
+    clearPointerReleaseTimer()
+    if (!pointerActive) return
+    pointerActive = false
+    if (flush) flushDeferredRender()
   }
 
   function flushDeferredRender(): void {
@@ -400,6 +416,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       removeClass(activeDrag.sourceEl, 'is-dragging')
       activeDrag = null
     }
+    clearPointerActive(false)
     if (flush) flushDeferredRender()
   }
 
@@ -654,15 +671,56 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     }, 50)
   }
 
+  const onDocumentPointerDown = (ev: Event): void => {
+    if (disposed) return
+    const button = (ev as MouseEvent | undefined)?.button
+    if (typeof button === 'number' && button !== 0) return
+    clearPointerReleaseTimer()
+    pointerActive = true
+  }
+
+  const onDocumentPointerUp = (): void => {
+    if (disposed || !pointerActive) return
+    clearPointerReleaseTimer()
+    pointerReleaseTimer = setTimeout(() => {
+      pointerReleaseTimer = null
+      if (disposed) return
+      pointerActive = false
+      flushDeferredRender()
+    }, 0)
+  }
+
+  const onDocumentPointerCancel = (): void => {
+    if (disposed) return
+    clearPointerActive(true)
+  }
+
+  const onWindowBlur = (): void => {
+    if (disposed) return
+    clearPointerActive(true)
+  }
+
   const onDocumentDragEnd = (): void => {
     if (disposed) return
-    if (activeDrag) endBoardDrag()
+    if (activeDrag) {
+      endBoardDrag()
+    } else if (pointerActive) {
+      clearPointerActive(true)
+    }
   }
+
+  const win = typeof window !== 'undefined' ? window : null
 
   document.addEventListener('visibilitychange', onDocumentVisibilityChange)
   document.addEventListener('keydown', onDocumentKeyDown)
   document.addEventListener('focusout', onDocumentFocusOut)
+  document.addEventListener('pointerdown', onDocumentPointerDown, true)
+  document.addEventListener('mousedown', onDocumentPointerDown, true)
+  document.addEventListener('pointerup', onDocumentPointerUp, true)
+  document.addEventListener('mouseup', onDocumentPointerUp, true)
+  document.addEventListener('pointercancel', onDocumentPointerCancel, true)
   document.addEventListener('dragend', onDocumentDragEnd)
+  win?.addEventListener('blur', onWindowBlur)
 
   function dismissToast(): void {
     if (toastTimer) {
@@ -4623,13 +4681,20 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       clearTimeout(focusoutTimer)
       focusoutTimer = null
     }
+    clearPointerActive(false)
     clearDropIndicator()
     activeDrag = null
     pendingRender = false
     document.removeEventListener('visibilitychange', onDocumentVisibilityChange)
     document.removeEventListener('keydown', onDocumentKeyDown)
     document.removeEventListener('focusout', onDocumentFocusOut)
+    document.removeEventListener('pointerdown', onDocumentPointerDown, true)
+    document.removeEventListener('mousedown', onDocumentPointerDown, true)
+    document.removeEventListener('pointerup', onDocumentPointerUp, true)
+    document.removeEventListener('mouseup', onDocumentPointerUp, true)
+    document.removeEventListener('pointercancel', onDocumentPointerCancel, true)
     document.removeEventListener('dragend', onDocumentDragEnd)
+    win?.removeEventListener('blur', onWindowBlur)
     fleetUpdatedSub?.dispose?.()
     fleetFocusScopeSub?.dispose?.()
     themeSub?.dispose?.()
