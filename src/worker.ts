@@ -410,6 +410,11 @@ export function createWorker(
     let inFlight: Promise<FleetStatePayload> | null = null
     let activePollController: AbortController | null = null
     let pendingFreshRefresh: Promise<FleetStatePayload> | null = null
+    let settingsReloading = false
+    let settingsReloadDeferred: {
+      promise: Promise<FleetStatePayload>
+      resolve: (value: FleetStatePayload) => void
+    } | null = null
     let settingsSeq = 0
     let workspaceSyncSeq = 0
     let registeredAgentId: string | null = null
@@ -715,6 +720,9 @@ export function createWorker(
       if (disposed) {
         return Promise.resolve(buildState())
       }
+      if (settingsReloading && settingsReloadDeferred) {
+        return raceWithAbort(settingsReloadDeferred.promise, signal)
+      }
 
       let target: Promise<FleetStatePayload>
       if (fresh) {
@@ -728,6 +736,9 @@ export function createWorker(
             }
             if (disposed) {
               return buildState()
+            }
+            if (settingsReloading && settingsReloadDeferred) {
+              return settingsReloadDeferred.promise
             }
             return runSinglePoll()
           })
@@ -850,14 +861,32 @@ export function createWorker(
       }
     }
 
-    const restartTimer = (): void => {
+    const ensureSettingsReloadDeferred = (): {
+      promise: Promise<FleetStatePayload>
+      resolve: (value: FleetStatePayload) => void
+    } => {
+      if (!settingsReloadDeferred) {
+        let resolve!: (value: FleetStatePayload) => void
+        const promise = new Promise<FleetStatePayload>((r) => {
+          resolve = r
+        })
+        settingsReloadDeferred = { promise, resolve }
+      }
+      return settingsReloadDeferred
+    }
+
+    const stopTimer = (): void => {
       if (pollTimer) {
         clearInterval(pollTimer)
         pollTimer = null
       }
+    }
+
+    const restartTimer = (): void => {
+      stopTimer()
       if (opts.disableTimer || disposed) return
       pollTimer = setInterval(() => {
-        if (!disposed) void refresh()
+        if (!disposed && !settingsReloading) void refresh()
       }, settings.pollIntervalSec * 1000)
     }
 
@@ -1652,32 +1681,45 @@ export function createWorker(
     orca.settings.onDidChange(() => {
       if (disposed) return
       const gen = ++authGeneration
+      settingsReloading = true
+      ensureSettingsReloadDeferred()
+      stopTimer()
       detectedApproverHomes.clear()
       registeredAgentId = null
       secretsFallbackLoggedKey = null
       activePollController?.abort()
       activePollController = null
       client.close()
-      void loadSettings().then(() => {
+      void loadSettings().then(async () => {
         if (disposed || authGeneration !== gen) return
+        settingsReloading = false
         restartTimer()
-        return refresh({ fresh: true })
+        const payload = await refresh({ fresh: true })
+        if (disposed || authGeneration !== gen) return
+        if (settingsReloadDeferred) {
+          const deferred = settingsReloadDeferred
+          settingsReloadDeferred = null
+          deferred.resolve(payload)
+        }
       })
     })
 
     activeStop = () => {
       disposed = true
-      if (pollTimer) {
-        clearInterval(pollTimer)
-        pollTimer = null
-      }
+      stopTimer()
       activePollController?.abort()
       activePollController = null
       client.close()
+      if (settingsReloadDeferred) {
+        const deferred = settingsReloadDeferred
+        settingsReloadDeferred = null
+        settingsReloading = false
+        deferred.resolve(buildState())
+      }
     }
 
     void initPromise.then(() => {
-      if (disposed) return
+      if (disposed || settingsReloading || authGeneration > 0) return
       restartTimer()
       return refresh()
     })

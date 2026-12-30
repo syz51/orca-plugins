@@ -10705,3 +10705,413 @@ test('dashboard boot document and requestedScope reads do not clobber live fleet
     }
   }
 })
+
+test('settings.onDidChange cancels stale pendingFreshRefresh during reload and waits for updated settings', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-settings-pending-fresh-'))
+  const userHomeV1 = join(tmp, 'user-v1')
+  const userHomeV2 = join(tmp, 'user-v2')
+  mkdirSync(userHomeV1, { recursive: true })
+  mkdirSync(userHomeV2, { recursive: true })
+  writeFileSync(join(userHomeV1, 'token'), 'user-token-v1\n', 'utf8')
+  writeFileSync(join(userHomeV2, 'token'), 'user-token-v2\n', 'utf8')
+
+  try {
+    const settingsV1 = {
+      boardBin: '/opt/board-v1',
+      boardUserHome: userHomeV1,
+      boardWebUrl: 'https://v1.example.test',
+      pollIntervalSec: 15,
+      notifyOnNewAsk: false,
+      autoFollowWorkspace: false
+    }
+    const settingsV2 = {
+      boardBin: '/opt/board-v2',
+      boardUserHome: userHomeV2,
+      boardWebUrl: 'https://v2.example.test',
+      pollIntervalSec: 20,
+      notifyOnNewAsk: false,
+      autoFollowWorkspace: false
+    }
+
+    let settingsCallCount = 0
+    let resolveReloadSettings!: (value: Record<string, unknown>) => void
+    const reloadSettingsPromise = new Promise<Record<string, unknown>>((resolve) => {
+      resolveReloadSettings = resolve
+    })
+
+    let pollCounter = 0
+    const pollHistory: { pollNum: number; bin: string; aborted: boolean }[] = []
+    const secretsCalls: { bin: string; boardHome?: string }[] = []
+
+    let gate2StartedResolve!: () => void
+    const gate2Started = new Promise<void>((resolve) => {
+      gate2StartedResolve = resolve
+    })
+
+    const runner: CliRunner = async (bin, args, options) => {
+      const cmd = args[0]
+      if (cmd === 'secrets') {
+        secretsCalls.push({ bin, boardHome: options.env.BOARD_HOME })
+        return { stdout: '[]', stderr: '' }
+      }
+      if (cmd === 'runs') {
+        const pollNum = ++pollCounter
+        const record = { pollNum, bin, aborted: false }
+        pollHistory.push(record)
+        if (pollNum === 2) {
+          gate2StartedResolve()
+          await new Promise<void>((_resolve, reject) => {
+            const onAbort = () => {
+              record.aborted = true
+              reject(new Error('Request cancelled'))
+            }
+            if (options.signal?.aborted) {
+              onAbort()
+              return
+            }
+            options.signal?.addEventListener('abort', onAbort, { once: true })
+          })
+        }
+        return { stdout: '[]', stderr: '' }
+      }
+      if (cmd === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    let onSettingsChange: (() => void) | null = null
+    const triggerSettingsChange = (): void => {
+      assert.ok(onSettingsChange, 'expected settings.onDidChange listener')
+      onSettingsChange()
+    }
+    const posted: { event: string; payload: unknown }[] = []
+    const handlers = new Map<
+      string,
+      (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+    >()
+    const fakeOrca = {
+      settings: {
+        get: async () => {
+          settingsCallCount += 1
+          if (settingsCallCount === 1) return { ...settingsV1 }
+          return reloadSettingsPromise
+        },
+        onDidChange: (cb: () => void) => {
+          onSettingsChange = cb
+          return () => undefined
+        }
+      },
+      storage: {
+        get: async () => null,
+        set: async () => undefined,
+        delete: async () => undefined
+      },
+      host: {
+        call: async () => ({ workspaces: [], truncated: false })
+      },
+      panels: {
+        handle: (
+          name: string,
+          fn: (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+        ) => {
+          handlers.set(name, fn)
+        },
+        post: (event: string, payload: unknown) => {
+          posted.push({ event, payload })
+        }
+      },
+      commands: { register: () => undefined },
+      events: { on: () => undefined },
+      log: () => undefined
+    }
+
+    createWorker({ runner, home: tmp, disableTimer: true })(fakeOrca as never)
+
+    try {
+      const initial = (await handlers.get('fleet.snapshot')!({}, {})) as FleetStatePayload
+      assert.equal(initial.webUrl, 'https://v1.example.test')
+      assert.equal(pollCounter, 1)
+
+      // Start poll #2 (inFlight) and queue pendingFreshRefresh behind it
+      const inFlightPoll2 = handlers.get('fleet.refresh')!({}, {}) as Promise<FleetStatePayload>
+      await gate2Started
+
+      let queuedSettled = false
+      const queuedFreshPromise = (
+        handlers.get('fleet.refresh')!({}, {}) as Promise<FleetStatePayload>
+      ).then((state) => {
+        queuedSettled = true
+        return state
+      })
+
+      // Trigger settings.onDidChange while poll #2 + pendingFreshRefresh are active and loadSettings() is pending
+      const postedBeforeChange = posted.length
+      const secretsCountBeforeChange = secretsCalls.length
+      triggerSettingsChange()
+
+      // Aborting poll #2 settles inFlightPoll2 immediately, while loadSettings() has NOT resolved yet
+      await inFlightPoll2
+      await new Promise((r) => setTimeout(r, 20))
+
+      assert.equal(pollHistory[1]?.aborted, true, 'poll #2 must be aborted by settings.onDidChange')
+      assert.equal(
+        pollCounter,
+        2,
+        'queued pendingFreshRefresh must NOT start a poll with stale settings before loadSettings() resolves'
+      )
+      assert.equal(
+        secretsCalls.length,
+        secretsCountBeforeChange,
+        'no secrets poll may start with stale boardUserHome during reload'
+      )
+      assert.equal(queuedSettled, false, 'queued fresh refresh must wait for post-reload poll')
+      assert.equal(posted.length, postedBeforeChange, 'no stale fleet.updated may be posted during reload')
+
+      // A refresh invoked mid-reload must also wait for reload, and honor caller AbortSignal cancellation
+      const midReloadAbort = new AbortController()
+      const abortedMidReload = handlers.get('fleet.refresh')!({}, { signal: midReloadAbort.signal })
+      midReloadAbort.abort()
+      await assert.rejects(
+        abortedMidReload,
+        (err: unknown) => err instanceof Error && err.name === 'AbortError'
+      )
+
+      let midReloadSettled = false
+      const midReloadFresh = (
+        handlers.get('fleet.refresh')!({}, {}) as Promise<FleetStatePayload>
+      ).then((state) => {
+        midReloadSettled = true
+        return state
+      })
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(pollCounter, 2, 'mid-reload refresh must not start a poll before loadSettings() resolves')
+      assert.equal(midReloadSettled, false)
+
+      // Resolve loadSettings() with v2 settings: a single post-reload poll #3 runs with v2 settings
+      resolveReloadSettings({ ...settingsV2 })
+      const [queuedState, midReloadState] = await Promise.all([queuedFreshPromise, midReloadFresh])
+
+      assert.equal(pollCounter, 3, 'exactly one post-reload poll #3 should run')
+      assert.deepEqual(
+        pollHistory.map((p) => p.bin),
+        ['/opt/board-v1', '/opt/board-v1', '/opt/board-v2']
+      )
+      assert.deepEqual(
+        secretsCalls.slice(secretsCountBeforeChange),
+        [{ bin: '/opt/board-v2', boardHome: userHomeV2 }]
+      )
+      assert.equal(queuedState.webUrl, 'https://v2.example.test')
+      assert.equal(midReloadState.webUrl, 'https://v2.example.test')
+      assert.equal(posted.length, postedBeforeChange + 1)
+      assert.equal((posted[posted.length - 1].payload as FleetStatePayload).webUrl, 'https://v2.example.test')
+    } finally {
+      deactivate()
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('settings.onDidChange immediately clears pollTimer, converges rapid consecutive changes on one final poll, and cleans up on deactivate', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-settings-timer-rapid-'))
+  const g = globalThis as unknown as {
+    setInterval: typeof setInterval
+    clearInterval: typeof clearInterval
+  }
+  const realSetInterval = g.setInterval
+  const realClearInterval = g.clearInterval
+
+  interface FakeIntervalEntry {
+    id: number
+    fn: () => void
+    ms: number
+    cleared: boolean
+  }
+  const intervals: FakeIntervalEntry[] = []
+  let nextIntervalId = 1
+
+  g.setInterval = ((fn: () => void, ms?: number) => {
+    const entry: FakeIntervalEntry = {
+      id: nextIntervalId++,
+      fn,
+      ms: Number(ms ?? 0),
+      cleared: false
+    }
+    intervals.push(entry)
+    return entry.id as unknown as ReturnType<typeof setInterval>
+  }) as typeof setInterval
+  g.clearInterval = ((id: ReturnType<typeof setInterval>) => {
+    const entry = intervals.find((e) => e.id === (id as unknown as number))
+    if (entry) entry.cleared = true
+  }) as typeof clearInterval
+
+  try {
+    const activeIntervals = () => intervals.filter((e) => !e.cleared)
+    const deferredGets: ((val: Record<string, unknown>) => void)[] = []
+    let settingsGetCount = 0
+
+    const pollBins: string[] = []
+    const runner: CliRunner = async (bin, args) => {
+      if (args[0] === 'runs') {
+        pollBins.push(bin)
+        return { stdout: '[]', stderr: '' }
+      }
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    let onSettingsChange: (() => void) | null = null
+    const triggerSettingsChange = (): void => {
+      assert.ok(onSettingsChange, 'expected settings.onDidChange callback')
+      onSettingsChange()
+    }
+    const handlers = new Map<
+      string,
+      (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+    >()
+    const fakeOrca = {
+      settings: {
+        get: async () => {
+          settingsGetCount += 1
+          if (settingsGetCount === 1) {
+            return {
+              boardBin: '/opt/board-v1',
+              boardUserHome: join(tmp, 'missing-user'),
+              boardWebUrl: 'https://v1.example.test',
+              pollIntervalSec: 10,
+              notifyOnNewAsk: false,
+              autoFollowWorkspace: false
+            }
+          }
+          return new Promise<Record<string, unknown>>((resolve) => {
+            deferredGets.push(resolve)
+          })
+        },
+        onDidChange: (cb: () => void) => {
+          onSettingsChange = cb
+          return () => undefined
+        }
+      },
+      storage: {
+        get: async () => null,
+        set: async () => undefined,
+        delete: async () => undefined
+      },
+      host: {
+        call: async () => ({ workspaces: [], truncated: false })
+      },
+      panels: {
+        handle: (
+          name: string,
+          fn: (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>
+        ) => {
+          handlers.set(name, fn)
+        },
+        post: () => undefined
+      },
+      commands: { register: () => undefined },
+      events: { on: () => undefined },
+      log: () => undefined
+    }
+
+    createWorker({ runner, home: tmp, disableTimer: false })(fakeOrca as never)
+
+    try {
+      const initial = (await handlers.get('fleet.snapshot')!({}, {})) as FleetStatePayload
+      assert.equal(initial.webUrl, 'https://v1.example.test')
+      await flushMicrotasks()
+
+      assert.equal(activeIntervals().length, 1, 'initial pollTimer should be active after startup')
+      assert.equal(activeIntervals()[0]?.ms, 10000)
+      assert.deepEqual(pollBins, ['/opt/board-v1'])
+
+      const firstTimerCallback = activeIntervals()[0]!.fn
+
+      // Trigger 3 rapid consecutive settings changes
+      triggerSettingsChange()
+      assert.equal(activeIntervals().length, 0, 'pollTimer must be cleared immediately on settings.onDidChange')
+      assert.equal(intervals[0]?.cleared, true)
+
+      // Even if a coinciding timer tick fires while reload is pending, no stale poll may run
+      firstTimerCallback()
+      await flushMicrotasks()
+      assert.deepEqual(pollBins, ['/opt/board-v1'], 'timer tick during reload must not poll with stale settings')
+
+      triggerSettingsChange()
+      triggerSettingsChange()
+      assert.equal(deferredGets.length, 3, 'three rapid changes should issue three settings.get() calls')
+      assert.equal(activeIntervals().length, 0, 'pollTimer must remain cleared across consecutive changes')
+
+      // Resolve #2 and #1 out of order before #3 (final)
+      deferredGets[1]!({
+        boardBin: '/opt/board-v3',
+        boardUserHome: join(tmp, 'missing-user'),
+        boardWebUrl: 'https://v3.example.test',
+        pollIntervalSec: 20,
+        notifyOnNewAsk: false,
+        autoFollowWorkspace: false
+      })
+      deferredGets[0]!({
+        boardBin: '/opt/board-v2',
+        boardUserHome: join(tmp, 'missing-user'),
+        boardWebUrl: 'https://v2.example.test',
+        pollIntervalSec: 12,
+        notifyOnNewAsk: false,
+        autoFollowWorkspace: false
+      })
+      await flushMicrotasks()
+      await new Promise((r) => setTimeout(r, 15))
+
+      assert.equal(activeIntervals().length, 0, 'stale loadSettings() resolutions must not restart pollTimer')
+      assert.deepEqual(pollBins, ['/opt/board-v1'], 'stale loadSettings() resolutions must not trigger polls')
+
+      // Resolve final change #3: timer restarts once with 30s interval and a single fresh poll runs with v4
+      deferredGets[2]!({
+        boardBin: '/opt/board-v4',
+        boardUserHome: join(tmp, 'missing-user'),
+        boardWebUrl: 'https://v4.example.test',
+        pollIntervalSec: 30,
+        notifyOnNewAsk: false,
+        autoFollowWorkspace: false
+      })
+      for (let i = 0; i < 40 && pollBins.length < 2; i += 1) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      await flushMicrotasks()
+
+      assert.equal(activeIntervals().length, 1, 'pollTimer must restart once after latest loadSettings() resolves')
+      assert.equal(activeIntervals()[0]?.ms, 30000)
+      assert.deepEqual(pollBins, ['/opt/board-v1', '/opt/board-v4'])
+      const latest = (await handlers.get('fleet.snapshot')!({}, {})) as FleetStatePayload
+      assert.equal(latest.webUrl, 'https://v4.example.test')
+
+      // Trigger another reload and call deactivate() before loadSettings() resolves:
+      // waiting refresh callers must settle cleanly and late resolution must not restart timer or poll
+      triggerSettingsChange()
+      assert.equal(activeIntervals().length, 0)
+      assert.equal(deferredGets.length, 4)
+
+      const waitingDuringDispose = handlers.get('fleet.refresh')!({}, {}) as Promise<FleetStatePayload>
+      deactivate()
+      const disposedState = await waitingDuringDispose
+      assert.equal(disposedState.webUrl, 'https://v4.example.test')
+
+      deferredGets[3]!({
+        boardBin: '/opt/board-v5',
+        boardUserHome: join(tmp, 'missing-user'),
+        boardWebUrl: 'https://v5.example.test',
+        pollIntervalSec: 45,
+        notifyOnNewAsk: false,
+        autoFollowWorkspace: false
+      })
+      await flushMicrotasks()
+      assert.equal(activeIntervals().length, 0, 'late loadSettings() after deactivate must not restart pollTimer')
+      assert.deepEqual(pollBins, ['/opt/board-v1', '/opt/board-v4'])
+    } finally {
+      deactivate()
+    }
+  } finally {
+    g.setInterval = realSetInterval
+    g.clearInterval = realClearInterval
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
