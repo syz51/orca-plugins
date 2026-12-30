@@ -62,6 +62,7 @@ import {
   partitionBoardTiers,
   partitionFleetWork,
   reorderBoardGroup,
+  resolveBoardActiveTasks,
   taskTierBadge
 } from './ui/present'
 import { bootFleetApp } from './ui/app'
@@ -12300,5 +12301,268 @@ test('fleet.togglePause rejects closed boards and no-op pause/resume responses e
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('resolveBoardActiveTasks prevents stale resurrection and merges truncated snapshots without dropping tasks', () => {
+  const makeBoard = (doing: number, review: number) => ({
+    slug: 'agent-board',
+    counts: { open: 2, doing, review, blocked: 0, done: 5, dropped: 0, ready: 1, readyAuto: 1 }
+  })
+
+  const snapDoingFresh = {
+    ...makeUiTask('agent-board-10', 'Fresh title from snapshot', 'agent-board'),
+    status: 'doing',
+    updatedAt: '2026-12-30T12:05:00Z'
+  }
+  const detailDoingStale = {
+    ...makeUiTask('agent-board-10', 'Stale title from boardDetail', 'agent-board'),
+    status: 'doing',
+    updatedAt: '2026-12-30T12:00:00Z'
+  }
+  const detailReviewTruncated = {
+    ...makeUiTask('agent-board-11', 'Truncated review task', 'agent-board'),
+    status: 'review',
+    prUrl: 'https://github.com/syz51/agent-board/pull/701',
+    updatedAt: '2026-12-30T12:02:00Z'
+  }
+  const detailDoingTruncated = {
+    ...makeUiTask('agent-board-12', 'Truncated doing task', 'agent-board'),
+    status: 'doing',
+    updatedAt: '2026-12-30T12:01:00Z'
+  }
+  const detailOpenTask = {
+    ...makeUiTask('agent-board-13', 'Open queue task', 'agent-board'),
+    status: 'open'
+  }
+  const otherBoardDoing = {
+    ...makeUiTask('dotfiles-99', 'Other board doing task', 'dotfiles'),
+    status: 'doing'
+  }
+
+  // 1. Stale resurrection guard: counts.doing + counts.review === 0 always returns []
+  assert.deepEqual(
+    resolveBoardActiveTasks(
+      makeBoard(0, 0),
+      [otherBoardDoing],
+      [detailDoingStale, detailReviewTruncated, detailOpenTask],
+      false
+    ),
+    []
+  )
+
+  // 2. Snapshot already satisfies expected count: prefer snapBoardActive and do not resurrect extra stale detail tasks
+  const fullSnap = resolveBoardActiveTasks(
+    makeBoard(1, 0),
+    [snapDoingFresh, otherBoardDoing],
+    [detailDoingStale, detailReviewTruncated],
+    false
+  )
+  assert.deepEqual(
+    fullSnap.map((t) => [t.id, t.title]),
+    [['agent-board-10', 'Fresh title from snapshot']]
+  )
+
+  // 3. Truncated snapshot (1 of 3 active tasks present): merge with detailActive, dedupe by ID preferring snapshot
+  const mergedTruncated = resolveBoardActiveTasks(
+    makeBoard(2, 1),
+    [snapDoingFresh, otherBoardDoing],
+    [detailDoingStale, detailReviewTruncated, detailDoingTruncated, detailOpenTask, otherBoardDoing],
+    false
+  )
+  assert.deepEqual(
+    mergedTruncated.map((t) => [t.id, t.title]),
+    [
+      ['agent-board-10', 'Fresh title from snapshot'],
+      ['agent-board-11', 'Truncated review task'],
+      ['agent-board-12', 'Truncated doing task']
+    ]
+  )
+
+  // 4. Empty snapBoardActive (e.g. failed optional activeTasks fetch or other boards filled limit=40) with positive counts
+  const mergedFromDetailOnly = resolveBoardActiveTasks(
+    makeBoard(1, 1),
+    [otherBoardDoing],
+    [detailDoingStale, detailReviewTruncated, detailOpenTask],
+    false
+  )
+  assert.deepEqual(
+    mergedFromDetailOnly.map((t) => t.id),
+    ['agent-board-10', 'agent-board-11']
+  )
+
+  // 5. When detail has an error or is missing, keep available snapBoardActive without merging errored detailTasks
+  assert.deepEqual(
+    resolveBoardActiveTasks(
+      makeBoard(2, 1),
+      [snapDoingFresh],
+      [detailDoingStale, detailReviewTruncated],
+      true
+    ).map((t) => t.id),
+    ['agent-board-10']
+  )
+  assert.deepEqual(
+    resolveBoardActiveTasks(makeBoard(2, 1), [snapDoingFresh], undefined, false).map((t) => t.id),
+    ['agent-board-10']
+  )
+})
+
+test('Board Zoom renders merged truncated active tasks and clears Active Now without stale resurrection on fleet.updated', async () => {
+  const snapSharedTask = {
+    ...makeUiTask('agent-board-20', 'Shared task (fresh snapshot)', 'agent-board'),
+    status: 'review',
+    prUrl: 'https://github.com/syz51/agent-board/pull/820',
+    updatedAt: '2026-12-30T12:10:00Z'
+  }
+  const detailSharedTaskStale = {
+    ...makeUiTask('agent-board-20', 'Shared task (older detail)', 'agent-board'),
+    status: 'doing',
+    prUrl: null,
+    updatedAt: '2026-12-30T12:00:00Z'
+  }
+  const detailTruncatedReview = {
+    ...makeUiTask('agent-board-21', 'Truncated review task', 'agent-board'),
+    status: 'review',
+    prUrl: 'https://github.com/syz51/agent-board/pull/821',
+    updatedAt: '2026-12-30T12:05:00Z'
+  }
+  const detailTruncatedDoing = {
+    ...makeUiTask('agent-board-22', 'Truncated doing task', 'agent-board'),
+    status: 'doing',
+    updatedAt: '2026-12-30T12:04:00Z'
+  }
+
+  const initialPayload = makeUiSnapshot({
+    updatedAt: 1000,
+    snapshot: {
+      ...makeUiSnapshot().snapshot,
+      runs: [],
+      boards: [
+        {
+          ...makeUiSnapshot().snapshot.boards[0],
+          counts: {
+            open: 1,
+            doing: 1,
+            review: 2,
+            blocked: 0,
+            done: 1,
+            dropped: 0,
+            ready: 1,
+            readyAuto: 1
+          }
+        }
+      ],
+      // Simulates fleet-wide limit=40 truncation: only 1 of 3 active board tasks appears in snapshot.activeTasks
+      activeTasks: [snapSharedTask]
+    }
+  })
+
+  let detailCallCount = 0
+  const pendingDetailResolvers: ((payload: BoardDetailPayload) => void)[] = []
+
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return initialPayload
+    if (method === 'fleet.boardDetail') {
+      detailCallCount += 1
+      if (detailCallCount === 1) {
+        return {
+          board: String(input.board ?? ''),
+          tasks: [detailSharedTaskStale, detailTruncatedReview, detailTruncatedDoing],
+          iceboxTasks: [],
+          recentDone: [],
+          recentDropped: [],
+          error: null
+        } satisfies BoardDetailPayload
+      }
+      // Keep the second silent refresh pending to simulate cached stale boardDetail during snapshot update
+      return new Promise<BoardDetailPayload>((resolve) => {
+        pendingDetailResolvers.push(resolve)
+      })
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const boardBtn = dash.doc.root.findAll(
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('data-board-slug') === 'agent-board'
+    )[0]
+    assert.ok(boardBtn, 'expected agent-board nav button')
+    boardBtn.click()
+    await flushMicrotasks()
+
+    const findActiveSection = () =>
+      dash.doc.root
+        .findAll((el) => el.className.includes('section-block'))
+        .find((el) => el.textContent.includes('Active Now'))
+
+    // 1. Truncation-merge in Board Zoom: all 3 active tasks render, deduped with fresh snapshot version winning
+    const activeSection = findActiveSection()
+    assert.ok(activeSection, 'expected Active Now section in Board Zoom')
+    assert.ok(
+      activeSection.textContent.includes('0 running · 3 waiting'),
+      `expected 3 waiting tasks in Active Now, got: ${activeSection.textContent}`
+    )
+    assert.ok(activeSection.textContent.includes('Shared task (fresh snapshot)'))
+    assert.ok(!activeSection.textContent.includes('Shared task (older detail)'))
+    assert.ok(activeSection.textContent.includes('Truncated review task'))
+    assert.ok(activeSection.textContent.includes('Truncated doing task'))
+
+    // 2. Stale-resurrection guard in Board Zoom: newer snapshot reports 0 active tasks while cached boardDetail is stale
+    dash.emit(
+      'fleet.updated',
+      makeUiSnapshot({
+        updatedAt: 2000,
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          runs: [],
+          boards: [
+            {
+              ...makeUiSnapshot().snapshot.boards[0],
+              counts: {
+                open: 1,
+                doing: 0,
+                review: 0,
+                blocked: 0,
+                done: 4,
+                dropped: 0,
+                ready: 1,
+                readyAuto: 1
+              }
+            }
+          ],
+          activeTasks: []
+        }
+      })
+    )
+    await flushMicrotasks()
+
+    assert.equal(detailCallCount, 2, 'expected silent boardDetail refresh to be in-flight')
+    const clearedSection = findActiveSection()
+    assert.ok(clearedSection, 'expected Active Now section after fleet.updated')
+    assert.ok(
+      clearedSection.textContent.includes('0 running · 0 waiting'),
+      `expected 0 waiting after counts dropped to 0, got: ${clearedSection.textContent}`
+    )
+    assert.ok(clearedSection.textContent.includes('No active runs on agent-board.'))
+    assert.ok(!clearedSection.textContent.includes('Shared task'))
+    assert.ok(!clearedSection.textContent.includes('Truncated review task'))
+    assert.ok(!clearedSection.textContent.includes('Truncated doing task'))
+
+    // Resolve pending detail request cleanly before teardown
+    for (const resolve of pendingDetailResolvers) {
+      resolve({
+        board: 'agent-board',
+        tasks: [],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      })
+    }
+    await flushMicrotasks()
+  } finally {
+    dash.cleanup()
   }
 })
