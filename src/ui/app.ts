@@ -320,6 +320,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   let pointerReleaseTimer: ReturnType<typeof setTimeout> | null = null
   let pointerActive = false
   let disposed = false
+  let scopeSeq = 0
   let searchSeq = 0
   let pendingRender = false
   let manualRefreshCount = 0
@@ -894,6 +895,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     state.searchQuery = query
     if (opts.board !== undefined) state.searchBoard = opts.board
     if (opts.switchScope !== false && state.scope !== 'search') {
+      scopeSeq += 1
       state.prevScopeBeforeSearch = state.scope
       state.scope = 'search'
     }
@@ -1206,6 +1208,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
 
   function selectScope(nextScope: string): void {
     if (disposed) return
+    scopeSeq += 1
     state.scope = nextScope
     state.queueFilter = ''
     state.queuePriority = ''
@@ -4617,12 +4620,13 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
 
   startClock()
 
+  const bootScopeSeq = scopeSeq
   void (async () => {
     if (surface === 'dashboard' && orca.document) {
       try {
         const doc = await orca.document.get()
         if (disposed) return
-        if (doc.content.kind === 'text' && doc.content.text.trim()) {
+        if (scopeSeq === bootScopeSeq && doc.content.kind === 'text' && doc.content.text.trim()) {
           const parsed = JSON.parse(doc.content.text) as { scope?: string }
           if (typeof parsed.scope === 'string' && parsed.scope) {
             state.scope = parsed.scope
@@ -4638,7 +4642,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         const requested = await orca.storage.get('requestedScope')
         if (disposed) return
         if (typeof requested === 'string' && requested) {
-          state.scope = requested
+          if (scopeSeq === bootScopeSeq) {
+            state.scope = requested
+          }
           await orca.storage.delete('requestedScope')
           if (disposed) return
         }
@@ -4655,9 +4661,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       if (disposed) return
       applyIncomingData(initial)
       if (state.scope === 'runs') {
-        void loadRuns()
+        void loadRuns({ silent: Boolean(state.runsList) })
       } else if (!STATIC_SCOPES.has(state.scope)) {
-        void loadBoardDetail(state.scope)
+        void loadBoardDetail(state.scope, { silent: Boolean(state.boardDetail[state.scope]) })
       }
     } catch (err) {
       if (disposed) return
