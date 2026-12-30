@@ -12566,3 +12566,128 @@ test('Board Zoom renders merged truncated active tasks and clears Active Now wit
     dash.cleanup()
   }
 })
+
+test('All Fleet Dashboard shows overflow button only when >8 open asks exist and navigates to Needs You with all open asks', async () => {
+  const makeOpenAsks = (count: number) =>
+    Array.from({ length: count }, (_, idx) => ({
+      id: idx + 1,
+      board: 'agent-board',
+      task: `agent-board-${idx + 1}`,
+      kind: 'decision',
+      status: 'open',
+      question: `Open ask question #${idx + 1}`,
+      options: ['Approve', 'Reject'],
+      agent: 'antigravity:test',
+      answer: null,
+      answeredVia: null,
+      createdAt: '2026-12-30T12:00:00Z',
+      answeredAt: null
+    }))
+
+  // 1. <= 8 open asks (exact boundary 8): renders all 8 ask cards and no overflow button
+  const dash8 = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot') {
+      const base = makeUiSnapshot({ updatedAt: 1000 })
+      return {
+        ...base,
+        snapshot: {
+          ...base.snapshot,
+          asks: makeOpenAsks(8)
+        }
+      }
+    }
+    return {}
+  })
+  try {
+    await flushMicrotasks()
+    const askCards8 = dash8.doc.root.findAll((el) => el.className.includes('ask-headline'))
+    assert.equal(askCards8.length, 8)
+    const overflowBtn8 = dash8.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => /View all \d+ open asks/.test(el.textContent))
+    assert.equal(overflowBtn8, undefined, 'must not render overflow button when <=8 open asks exist')
+  } finally {
+    dash8.cleanup()
+  }
+
+  // 2. > 8 open asks (11): renders 8 ask cards + "View all 11 open asks →" button; clicking switches to Needs You showing all 11
+  const dash11 = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot') {
+      const base = makeUiSnapshot({ updatedAt: 1000 })
+      return {
+        ...base,
+        snapshot: {
+          ...base.snapshot,
+          asks: makeOpenAsks(11)
+        }
+      }
+    }
+    if (method === 'fleet.asks') {
+      return { asks: [], status: 'answered', board: null, error: null } satisfies AsksListPayload
+    }
+    return {}
+  })
+  try {
+    await flushMicrotasks()
+
+    const needsSection = dash11.doc.root
+      .findAll((el) => el.className.includes('section-block'))
+      .find((el) => el.textContent.includes('Needs Your Input'))
+    assert.ok(needsSection, 'expected Needs Your Input section on All Fleet Dashboard')
+    assert.ok(needsSection.textContent.includes('11 open'))
+
+    const askCardsBefore = needsSection.findAll((el) => el.className.includes('ask-headline'))
+    assert.equal(askCardsBefore.length, 8, 'All Fleet Dashboard should cap inline asks at 8')
+    assert.ok(!needsSection.textContent.includes('Open ask question #9'))
+
+    const overflowBtn = needsSection
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'View all 11 open asks →')
+    assert.ok(overflowBtn, 'expected "View all 11 open asks →" button in Needs Your Input section')
+
+    overflowBtn.click()
+    await flushMicrotasks()
+
+    const scopeHeading = dash11.doc.root.findAll((el) => el.className.includes('scope-heading'))[0]
+    assert.equal(scopeHeading?.textContent.trim(), 'Needs You')
+    const needsYouNav = dash11.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+      .find((el) => el.textContent.includes('Needs You'))
+    assert.ok(needsYouNav?.className.includes('active'), 'Needs You nav item should be active')
+
+    const askCardsAfter = dash11.doc.root.findAll((el) => el.className.includes('ask-headline'))
+    assert.equal(askCardsAfter.length, 11, 'Needs You scope should render all 11 open asks')
+    assert.ok(dash11.doc.root.textContent.includes('Open ask question #11'))
+
+    // Even if operator previously switched to Answered tab and returned to All Fleet,
+    // clicking "View all 11 open asks →" resets back to Open asks view.
+    const answeredTab = dash11.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('tier-tab'))
+      .find((el) => el.textContent.trim() === 'Answered')
+    assert.ok(answeredTab)
+    answeredTab.click()
+    await flushMicrotasks()
+
+    const allFleetNav = dash11.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+      .find((el) => el.textContent.includes('All Fleet'))
+    assert.ok(allFleetNav)
+    allFleetNav.click()
+    await flushMicrotasks()
+
+    const overflowBtnAgain = dash11.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'View all 11 open asks →')
+    assert.ok(overflowBtnAgain)
+    overflowBtnAgain.click()
+    await flushMicrotasks()
+
+    const openTab = dash11.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('tier-tab'))
+      .find((el) => el.textContent.trim() === 'Open (11)')
+    assert.ok(openTab?.className.includes('active'), 'Open tab should be active after clicking overflow button')
+    assert.equal(dash11.doc.root.findAll((el) => el.className.includes('ask-headline')).length, 11)
+  } finally {
+    dash11.cleanup()
+  }
+})
