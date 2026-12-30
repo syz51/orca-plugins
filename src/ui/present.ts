@@ -445,7 +445,7 @@ export function reorderBoardGroup(
 ): string[] | null {
   if (!fromSlug || !toSlug || fromSlug === toSlug) return null
   const groupBoards = orderBoards(
-    allBoards.filter((b) => (group === 'active' ? b.status === 'active' : b.status !== 'active')),
+    allBoards.filter((b) => (group === 'active' ? b.status === 'active' : b.status === 'paused')),
     currentOrder
   )
   const currentSlugs = groupBoards.map((b) => b.slug)
@@ -472,7 +472,7 @@ export function moveBoardInGroup(
   delta: -1 | 1
 ): string[] | null {
   const groupBoards = orderBoards(
-    allBoards.filter((b) => (group === 'active' ? b.status === 'active' : b.status !== 'active')),
+    allBoards.filter((b) => (group === 'active' ? b.status === 'active' : b.status === 'paused')),
     currentOrder
   )
   const idx = groupBoards.findIndex((b) => b.slug === slug)

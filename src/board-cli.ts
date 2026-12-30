@@ -933,15 +933,22 @@ function parseSingleBoard(item: unknown): FleetBoard {
   }
 }
 
+function boardStatusRank(status: string): number {
+  if (status === 'active') return 0
+  if (status === 'paused') return 1
+  if (status === 'closed') return 2
+  return 3
+}
+
 export function parseBoards(raw: unknown): FleetBoard[] {
   if (!Array.isArray(raw)) return []
   return raw
     .map(parseSingleBoard)
     .filter((b) => b.slug.length > 0 && b.slug !== 'board-feedback')
     .sort((a, b) => {
-      const aActive = a.status === 'active' ? 0 : 1
-      const bActive = b.status === 'active' ? 0 : 1
-      if (aActive !== bActive) return aActive - bActive
+      const aRank = boardStatusRank(a.status)
+      const bRank = boardStatusRank(b.status)
+      if (aRank !== bRank) return aRank - bRank
       const aHot = a.counts.doing + a.counts.review + a.openAsks
       const bHot = b.counts.doing + b.counts.review + b.openAsks
       if (aHot !== bHot) return bHot - aHot
