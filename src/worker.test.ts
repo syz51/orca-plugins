@@ -11908,3 +11908,397 @@ test('fetchRunLogs defaults to 200 events across BoardClient (HTTP/CLI), worker 
     ui.cleanup()
   }
 })
+
+test('parseBoards sorts active < paused < closed and board reorder helpers strictly isolate paused from closed', () => {
+  const boards = parseBoards([
+    { slug: 'closed-b', status: 'closed', counts: { doing: 3, review: 0 } },
+    { slug: 'paused-b', status: 'paused', counts: { doing: 0, review: 0 } },
+    { slug: 'active-b', status: 'active', counts: { doing: 0, review: 0 } },
+    { slug: 'closed-a', status: 'closed', counts: { doing: 0, review: 0 } },
+    { slug: 'paused-a', status: 'paused', counts: { doing: 1, review: 0 } },
+    { slug: 'active-a', status: 'active', counts: { doing: 2, review: 0 } }
+  ])
+
+  assert.deepEqual(
+    boards.map((b) => `${b.slug}:${b.status}`),
+    [
+      'active-a:active',
+      'active-b:active',
+      'paused-a:paused',
+      'paused-b:paused',
+      'closed-b:closed',
+      'closed-a:closed'
+    ]
+  )
+
+  // Reordering paused boards ignores closed boards completely
+  const reorderedPaused = reorderBoardGroup(
+    boards,
+    ['active-b', 'active-a'],
+    'paused',
+    'paused-b',
+    'paused-a',
+    'before'
+  )
+  assert.deepEqual(reorderedPaused, ['active-b', 'active-a', 'paused-b', 'paused-a'])
+
+  // Closed boards cannot be dragged into or within the paused group
+  assert.equal(
+    reorderBoardGroup(boards, reorderedPaused!, 'paused', 'closed-a', 'paused-a', 'before'),
+    null
+  )
+  assert.equal(
+    reorderBoardGroup(boards, reorderedPaused!, 'paused', 'paused-a', 'closed-a', 'after'),
+    null
+  )
+  assert.equal(
+    reorderBoardGroup(boards, reorderedPaused!, 'paused', 'closed-a', 'closed-b', 'before'),
+    null
+  )
+
+  // Keyboard move in paused group stops at the paused boundary (does not cross into closed)
+  assert.equal(moveBoardInGroup(boards, reorderedPaused!, 'paused', 'paused-a', 1), null)
+  assert.equal(moveBoardInGroup(boards, reorderedPaused!, 'paused', 'closed-b', -1), null)
+  assert.deepEqual(moveBoardInGroup(boards, reorderedPaused!, 'paused', 'paused-a', -1), [
+    'active-b',
+    'active-a',
+    'paused-a',
+    'paused-b'
+  ])
+})
+
+test('dashboard and sidebar render closed boards separately from paused, show Closed badge in Board Zoom, and hide Pause/Resume on closed boards', async () => {
+  const makeBoard = (slug: string, status: 'active' | 'paused' | 'closed') => ({
+    slug,
+    title: slug,
+    goal: '',
+    kind: 'project',
+    status,
+    autopilot: true,
+    parallelTasks: 2,
+    usageStopAt: 90,
+    deployMode: 'manual',
+    goalReviewEverySecs: null,
+    homeDevices: [],
+    openAsks: 0,
+    repos: [],
+    counts: { open: 1, doing: 0, review: 0, blocked: 0, done: 2, dropped: 0, ready: 1, readyAuto: 1 }
+  })
+
+  const payload = makeUiSnapshot({
+    updatedAt: 1000,
+    boardOrder: ['paused-2', 'paused-1'],
+    snapshot: {
+      ...makeUiSnapshot().snapshot,
+      boards: [
+        makeBoard('alpha', 'active'),
+        makeBoard('paused-1', 'paused'),
+        makeBoard('paused-2', 'paused'),
+        makeBoard('closed-1', 'closed'),
+        makeBoard('closed-2', 'closed')
+      ]
+    }
+  })
+
+  const toggleCalls: { board: string; pause: boolean }[] = []
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return payload
+    if (method === 'fleet.boardDetail') {
+      return {
+        board: String(input.board ?? ''),
+        tasks: [],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    if (method === 'fleet.togglePause') {
+      toggleCalls.push(input as { board: string; pause: boolean })
+      return { ok: true, message: 'ok' } satisfies ActionResult
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const detailsGroups = dash.doc.root.findAll((el) => el.tagName === 'DETAILS')
+    const pausedGroup = detailsGroups.find((el) => el.textContent.includes('Paused (2)'))
+    const closedGroup = detailsGroups.find((el) => el.textContent.includes('Closed (2)'))
+    assert.ok(pausedGroup, 'expected Paused (2) rail group')
+    assert.ok(closedGroup, 'expected Closed (2) rail group')
+    assert.ok(!pausedGroup.textContent.includes('closed-1'), 'closed boards must not be inside Paused group')
+    assert.ok(closedGroup.textContent.includes('closed-1'))
+    assert.ok(closedGroup.textContent.includes('closed-2'))
+    assert.equal(closedGroup.getAttribute('open'), null, 'Closed group starts collapsed')
+
+    // Closed rail items are non-draggable and not part of active/paused drag groups
+    const closedNavBtns = closedGroup.findAll((el) => el.tagName === 'BUTTON')
+    assert.equal(closedNavBtns.length, 2)
+    assert.ok(closedNavBtns.every((el) => el.getAttribute('draggable') === null))
+    assert.ok(closedNavBtns.every((el) => el.getAttribute('data-board-group') === null))
+
+    // Filtering by a closed board auto-expands Closed (1)
+    const filterInput = dash.doc.getElementById('af-board-filter')
+    assert.ok(filterInput)
+    filterInput.value = 'closed-2'
+    filterInput.dispatchEvent('input', { isComposing: false })
+    const filteredClosedGroup = dash.doc.root
+      .findAll((el) => el.tagName === 'DETAILS')
+      .find((el) => el.textContent.includes('Closed (1)'))
+    assert.ok(filteredClosedGroup, 'expected Closed (1) while filtering for closed-2')
+    assert.equal(filteredClosedGroup.getAttribute('open'), '')
+
+    filterInput.value = ''
+    filterInput.dispatchEvent('input', { isComposing: false })
+
+    // Zooming into a closed board shows Closed tag (not Paused), auto-expands Closed group, and hides Pause/Resume button
+    const closed1Btn = dash.doc.root.findAll(
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('data-board-slug') === 'closed-1'
+    )[0]
+    assert.ok(closed1Btn)
+    closed1Btn.click()
+    await flushMicrotasks()
+
+    const zoomedClosedGroup = dash.doc.root
+      .findAll((el) => el.tagName === 'DETAILS')
+      .find((el) => el.textContent.includes('Closed (2)'))
+    assert.ok(zoomedClosedGroup)
+    assert.equal(zoomedClosedGroup.getAttribute('open'), '', 'Closed group expands when viewing a closed board')
+
+    const topbar = dash.doc.root.findAll((el) => el.tagName === 'HEADER')[0]
+    assert.ok(topbar)
+    const topbarTags = topbar.findAll((el) => el.className.includes('tag')).map((el) => el.textContent.trim())
+    assert.ok(topbarTags.includes('Closed'), `expected Closed tag in topbar, got ${JSON.stringify(topbarTags)}`)
+    assert.ok(!topbarTags.includes('Paused'), `closed board must not show Paused tag, got ${JSON.stringify(topbarTags)}`)
+    const topbarButtons = topbar.findAll((el) => el.tagName === 'BUTTON').map((el) => el.textContent.trim())
+    assert.ok(topbarButtons.includes('Open Workspace'))
+    assert.ok(!topbarButtons.includes('Pause'), 'closed board zoom must not render Pause button')
+    assert.ok(!topbarButtons.includes('Resume'), 'closed board zoom must not render Resume button')
+
+    // Zooming into a paused board shows Paused tag and renders Resume button
+    const paused1Btn = dash.doc.root.findAll(
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('data-board-slug') === 'paused-1'
+    )[0]
+    assert.ok(paused1Btn)
+    paused1Btn.click()
+    await flushMicrotasks()
+
+    const pausedTopbar = dash.doc.root.findAll((el) => el.tagName === 'HEADER')[0]
+    const pausedTopbarTags = pausedTopbar
+      .findAll((el) => el.className.includes('tag'))
+      .map((el) => el.textContent.trim())
+    assert.ok(pausedTopbarTags.includes('Paused'))
+    const resumeBtn = pausedTopbar
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Resume')
+    assert.ok(resumeBtn, 'paused board zoom must render Resume button')
+
+    // Search All dropdown orders active -> paused (custom order) -> closed
+    const searchBtn = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('Search All'))
+    assert.ok(searchBtn)
+    searchBtn.click()
+    const optionValues = dash.doc.root
+      .findAll((el) => el.tagName === 'OPTION')
+      .map((el) => el.getAttribute('value'))
+    assert.deepEqual(optionValues, ['', 'alpha', 'paused-2', 'paused-1', 'closed-1', 'closed-2'])
+  } finally {
+    dash.cleanup()
+  }
+
+  // Sidebar Boards tab and Sidebar Board Zoom
+  const sb = mountUiHarness('sidebar', (method, input) => {
+    if (method === 'fleet.snapshot') return payload
+    if (method === 'fleet.boardDetail') {
+      return {
+        board: String(input.board ?? ''),
+        tasks: [],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+    const boardsTab = sb.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Boards')
+    assert.ok(boardsTab)
+    boardsTab.click()
+
+    const sbDetails = sb.doc.root.findAll((el) => el.tagName === 'DETAILS')
+    const sbPaused = sbDetails.find((el) => el.textContent.includes('Paused (2)'))
+    const sbClosed = sbDetails.find((el) => el.textContent.includes('Closed (2)'))
+    assert.ok(sbPaused, 'expected Paused (2) in Sidebar Boards')
+    assert.ok(sbClosed, 'expected Closed (2) in Sidebar Boards')
+    assert.ok(!sbPaused.textContent.includes('closed-1'))
+
+    // Paused rows keep Resume buttons; closed rows have NO Pause/Resume buttons and are non-draggable
+    const pausedRowBtns = sbPaused.findAll((el) => el.tagName === 'BUTTON').map((el) => el.textContent.trim())
+    assert.deepEqual(pausedRowBtns, ['Resume', 'Resume'])
+
+    const closedRows = sbClosed.findAll((el) => el.getAttribute('data-board-status') === 'closed')
+    assert.equal(closedRows.length, 2)
+    assert.ok(closedRows.every((el) => el.getAttribute('draggable') === null))
+    assert.equal(sbClosed.findAll((el) => el.tagName === 'BUTTON').length, 0)
+
+    // Clicking a closed board in Sidebar opens Board Zoom with Closed tag (not Paused)
+    closedRows[0].click()
+    await flushMicrotasks()
+    const sbHeader = sb.doc.root.findAll((el) => el.className.includes('sb-header'))[0]
+    assert.ok(sbHeader)
+    const sbHeaderTags = sbHeader.findAll((el) => el.className.includes('tag')).map((el) => el.textContent.trim())
+    assert.ok(sbHeaderTags.includes('Closed'))
+    assert.ok(!sbHeaderTags.includes('Paused'))
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('fleet.togglePause rejects closed boards and no-op pause/resume responses excluding the requested board', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-toggle-closed-'))
+  try {
+    let externalStatus = 'paused'
+    let resumeResponse: unknown = []
+    let pauseResponse: unknown = []
+    const cliCalls: string[][] = []
+
+    const runner: CliRunner = async (_bin, args) => {
+      cliCalls.push(args)
+      const cmd = args[0]
+      if (cmd === 'boards') {
+        return {
+          stdout: JSON.stringify([
+            {
+              slug: 'known-closed',
+              title: 'known-closed',
+              status: 'closed',
+              autopilot: false,
+              parallel_tasks: 1,
+              open_asks: 0,
+              repos: [],
+              counts: { open: 0, doing: 0, review: 0, blocked: 0, done: 5, ready: 0, ready_auto: 0 }
+            },
+            {
+              slug: 'external-close',
+              title: 'external-close',
+              status: externalStatus,
+              autopilot: false,
+              parallel_tasks: 1,
+              open_asks: 0,
+              repos: [],
+              counts: { open: 0, doing: 0, review: 0, blocked: 0, done: 1, ready: 0, ready_auto: 0 }
+            },
+            {
+              slug: 'dotfiles',
+              title: 'dotfiles',
+              status: 'active',
+              autopilot: true,
+              parallel_tasks: 1,
+              open_asks: 0,
+              repos: [],
+              counts: { open: 1, doing: 0, review: 0, blocked: 0, done: 1, ready: 1, ready_auto: 1 }
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      if (cmd === 'resume') {
+        return { stdout: JSON.stringify(resumeResponse), stderr: '' }
+      }
+      if (cmd === 'pause') {
+        return { stdout: JSON.stringify(pauseResponse), stderr: '' }
+      }
+      if (cmd === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    const host = mockHost({
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const worker = await mountWorker(
+      { default: createWorker({ runner, home: tmp, disableTimer: true }) },
+      { host }
+    )
+
+    try {
+      // Populate latest snapshot with known-closed (closed), external-close (paused), dotfiles (active)
+      const initial = (await worker.request('fleet.snapshot', { force: true })) as FleetStatePayload
+      assert.equal(initial.snapshot.boards.find((b) => b.slug === 'known-closed')?.status, 'closed')
+
+      // 1. Known closed board is rejected before invoking CLI
+      cliCalls.length = 0
+      const closedResumeRes = (await worker.request('fleet.togglePause', {
+        board: 'known-closed',
+        pause: false
+      })) as ActionResult
+      assert.equal(closedResumeRes.ok, false)
+      assert.match(closedResumeRes.message, /known-closed is closed/i)
+      assert.match(closedResumeRes.message, /--status active/i)
+      assert.equal(
+        cliCalls.filter((a) => a[0] === 'resume' || a[0] === 'pause').length,
+        0,
+        'must not invoke board resume/pause CLI for a board known to be closed'
+      )
+
+      const closedPauseRes = (await worker.request('fleet.togglePause', {
+        board: 'known-closed',
+        pause: true
+      })) as ActionResult
+      assert.equal(closedPauseRes.ok, false)
+      assert.match(closedPauseRes.message, /known-closed is closed/i)
+
+      // 2. Board closed externally after stale snapshot: board resume returns [] -> refreshes and returns closed error
+      externalStatus = 'closed'
+      resumeResponse = []
+      const staleClosedRes = (await worker.request('fleet.togglePause', {
+        board: 'external-close',
+        pause: false
+      })) as ActionResult
+      assert.equal(staleClosedRes.ok, false)
+      assert.match(staleClosedRes.message, /external-close is closed/i)
+
+      // 3. CLI returns array excluding requested board (e.g. another board or empty) -> ok: false
+      pauseResponse = [{ slug: 'other-board', status: 'paused' }]
+      const excludedPauseRes = (await worker.request('fleet.togglePause', {
+        board: 'dotfiles',
+        pause: true
+      })) as ActionResult
+      assert.equal(excludedPauseRes.ok, false)
+      assert.match(excludedPauseRes.message, /dotfiles was not paused/i)
+
+      resumeResponse = []
+      const emptyResumeRes = (await worker.request('fleet.togglePause', {
+        board: 'dotfiles',
+        pause: false
+      })) as ActionResult
+      assert.equal(emptyResumeRes.ok, false)
+      assert.match(emptyResumeRes.message, /dotfiles was not resumed/i)
+
+      // 4. String-array response containing the board succeeds cleanly
+      pauseResponse = ['dotfiles']
+      const okStringRes = (await worker.request('fleet.togglePause', {
+        board: 'dotfiles',
+        pause: true
+      })) as ActionResult
+      assert.equal(okStringRes.ok, true)
+      assert.equal(okStringRes.message, 'Paused dotfiles')
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})

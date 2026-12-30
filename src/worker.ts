@@ -1566,18 +1566,54 @@ export function createWorker(
       }
     })
 
+    const togglePauseResultIncludesBoard = (raw: unknown, board: string): boolean => {
+      if (!Array.isArray(raw)) return false
+      return raw.some((item) => {
+        if (typeof item === 'string') return item === board
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          return (item as Record<string, unknown>).slug === board
+        }
+        return false
+      })
+    }
+
+    const closedBoardToggleError = (board: string, pause: boolean): ActionResult => ({
+      ok: false,
+      message: `Board ${board} is closed and cannot be ${pause ? 'paused' : 'resumed'}. Reopen it with \`board board update ${board} --status active\`.`
+    })
+
     orca.panels.handle('fleet.togglePause', async ({ board, pause }, { signal }) => {
       await initPromise
       if (!board || !BOARD_SLUG_RE.test(board)) {
         return { ok: false, message: 'Invalid board slug' }
       }
+      const knownBoard =
+        snapshot.boards.find((b) => b.slug === board) ??
+        (snapshot.feedbackBoard?.slug === board ? snapshot.feedbackBoard : undefined)
+      if (knownBoard?.status === 'closed') {
+        return closedBoardToggleError(board, pause)
+      }
       try {
-        await client.runJson(settings.boardBin, [pause ? 'pause' : 'resume'], {
+        const out = await client.runJson(settings.boardBin, [pause ? 'pause' : 'resume'], {
           isolateAgentEnv: true,
           positionalArgs: [board],
           signal
         })
         await refresh({ fresh: true })
+        if (!togglePauseResultIncludesBoard(out, board)) {
+          const refreshedBoard =
+            snapshot.boards.find((b) => b.slug === board) ??
+            (snapshot.feedbackBoard?.slug === board ? snapshot.feedbackBoard : undefined)
+          if (refreshedBoard?.status === 'closed') {
+            return closedBoardToggleError(board, pause)
+          }
+          return {
+            ok: false,
+            message: pause
+              ? `Board ${board} was not paused — it may already be paused, closed, or non-pausable.`
+              : `Board ${board} was not resumed — it may already be active or closed.`
+          }
+        }
         return { ok: true, message: `${pause ? 'Paused' : 'Resumed'} ${board}` }
       } catch (err) {
         return { ok: false, message: err instanceof Error ? err.message : String(err) }

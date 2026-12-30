@@ -577,10 +577,13 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       state.boardOrder
     )
     const paused = orderBoards(
-      snap.boards.filter((b) => b.status !== 'active'),
+      snap.boards.filter((b) => b.status === 'paused'),
       state.boardOrder
     )
-    return snap.feedbackBoard ? [...active, ...paused, snap.feedbackBoard] : [...active, ...paused]
+    const closed = snap.boards.filter((b) => b.status !== 'active' && b.status !== 'paused')
+    return snap.feedbackBoard
+      ? [...active, ...paused, ...closed, snap.feedbackBoard]
+      : [...active, ...paused, ...closed]
   }
 
   function findBoardBySlug(slug: string): FleetBoard | null {
@@ -3606,9 +3609,10 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       state.boardOrder
     )
     const pausedBoards = orderBoards(
-      boards.filter((b) => b.status !== 'active'),
+      boards.filter((b) => b.status === 'paused'),
       state.boardOrder
     )
+    const closedBoards = boards.filter((b) => b.status !== 'active' && b.status !== 'paused')
     const { liveItems, waitingTasks, recentRuns } = partitionFleetWork(
       snap?.runs ?? [],
       snap?.activeTasks ?? []
@@ -3767,8 +3771,10 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       canDrag: boolean
     ) => {
       const hot = b.counts.doing + b.counts.review
-      const paused = b.status !== 'active'
-      const dotClass = paused
+      const isPaused = b.status === 'paused'
+      const isClosed = b.status !== 'active' && b.status !== 'paused'
+      const inactive = isPaused || isClosed
+      const dotClass = inactive
         ? 'dot-muted'
         : b.openAsks > 0
           ? 'dot-peach'
@@ -3778,9 +3784,11 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       const btn = el(
         'button',
         {
-          className: `nav-item${state.scope === b.slug ? ' active' : ''}${paused ? ' paused' : ''}`,
+          className: `nav-item${state.scope === b.slug ? ' active' : ''}${isClosed ? ' closed' : isPaused ? ' paused' : ''}`,
           type: 'button',
           title: canDrag ? 'Drag to reorder (or Alt+↑/↓)' : undefined,
+          'data-board-slug': b.slug,
+          'data-board-status': b.status,
           onClick: () => selectScope(b.slug)
         },
         el(
@@ -3794,7 +3802,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
           ? el('span', { className: 'pill pill-warn mono' }, String(b.openAsks))
           : hot > 0
             ? el('span', { className: 'pill pill-blue mono' }, String(hot))
-            : !paused && b.counts.ready > 0
+            : !inactive && b.counts.ready > 0
               ? el('span', { className: 'pill pill-muted mono' }, String(b.counts.ready))
               : null
       )
@@ -3833,6 +3841,28 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       )
     }
 
+    const matchingClosed = closedBoards.filter((b) => !bf || b.slug.toLowerCase().includes(bf))
+    if (matchingClosed.length > 0) {
+      const closedOpen =
+        Boolean(bf) ||
+        matchingClosed.some((b) => b.slug === state.scope) ||
+        Boolean(state.openDetails['rail:closed'])
+      rail.appendChild(
+        el(
+          'details',
+          {
+            className: 'rail-paused-group rail-closed-group',
+            open: closedOpen,
+            onToggle: (ev) => {
+              state.openDetails['rail:closed'] = (ev.currentTarget as HTMLDetailsElement).open
+            }
+          },
+          el('summary', {}, el('span', {}, `Closed (${matchingClosed.length})`), el('span', { className: 'mono' }, '▾')),
+          ...matchingClosed.map((b) => renderBoardNavItem(b, null, false))
+        )
+      )
+    }
+
     if (snap?.feedbackBoard && (!bf || 'board-feedback'.includes(bf) || 'feedback'.includes(bf))) {
       rail.appendChild(el('div', { className: 'rail-hdr' }, 'System'))
       rail.appendChild(renderBoardNavItem(snap.feedbackBoard, null, false))
@@ -3854,12 +3884,22 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         el('button', { className: 'btn btn-ghost', type: 'button', onClick: () => selectScope('all') }, '← All')
       )
       topLeft.appendChild(el('span', { className: 'scope-heading' }, zoomedBoard.slug))
+      const zoomStatusLabel =
+        zoomedBoard.status === 'active'
+          ? zoomedBoard.autopilot
+            ? `Autopilot ${zoomedBoard.parallelTasks}x`
+            : 'Active'
+          : zoomedBoard.status === 'paused'
+            ? 'Paused'
+            : 'Closed'
+      const zoomStatusTagClass =
+        zoomedBoard.status === 'active'
+          ? 'tag-ok'
+          : zoomedBoard.status === 'paused'
+            ? 'tag-warn'
+            : 'tag-muted'
       topLeft.appendChild(
-        el(
-          'span',
-          { className: `tag ${zoomedBoard.status === 'active' ? 'tag-ok' : 'tag-muted'}` },
-          zoomedBoard.status === 'active' ? (zoomedBoard.autopilot ? `Autopilot ${zoomedBoard.parallelTasks}x` : 'Active') : 'Paused'
-        )
+        el('span', { className: `tag ${zoomStatusTagClass}` }, zoomStatusLabel)
       )
     } else if (state.scope === 'asks') {
       topLeft.appendChild(el('span', { className: 'scope-heading' }, 'Needs You'))
@@ -3942,8 +3982,11 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
           'Open Workspace'
         )
       )
-      if (zoomedBoard.slug !== 'board-feedback') {
-        const isPaused = zoomedBoard.status !== 'active'
+      if (
+        zoomedBoard.slug !== 'board-feedback' &&
+        (zoomedBoard.status === 'active' || zoomedBoard.status === 'paused')
+      ) {
+        const isPaused = zoomedBoard.status === 'paused'
         topRight.appendChild(
           el(
             'button',
@@ -4160,9 +4203,10 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       state.boardOrder
     )
     const pausedBoards = orderBoards(
-      boards.filter((b) => b.status !== 'active'),
+      boards.filter((b) => b.status === 'paused'),
       state.boardOrder
     )
+    const closedBoards = boards.filter((b) => b.status !== 'active' && b.status !== 'paused')
     const { liveItems, waitingTasks, recentRuns } = partitionFleetWork(
       snap?.runs ?? [],
       snap?.activeTasks ?? []
@@ -4190,7 +4234,14 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
             className: `dot ${state.data?.error ? 'dot-red' : secrets.length > 0 ? 'dot-live dot-red' : liveItems.length > 0 ? 'dot-live dot-blue' : 'dot-green'}`
           }
         ),
-        el('span', { style: 'font-weight:650;' }, zoomedBoard ? zoomedBoard.slug : state.scope === 'search' ? 'Search' : 'Agent Fleet')
+        el('span', { className: 'nav-name', style: 'font-weight:650;' }, zoomedBoard ? zoomedBoard.slug : state.scope === 'search' ? 'Search' : 'Agent Fleet'),
+        zoomedBoard && zoomedBoard.status !== 'active'
+          ? el(
+              'span',
+              { className: `tag ${zoomedBoard.status === 'paused' ? 'tag-warn' : 'tag-muted'}` },
+              zoomedBoard.status === 'paused' ? 'Paused' : 'Closed'
+            )
+          : null
       ),
       el(
         'div',
@@ -4398,7 +4449,10 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         dragGroup: 'active' | 'paused' | null,
         canDrag: boolean
       ) => {
-        const paused = b.status !== 'active'
+        const isPaused = b.status === 'paused'
+        const isClosed = b.status !== 'active' && b.status !== 'paused'
+        const inactive = isPaused || isClosed
+        const canTogglePause = b.slug !== 'board-feedback' && (b.status === 'active' || isPaused)
         const counts = el('div', { className: 'board-counts mono' })
         if (b.counts.doing > 0) counts.appendChild(el('span', { style: 'color:var(--af-blue);font-weight:600;' }, `${b.counts.doing} doing`))
         if (b.counts.review > 0) counts.appendChild(el('span', { style: 'color:var(--af-mauve);font-weight:600;' }, `${b.counts.review} review`))
@@ -4411,18 +4465,20 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         const row = el(
           'div',
           {
-            className: `board-row${paused ? ' paused' : ''}`,
+            className: `board-row${isClosed ? ' closed' : isPaused ? ' paused' : ''}`,
             title: canDrag ? 'Drag to reorder' : undefined,
+            'data-board-slug': b.slug,
+            'data-board-status': b.status,
             onClick: () => selectScope(b.slug)
           },
           el(
             'div',
             { className: 'board-row-left' },
             canDrag ? el('span', { className: 'drag-grip', 'aria-hidden': 'true' }, '⋮⋮') : null,
-            el('span', { className: `dot ${paused ? 'dot-muted' : b.openAsks > 0 ? 'dot-peach' : 'dot-green'}` }),
+            el('span', { className: `dot ${inactive ? 'dot-muted' : b.openAsks > 0 ? 'dot-peach' : 'dot-green'}` }),
             el('div', {}, el('div', { style: 'font-weight:600;' }, b.slug), counts)
           ),
-          b.slug !== 'board-feedback'
+          canTogglePause
             ? el(
                 'button',
                 {
@@ -4433,12 +4489,12 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
                     void runAction(`pause:${b.slug}`, () =>
                       orca.plugin.request('fleet.togglePause', {
                         board: b.slug,
-                        pause: !paused
+                        pause: !isPaused
                       }) as Promise<ActionResult>
                     )
                   }
                 },
-                paused ? 'Resume' : 'Pause'
+                isPaused ? 'Resume' : 'Pause'
               )
             : null
         )
@@ -4487,6 +4543,26 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
               'div',
               { className: 'col-stack', style: 'margin-top:6px;' },
               ...pausedBoards.map((b) => renderBoardCard(b, 'paused', canDragPausedSb))
+            )
+          )
+        )
+      }
+      if (closedBoards.length > 0) {
+        body.appendChild(
+          el(
+            'details',
+            {
+              className: 'collapsible sb-closed-group',
+              open: Boolean(state.openDetails['sb:closed']),
+              onToggle: (ev) => {
+                state.openDetails['sb:closed'] = (ev.currentTarget as HTMLDetailsElement).open
+              }
+            },
+            el('summary', {}, el('span', {}, `Closed (${closedBoards.length})`), el('span', { className: 'mono' }, '▾')),
+            el(
+              'div',
+              { className: 'col-stack', style: 'margin-top:6px;' },
+              ...closedBoards.map((b) => renderBoardCard(b, null, false))
             )
           )
         )
