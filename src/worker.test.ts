@@ -11115,3 +11115,382 @@ test('settings.onDidChange immediately clears pollTimer, converges rapid consecu
     rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('bootFleetApp guards pre-snapshot render and fleet.snapshot against newer fleet.updated and active deferral', async () => {
+  const baseSnap = makeUiSnapshot({ updatedAt: 1000 })
+  const makeSnap = (
+    updatedAt: number,
+    runTitle: string,
+    opts: { withAsk?: boolean; twoBoards?: boolean; boardOrder?: string[] } = {}
+  ): FleetStatePayload => {
+    return {
+      ...baseSnap,
+      updatedAt,
+      boardOrder: opts.boardOrder ?? baseSnap.boardOrder,
+      snapshot: {
+        ...baseSnap.snapshot,
+        runs: [{ ...baseSnap.snapshot.runs[0], title: runTitle }],
+        asks: opts.withAsk
+          ? [
+              {
+                id: 801,
+                board: 'agent-board',
+                task: 'agent-board-1',
+                kind: 'decision',
+                status: 'open',
+                question: 'Confirm boot guard?',
+                options: ['Yes', 'No'],
+                agent: 'worker:1',
+                createdAt: '2026-12-26T12:00:00Z',
+                answer: null,
+                answeredAt: null,
+                answeredVia: null
+              }
+            ]
+          : [],
+        boards: opts.twoBoards
+          ? [
+              { ...baseSnap.snapshot.boards[0], slug: 'alpha', title: 'alpha' },
+              { ...baseSnap.snapshot.boards[0], slug: 'beta', title: 'beta' }
+            ]
+          : baseSnap.snapshot.boards
+      }
+    }
+  }
+
+  // 1. Stale initial fleet.snapshot does not overwrite newer fleet.updated that arrived before snapshot resolved
+  {
+    let resolveSnapshot!: (payload: FleetStatePayload) => void
+    const ui = mountUiHarness('dashboard', (method) => {
+      if (method === 'fleet.snapshot') {
+        return new Promise<FleetStatePayload>((resolve) => {
+          resolveSnapshot = resolve
+        })
+      }
+      return {}
+    })
+    try {
+      await flushMicrotasks()
+      ui.emit('fleet.updated', makeSnap(3000, 'work agent-board-1 Live Poll v3000'))
+      await flushMicrotasks()
+      assert.ok(ui.doc.root.textContent.includes('Live Poll v3000'))
+
+      resolveSnapshot(makeSnap(1000, 'work agent-board-1 Stale Boot Snapshot v1000'))
+      await flushMicrotasks()
+      assert.ok(ui.doc.root.textContent.includes('Live Poll v3000'))
+      assert.ok(!ui.doc.root.textContent.includes('Stale Boot Snapshot v1000'))
+    } finally {
+      ui.cleanup()
+    }
+  }
+
+  // 2. Typing in an Ask input defers boot pre-snapshot render(), fleet.snapshot, and post-snapshot loadRuns until focusout
+  {
+    let resolveStorage!: (value: unknown) => void
+    let resolveSnapshot!: (payload: FleetStatePayload) => void
+    let runsRequested = 0
+    const ui = mountUiHarness(
+      'dashboard',
+      (method) => {
+        if (method === 'fleet.snapshot') {
+          return new Promise<FleetStatePayload>((resolve) => {
+            resolveSnapshot = resolve
+          })
+        }
+        if (method === 'fleet.runs') {
+          runsRequested += 1
+          return {
+            runs: [
+              {
+                ...baseSnap.snapshot.runs[0],
+                id: 'run-deferred-boot',
+                title: 'work agent-board-1 Deferred Boot Runs Item'
+              }
+            ],
+            error: null
+          } satisfies RunsListPayload
+        }
+        return {}
+      },
+      {
+        documentGet: async () => ({ content: { kind: 'text', text: '{"scope":"all"}' } }),
+        storageGet: () =>
+          new Promise((resolve) => {
+            resolveStorage = resolve
+          })
+      }
+    )
+    try {
+      await flushMicrotasks()
+      // Early live poll renders Ask input before storage.get / fleet.snapshot settle
+      ui.emit('fleet.updated', makeSnap(1500, 'work agent-board-1 Early Live v1500', { withAsk: true }))
+      const askInput = ui.doc.root
+        .findAll((el) => el.tagName === 'INPUT')
+        .find((el) => (el.getAttribute('placeholder') ?? '').includes('Write a reply'))
+      assert.ok(askInput, 'expected Ask reply input after early fleet.updated')
+      askInput.focus()
+      askInput.value = 'Draft reply in progress'
+      askInput.dispatchEvent('input')
+      const rootBeforeBootSettle = ui.doc.root.children[0]
+
+      // Boot storage.get resolves with requestedScope 'runs' (reaches pre-snapshot render) and requests fleet.snapshot
+      resolveStorage('runs')
+      await flushMicrotasks()
+      assert.equal(ui.doc.root.children[0], rootBeforeBootSettle, 'pre-snapshot render() must defer while typing')
+      assert.equal(ui.doc.activeElement, askInput)
+      assert.equal(ui.doc.root.contains(askInput), true)
+
+      // Initial fleet.snapshot resolves with newer data and triggers silent loadRuns
+      resolveSnapshot(makeSnap(2500, 'work agent-board-1 Fresh Boot v2500', { withAsk: true }))
+      await flushMicrotasks()
+      assert.equal(runsRequested, 1, 'boot should still load runs silently in background')
+      assert.equal(
+        ui.doc.root.children[0],
+        rootBeforeBootSettle,
+        'fleet.snapshot and silent loadRuns must not steal focus while typing'
+      )
+      assert.equal(ui.doc.activeElement, askInput)
+      assert.ok(!ui.doc.root.textContent.includes('Deferred Boot Runs Item'))
+
+      // Once typing ends, deferred snapshot + runs scope render cleanly
+      ui.doc.activeElement = null
+      ui.doc.dispatchEvent('focusout')
+      await new Promise((r) => setTimeout(r, 70))
+      await flushMicrotasks()
+      assert.ok(ui.doc.root.textContent.includes('Deferred Boot Runs Item'))
+    } finally {
+      ui.cleanup()
+    }
+  }
+
+  // 3. Active board drag defers boot pre-snapshot render() and fleet.snapshot until dragend
+  {
+    let resolveDoc!: (value: { content: { kind: 'text'; text: string } }) => void
+    let resolveSnapshot!: (payload: FleetStatePayload) => void
+    const ui = mountUiHarness(
+      'dashboard',
+      (method) => {
+        if (method === 'fleet.snapshot') {
+          return new Promise<FleetStatePayload>((resolve) => {
+            resolveSnapshot = resolve
+          })
+        }
+        return {}
+      },
+      {
+        documentGet: () =>
+          new Promise((resolve) => {
+            resolveDoc = resolve
+          })
+      }
+    )
+    try {
+      await flushMicrotasks()
+      ui.emit('fleet.updated', makeSnap(1000, 'work agent-board-1 Pre-Drag v1000', { twoBoards: true }))
+      const boardButtons = ui.doc.root.findAll(
+        (el) => el.tagName === 'BUTTON' && el.getAttribute('data-board-group') === 'active'
+      )
+      assert.equal(boardButtons.length, 2)
+      const draggedBtn = boardButtons[1]!
+      draggedBtn.dispatchEvent('dragstart', {
+        clientY: 20,
+        preventDefault: () => {},
+        dataTransfer: { effectAllowed: '', dropEffect: '', setData: () => {} }
+      })
+      assert.ok(draggedBtn.className.includes('is-dragging'))
+      const rootDuringDrag = ui.doc.root.children[0]
+
+      resolveDoc({ content: { kind: 'text', text: '{"scope":"all"}' } })
+      await flushMicrotasks()
+      assert.equal(ui.doc.root.children[0], rootDuringDrag, 'pre-snapshot render() must not cancel active drag')
+      assert.ok(draggedBtn.className.includes('is-dragging'))
+
+      resolveSnapshot(makeSnap(2000, 'work agent-board-1 Post-Drag Boot v2000', { twoBoards: true }))
+      await flushMicrotasks()
+      assert.equal(ui.doc.root.children[0], rootDuringDrag, 'fleet.snapshot must defer while dragging')
+      assert.ok(draggedBtn.className.includes('is-dragging'))
+      assert.ok(!ui.doc.root.textContent.includes('Post-Drag Boot v2000'))
+
+      ui.doc.dispatchEvent('dragend')
+      await flushMicrotasks()
+      assert.ok(ui.doc.root.textContent.includes('Post-Drag Boot v2000'))
+    } finally {
+      ui.cleanup()
+    }
+  }
+
+  // 4. Primary pointer press defers boot pre-snapshot render() and fleet.snapshot until pointerup
+  {
+    let resolveDoc!: (value: { content: { kind: 'text'; text: string } }) => void
+    let resolveSnapshot!: (payload: FleetStatePayload) => void
+    const ui = mountUiHarness(
+      'dashboard',
+      (method) => {
+        if (method === 'fleet.snapshot') {
+          return new Promise<FleetStatePayload>((resolve) => {
+            resolveSnapshot = resolve
+          })
+        }
+        return {}
+      },
+      {
+        documentGet: () =>
+          new Promise((resolve) => {
+            resolveDoc = resolve
+          })
+      }
+    )
+    try {
+      await flushMicrotasks()
+      ui.emit('fleet.updated', makeSnap(1000, 'work agent-board-1 Pre-Pointer v1000'))
+      const rootDuringPress = ui.doc.root.children[0]
+      ui.doc.dispatchEvent('pointerdown', { button: 0 })
+
+      resolveDoc({ content: { kind: 'text', text: '{"scope":"all"}' } })
+      await flushMicrotasks()
+      assert.equal(ui.doc.root.children[0], rootDuringPress, 'pre-snapshot render() must defer during pointer press')
+
+      resolveSnapshot(makeSnap(2000, 'work agent-board-1 Post-Pointer Boot v2000'))
+      await flushMicrotasks()
+      assert.equal(ui.doc.root.children[0], rootDuringPress, 'fleet.snapshot must defer during pointer press')
+      assert.ok(!ui.doc.root.textContent.includes('Post-Pointer Boot v2000'))
+
+      ui.doc.dispatchEvent('pointerup', { button: 0 })
+      await new Promise((r) => setTimeout(r, 15))
+      await flushMicrotasks()
+      assert.ok(ui.doc.root.textContent.includes('Post-Pointer Boot v2000'))
+    } finally {
+      ui.cleanup()
+    }
+  }
+})
+
+test('pendingData queueing enforces updatedAt monotonicity across bootFleetApp, refreshCurrentView, and fleet.updated', async () => {
+  const baseSnap = makeUiSnapshot({ updatedAt: 1000 })
+  const makeSnap = (updatedAt: number, runTitle: string): FleetStatePayload => {
+    return {
+      ...baseSnap,
+      updatedAt,
+      snapshot: {
+        ...baseSnap.snapshot,
+        runs: [{ ...baseSnap.snapshot.runs[0], title: runTitle }]
+      }
+    }
+  }
+
+  // 1. Deferred boot fleet.snapshot and older fleet.updated cannot overwrite a newer queued pendingData
+  {
+    let resolveSnapshot!: (payload: FleetStatePayload) => void
+    const ui = mountUiHarness('dashboard', (method) => {
+      if (method === 'fleet.snapshot') {
+        return new Promise<FleetStatePayload>((resolve) => {
+          resolveSnapshot = resolve
+        })
+      }
+      return {}
+    })
+    try {
+      await flushMicrotasks()
+      ui.emit('fleet.updated', makeSnap(1000, 'work agent-board-1 Live v1000'))
+      const searchInput = ui.doc.getElementById('af-global-search')
+      assert.ok(searchInput)
+      searchInput.focus()
+
+      // Queue newer pendingData (3000), then receive older boot snapshot (2000) and older fleet.updated (1500)
+      ui.emit('fleet.updated', makeSnap(3000, 'work agent-board-1 Newer Queued v3000'))
+      resolveSnapshot(makeSnap(2000, 'work agent-board-1 Stale Boot v2000'))
+      await flushMicrotasks()
+      ui.emit('fleet.updated', makeSnap(1500, 'work agent-board-1 Stale Event v1500'))
+
+      ui.doc.activeElement = null
+      ui.doc.dispatchEvent('focusout')
+      await new Promise((r) => setTimeout(r, 70))
+      await flushMicrotasks()
+      assert.ok(ui.doc.root.textContent.includes('Newer Queued v3000'))
+      assert.ok(!ui.doc.root.textContent.includes('Stale Boot v2000'))
+      assert.ok(!ui.doc.root.textContent.includes('Stale Event v1500'))
+    } finally {
+      ui.cleanup()
+    }
+  }
+
+  // 2. Stale fleet.refresh cannot overwrite newer pendingData or live state.data while deferring,
+  //    and a newer fleet.updated during the 50ms focusout window supersedes older pendingData
+  {
+    const refreshResolvers: Array<(payload: FleetStatePayload) => void> = []
+    const ui = mountUiHarness('dashboard', (method) => {
+      if (method === 'fleet.snapshot') return makeSnap(1000, 'work agent-board-1 Initial v1000')
+      if (method === 'fleet.refresh') {
+        return new Promise<FleetStatePayload>((resolve) => {
+          refreshResolvers.push(resolve)
+        })
+      }
+      return {}
+    })
+    try {
+      await flushMicrotasks()
+      const findRefreshBtn = (): MockElement => {
+        const btn = ui.doc.root
+          .findAll((el) => el.tagName === 'BUTTON')
+          .find((el) => el.textContent.trim() === '↻')
+        assert.ok(btn, 'expected refresh button')
+        return btn
+      }
+
+      // Trigger manual refresh, then focus search input so incoming payloads queue into pendingData
+      findRefreshBtn().click()
+      assert.equal(refreshResolvers.length, 1)
+      const searchInput = ui.doc.getElementById('af-global-search')
+      assert.ok(searchInput)
+      searchInput.focus()
+
+      // Newer fleet.updated queues v4000; slower fleet.refresh resolves with stale v2000
+      ui.emit('fleet.updated', makeSnap(4000, 'work agent-board-1 Newer Poll v4000'))
+      refreshResolvers[0]!(makeSnap(2000, 'work agent-board-1 Stale Refresh v2000'))
+      await flushMicrotasks()
+
+      ui.doc.activeElement = null
+      ui.doc.dispatchEvent('focusout')
+      await new Promise((r) => setTimeout(r, 70))
+      await flushMicrotasks()
+      assert.ok(ui.doc.root.textContent.includes('Newer Poll v4000'))
+      assert.ok(!ui.doc.root.textContent.includes('Stale Refresh v2000'))
+
+      // With live state.data at v4000 and pendingData null, stale refresh/event while typing must NOT queue
+      findRefreshBtn().click()
+      assert.equal(refreshResolvers.length, 2)
+      const searchInput2 = ui.doc.getElementById('af-global-search')
+      assert.ok(searchInput2)
+      searchInput2.focus()
+
+      ui.emit('fleet.updated', makeSnap(3000, 'work agent-board-1 Stale Event v3000'))
+      refreshResolvers[1]!(makeSnap(3500, 'work agent-board-1 Stale Refresh v3500'))
+      await flushMicrotasks()
+
+      ui.doc.activeElement = null
+      ui.doc.dispatchEvent('focusout')
+      await new Promise((r) => setTimeout(r, 70))
+      await flushMicrotasks()
+      assert.ok(ui.doc.root.textContent.includes('Newer Poll v4000'))
+      assert.ok(!ui.doc.root.textContent.includes('Stale Event v3000'))
+      assert.ok(!ui.doc.root.textContent.includes('Stale Refresh v3500'))
+
+      // Newer fleet.updated arriving during the 50ms focusout window clears obsolete pendingData
+      const searchInput3 = ui.doc.getElementById('af-global-search')
+      assert.ok(searchInput3)
+      searchInput3.focus()
+      ui.emit('fleet.updated', makeSnap(5000, 'work agent-board-1 Queued v5000'))
+      ui.doc.activeElement = null
+      ui.doc.dispatchEvent('focusout')
+      ui.emit('fleet.updated', makeSnap(6000, 'work agent-board-1 Fresh Window v6000'))
+      assert.ok(ui.doc.root.textContent.includes('Fresh Window v6000'))
+
+      await new Promise((r) => setTimeout(r, 70))
+      await flushMicrotasks()
+      assert.ok(ui.doc.root.textContent.includes('Fresh Window v6000'))
+      assert.ok(!ui.doc.root.textContent.includes('Queued v5000'))
+    } finally {
+      ui.cleanup()
+    }
+  }
+})

@@ -374,6 +374,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   }
 
   function isDeferringRender(): boolean {
+    if (disposed) return false
     return isTypingInField() || activeDrag !== null || pointerActive
   }
 
@@ -395,9 +396,14 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     if (disposed || isDeferringRender()) return
     if (state.pendingData) {
       const next = state.pendingData
+      const hadPendingRender = pendingRender
       state.pendingData = null
       pendingRender = false
-      applyIncomingData(next, { refreshActiveDetail: true })
+      if (!state.data || next.updatedAt >= state.data.updatedAt) {
+        applyIncomingData(next, { refreshActiveDetail: true })
+      } else if (hadPendingRender) {
+        render()
+      }
     } else if (pendingRender) {
       pendingRender = false
       render()
@@ -791,6 +797,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   }
 
   function renderAfterFetch(silent: boolean): void {
+    if (disposed) return
     if (silent && isDeferringRender()) {
       pendingRender = true
       return
@@ -1071,14 +1078,15 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         const res = (await orca.plugin.request('fleet.refresh', {})) as FleetStatePayload | undefined
         if (disposed) return
         if (res && typeof res === 'object' && 'snapshot' in res) {
-          if (!manualRefreshSawUpdated && typeof res.updatedAt === 'number' && res.updatedAt > 0) {
+          if (
+            !manualRefreshSawUpdated &&
+            !isSnapshotStale(res) &&
+            typeof res.updatedAt === 'number' &&
+            res.updatedAt > 0
+          ) {
             lastManualRefreshUpdatedAt = res.updatedAt
           }
-          if (isDeferringRender()) {
-            state.pendingData = res
-          } else if (!state.data || res.updatedAt >= state.data.updatedAt) {
-            applyIncomingData(res, { refreshActiveDetail: false })
-          }
+          acceptIncomingSnapshot(res, { refreshActiveDetail: false })
         }
       } catch (err) {
         if (disposed) return
@@ -4543,12 +4551,48 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     }
   }
 
+  function latestSnapshotUpdatedAt(): number {
+    const dataUpdatedAt =
+      state.data && typeof state.data.updatedAt === 'number' ? state.data.updatedAt : -Infinity
+    const pendingUpdatedAt =
+      state.pendingData && typeof state.pendingData.updatedAt === 'number'
+        ? state.pendingData.updatedAt
+        : -Infinity
+    return Math.max(dataUpdatedAt, pendingUpdatedAt)
+  }
+
+  function isSnapshotStale(incoming: FleetStatePayload): boolean {
+    const incomingUpdatedAt = typeof incoming.updatedAt === 'number' ? incoming.updatedAt : -Infinity
+    return incomingUpdatedAt < latestSnapshotUpdatedAt()
+  }
+
+  function acceptIncomingSnapshot(
+    incoming: FleetStatePayload,
+    opts: { refreshActiveDetail?: boolean } = {}
+  ): 'applied' | 'deferred' | 'stale' {
+    if (disposed || isSnapshotStale(incoming)) return 'stale'
+    if (isDeferringRender()) {
+      state.pendingData = incoming
+      return 'deferred'
+    }
+    applyIncomingData(incoming, opts)
+    return 'applied'
+  }
+
   function applyIncomingData(
     payload: FleetStatePayload,
     opts: { refreshActiveDetail?: boolean } = {}
   ): void {
     if (disposed) return
     state.data = payload
+    if (
+      state.pendingData &&
+      typeof payload.updatedAt === 'number' &&
+      typeof state.pendingData.updatedAt === 'number' &&
+      payload.updatedAt >= state.pendingData.updatedAt
+    ) {
+      state.pendingData = null
+    }
     confirmedBoardOrder = Array.isArray(payload.boardOrder) ? [...payload.boardOrder] : []
     if (boardOrderSaveSeq === boardOrderAckedSeq) {
       state.boardOrder = [...confirmedBoardOrder]
@@ -4580,19 +4624,18 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   const fleetUpdatedSub = orca.plugin.on('fleet.updated', (payload) => {
     if (disposed) return
     const incoming = payload as FleetStatePayload
-    if (isDeferringRender()) {
-      state.pendingData = incoming
-      return
-    }
+    if (isSnapshotStale(incoming)) return
     let fromManualRefresh = false
-    if (manualRefreshCount > 0) {
-      manualRefreshSawUpdated = true
-      fromManualRefresh = true
-    } else if (incoming.updatedAt > 0 && incoming.updatedAt === lastManualRefreshUpdatedAt) {
-      lastManualRefreshUpdatedAt = 0
-      fromManualRefresh = true
+    if (!isDeferringRender()) {
+      if (manualRefreshCount > 0) {
+        manualRefreshSawUpdated = true
+        fromManualRefresh = true
+      } else if (incoming.updatedAt > 0 && incoming.updatedAt === lastManualRefreshUpdatedAt) {
+        lastManualRefreshUpdatedAt = 0
+        fromManualRefresh = true
+      }
     }
-    applyIncomingData(incoming, { refreshActiveDetail: !fromManualRefresh })
+    acceptIncomingSnapshot(incoming, { refreshActiveDetail: !fromManualRefresh })
   })
 
   const fleetFocusScopeSub = orca.plugin.on('fleet.focusScope', (payload) => {
@@ -4655,15 +4698,22 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     }
 
     if (disposed) return
-    render()
+    if (isDeferringRender()) {
+      pendingRender = true
+    } else {
+      render()
+    }
     try {
       const initial = (await orca.plugin.request('fleet.snapshot', {})) as FleetStatePayload
       if (disposed) return
-      applyIncomingData(initial)
+      const outcome = acceptIncomingSnapshot(initial)
+      const silentLoad = outcome === 'deferred' || isDeferringRender()
       if (state.scope === 'runs') {
-        void loadRuns({ silent: Boolean(state.runsList) })
+        void loadRuns({ silent: Boolean(state.runsList) || silentLoad })
       } else if (!STATIC_SCOPES.has(state.scope)) {
-        void loadBoardDetail(state.scope, { silent: Boolean(state.boardDetail[state.scope]) })
+        void loadBoardDetail(state.scope, {
+          silent: Boolean(state.boardDetail[state.scope]) || silentLoad
+        })
       }
     } catch (err) {
       if (disposed) return
