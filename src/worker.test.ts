@@ -12930,3 +12930,395 @@ test('manual Refresh (refreshCurrentView) force-refreshes active board detail, r
     ui.cleanup()
   }
 })
+
+test('Run Log Drawer renders Steer, two-click Stop, and Open Chat only for live runs and refreshes fleet.runs + fleet.runLogs after actions', async () => {
+  const makeRun = (
+    id: string,
+    state: string,
+    opts: { taskId?: string | null; kind?: string; title?: string } = {}
+  ) => ({
+    id,
+    kind: opts.kind ?? 'worker',
+    origin: 'daemon',
+    board: 'agent-board',
+    taskId: opts.taskId === undefined ? 'agent-board-1' : opts.taskId,
+    state,
+    device: 'mac-pro',
+    runner: 'antigravity',
+    title: opts.title ?? `Run ${id}`,
+    startedAt: '2026-12-30T10:00:00Z',
+    updatedAt: '2026-12-30T10:01:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  })
+
+  const runsState = [
+    makeRun('run-live-task', 'running', { taskId: 'agent-board-1', title: 'Live task run' }),
+    makeRun('run-queued', 'queued', { taskId: 'agent-board-2', title: 'Queued task run' }),
+    makeRun('run-starting', 'starting', { taskId: 'agent-board-3', title: 'Starting task run' }),
+    makeRun('run-leased', 'leased', { taskId: 'agent-board-4', title: 'Leased task run' }),
+    makeRun('run-live-taskless', 'running', { taskId: null, kind: 'curate', title: 'Curate board queue' }),
+    makeRun('run-done', 'succeeded', { taskId: 'agent-board-5', title: 'Finished run' }),
+    makeRun('run-failed', 'failed', { taskId: 'agent-board-6', title: 'Failed run' }),
+    makeRun('run-cancelled', 'cancelled', { taskId: null, kind: 'goal', title: 'Cancelled goal run' })
+  ]
+
+  const logEventsByRun: Record<string, { seq: number; summary: string }[]> = {
+    'run-live-task': [{ seq: 1, summary: 'Working on task' }],
+    'run-queued': [{ seq: 1, summary: 'Queued on host' }],
+    'run-starting': [{ seq: 1, summary: 'Starting container' }],
+    'run-leased': [{ seq: 1, summary: 'Leased by daemon' }],
+    'run-live-taskless': [{ seq: 1, summary: 'Curating proposals' }],
+    'run-done': [{ seq: 1, summary: 'Completed cleanly' }],
+    'run-failed': [{ seq: 1, summary: 'Exited with status 1' }],
+    'run-cancelled': [{ seq: 1, summary: 'Cancelled by operator' }]
+  }
+
+  let nextActionFails = false
+  let runsFetches = 0
+  const runLogFetches: string[] = []
+  const surfaceRequests: { input: Record<string, unknown>; opts?: { timeoutMs?: number } }[] = []
+
+  const dash = mountUiHarness('dashboard', (method, input, opts) => {
+    if (method === 'fleet.snapshot') {
+      const base = makeUiSnapshot({ updatedAt: 1000 })
+      return {
+        ...base,
+        webUrl: 'https://board.example.test',
+        snapshot: {
+          ...base.snapshot,
+          runs: runsState.map((r) => ({ ...r }))
+        }
+      }
+    }
+    if (method === 'fleet.runs') {
+      runsFetches += 1
+      return { runs: runsState.map((r) => ({ ...r })), error: null } satisfies RunsListPayload
+    }
+    if (method === 'fleet.runLogs') {
+      const runId = String(input.runId)
+      runLogFetches.push(runId)
+      const events = (logEventsByRun[runId] ?? []).map((ev) => ({
+        seq: ev.seq,
+        runId,
+        kind: 'phase',
+        at: '2026-12-30T10:02:00Z',
+        summary: ev.summary,
+        meta: {}
+      }))
+      return { runId, events, error: null } satisfies RunLogsPayload
+    }
+    if (method === 'fleet.surface') {
+      surfaceRequests.push({ input, opts })
+      return { ok: true, message: 'Opened chat' } satisfies ActionResult
+    }
+    if (method === 'fleet.steer') {
+      if (nextActionFails) {
+        nextActionFails = false
+        return { ok: false, message: 'Steer rejected' } satisfies ActionResult
+      }
+      const runId = String(input.runId)
+      logEventsByRun[runId] = [
+        ...(logEventsByRun[runId] ?? []),
+        { seq: 2, summary: `Steered: ${String(input.message)}` }
+      ]
+      return { ok: true, message: 'Sent steer' } satisfies ActionResult
+    }
+    if (method === 'fleet.cancel') {
+      const runId = String(input.runId)
+      const target = runsState.find((r) => r.id === runId)
+      if (target) target.state = 'cancelled'
+      logEventsByRun[runId] = [
+        ...(logEventsByRun[runId] ?? []),
+        { seq: 3, summary: 'Run cancelled from drawer' }
+      ]
+      return { ok: true, message: 'Cancelled run' } satisfies ActionResult
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const openRunsView = async (): Promise<void> => {
+      const navBtn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+        .find((el) => el.textContent.includes('Runs & Logs'))
+      assert.ok(navBtn, 'expected Runs & Logs nav item')
+      navBtn.click()
+      await flushMicrotasks()
+    }
+
+    const openRunFromList = async (title: string): Promise<void> => {
+      const row = dash.doc.root
+        .findAll((el) => el.className.includes('compact-row'))
+        .find((el) => el.textContent.includes(title))
+      assert.ok(row, `expected run row for ${title}`)
+      const logsBtn = row
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === 'Logs')
+      assert.ok(logsBtn, `expected Logs button on row ${title}`)
+      logsBtn.click()
+      await flushMicrotasks()
+    }
+
+    const overlayButtons = () => {
+      const overlay = dash.doc.root.querySelector('.detail-overlay')
+      assert.ok(overlay, 'expected Run Log Drawer overlay')
+      return overlay.findAll((el) => el.tagName === 'BUTTON')
+    }
+
+    const closeDrawer = async (): Promise<void> => {
+      const closeBtn = overlayButtons().find((el) => el.textContent.trim() === '✕')
+      assert.ok(closeBtn, 'expected drawer close button')
+      closeBtn.click()
+      await flushMicrotasks()
+    }
+
+    await openRunsView()
+    assert.equal(runsFetches, 1)
+
+    // 1. All four live states (running/queued/starting/leased) with taskId render Open Chat, Steer, Stop, Open Run in Web
+    for (const title of ['Live task run', 'Queued task run', 'Starting task run', 'Leased task run']) {
+      await openRunFromList(title)
+      const labels = overlayButtons().map((b) => b.textContent.trim())
+      assert.ok(labels.includes('Open Chat'), `${title}: expected Open Chat button`)
+      assert.ok(labels.includes('Steer'), `${title}: expected Steer button`)
+      assert.ok(labels.includes('Stop'), `${title}: expected Stop button`)
+      assert.ok(labels.includes('Open Run in Web ↗'), `${title}: expected Open Run in Web button`)
+      await closeDrawer()
+    }
+
+    // 2. Live task run: Open Chat dispatches fleet.surface with timeoutMs=90000 and refreshes runs + logs
+    await openRunFromList('Live task run')
+    const runsBeforeOpenChat = runsFetches
+    const logsBeforeOpenChat = runLogFetches.length
+    const openChatBtn = overlayButtons().find((b) => b.textContent.trim() === 'Open Chat')
+    assert.ok(openChatBtn)
+    openChatBtn.click()
+    await flushMicrotasks()
+    assert.equal(surfaceRequests.length, 1)
+    assert.deepEqual(surfaceRequests[0]?.input, { taskId: 'agent-board-1' })
+    assert.equal(surfaceRequests[0]?.opts?.timeoutMs, 90000)
+    assert.equal(runsFetches, runsBeforeOpenChat + 1, 'Open Chat should refresh fleet.runs in Runs & Logs scope')
+    assert.equal(runLogFetches.length, logsBeforeOpenChat + 1, 'Open Chat should refresh open fleet.runLogs')
+    assert.equal(runLogFetches[runLogFetches.length - 1], 'run-live-task')
+    await closeDrawer()
+
+    // 3. Taskless live run (opened by clicking the row directly) shows Steer + Stop + Open Run in Web, omits Open Chat
+    const tasklessRow = dash.doc.root
+      .findAll((el) => el.className.includes('compact-row'))
+      .find((el) => el.textContent.includes('Curating board queue'))
+    assert.ok(tasklessRow)
+    tasklessRow.click()
+    await flushMicrotasks()
+
+    const tasklessLabels = overlayButtons().map((b) => b.textContent.trim())
+    assert.ok(!tasklessLabels.includes('Open Chat'), 'taskless run must omit Open Chat')
+    assert.ok(tasklessLabels.includes('Steer'), 'taskless live run must render Steer')
+    assert.ok(tasklessLabels.includes('Stop'), 'taskless live run must render Stop')
+    assert.ok(tasklessLabels.includes('Open Run in Web ↗'), 'taskless live run must preserve Open Run in Web')
+
+    // 4. Steer failure does NOT refresh fleet.runs or fleet.runLogs and shows error toast inside drawer
+    const steerToggle = overlayButtons().find((b) => b.textContent.trim() === 'Steer')
+    assert.ok(steerToggle)
+    steerToggle.click()
+    await flushMicrotasks()
+    assert.ok(
+      overlayButtons().some((b) => b.textContent.trim() === 'Close steer'),
+      'clicking Steer should toggle label to Close steer'
+    )
+    const steerInputFail = dash.doc.root.querySelector('.detail-overlay')!.findAll((el) => el.tagName === 'INPUT')[0]
+    assert.ok(steerInputFail, 'expected steer text input inside Run Log Drawer')
+    steerInputFail.value = 'Check queue priority'
+    steerInputFail.dispatchEvent('input')
+    nextActionFails = true
+    const runsBeforeFail = runsFetches
+    const logsBeforeFail = runLogFetches.length
+    overlayButtons()
+      .find((b) => b.textContent.trim() === 'Send')!
+      .click()
+    await flushMicrotasks()
+    assert.equal(runsFetches, runsBeforeFail, 'failed action must not refresh fleet.runs')
+    assert.equal(runLogFetches.length, logsBeforeFail, 'failed action must not refresh fleet.runLogs')
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Steer rejected'))
+
+    // 5. Steer success dispatches fleet.steer, closes steer drawer, and refreshes fleet.runs + fleet.runLogs
+    const runsBeforeSteer = runsFetches
+    const logsBeforeSteer = runLogFetches.length
+    overlayButtons()
+      .find((b) => b.textContent.trim() === 'Send')!
+      .click()
+    await flushMicrotasks()
+    assert.ok(
+      dash.requests.some(
+        (r) => r.method === 'fleet.steer' && r.input.runId === 'run-live-taskless' && r.input.message === 'Check queue priority'
+      ),
+      'expected fleet.steer RPC with runId and message'
+    )
+    assert.equal(runsFetches, runsBeforeSteer + 1, 'successful steer in Runs & Logs should refresh fleet.runs')
+    assert.equal(runLogFetches.length, logsBeforeSteer + 1, 'successful steer in open Run Log Drawer should refresh fleet.runLogs')
+    assert.equal(runLogFetches[runLogFetches.length - 1], 'run-live-taskless')
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Steered: Check queue priority'),
+      'refreshed log event should render in Run Log Drawer'
+    )
+    assert.equal(
+      dash.doc.root.querySelector('.detail-overlay')!.findAll((el) => el.tagName === 'INPUT').length,
+      0,
+      'steer drawer should close after successful steer'
+    )
+
+    // 6. Two-click Stop dispatches fleet.cancel, refreshes fleet.runs + fleet.runLogs, and hides live controls once cancelled
+    const runsBeforeCancel = runsFetches
+    const logsBeforeCancel = runLogFetches.length
+    const stopBtn = overlayButtons().find((b) => b.textContent.trim() === 'Stop')
+    assert.ok(stopBtn)
+    stopBtn.click()
+    await flushMicrotasks()
+    assert.equal(
+      dash.requests.filter((r) => r.method === 'fleet.cancel').length,
+      0,
+      'first click on Stop must require confirmation'
+    )
+    const confirmBtn = overlayButtons().find((b) => b.textContent.trim() === 'Confirm stop?')
+    assert.ok(confirmBtn, 'first click on Stop should reveal Confirm stop?')
+    confirmBtn.click()
+    await flushMicrotasks()
+
+    assert.ok(
+      dash.requests.some(
+        (r) =>
+          r.method === 'fleet.cancel' &&
+          r.input.runId === 'run-live-taskless' &&
+          r.input.reason === 'Cancelled from Orca Agent Fleet'
+      ),
+      'second click on Confirm stop? must dispatch fleet.cancel'
+    )
+    assert.equal(runsFetches, runsBeforeCancel + 1, 'successful stop in Runs & Logs should refresh fleet.runs')
+    assert.equal(runLogFetches.length, logsBeforeCancel + 1, 'successful stop in open Run Log Drawer should refresh fleet.runLogs')
+    const afterCancelLabels = overlayButtons().map((b) => b.textContent.trim())
+    assert.ok(!afterCancelLabels.includes('Steer'), 'cancelled run must hide Steer after refresh')
+    assert.ok(!afterCancelLabels.includes('Stop'), 'cancelled run must hide Stop after refresh')
+    assert.ok(!afterCancelLabels.includes('Open Chat'), 'cancelled run must hide Open Chat after refresh')
+    assert.ok(afterCancelLabels.includes('Open Run in Web ↗'), 'cancelled run keeps Open Run in Web')
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Run cancelled from drawer'))
+    await closeDrawer()
+
+    // 7. Terminal runs (succeeded, failed, cancelled) hide Steer, Stop, and Open Chat while keeping Open Run in Web
+    for (const title of ['Finished run', 'Failed run', 'Cancelled goal run']) {
+      await openRunFromList(title)
+      const labels = overlayButtons().map((b) => b.textContent.trim())
+      assert.ok(!labels.includes('Steer'), `${title}: terminal run must hide Steer`)
+      assert.ok(!labels.includes('Stop'), `${title}: terminal run must hide Stop`)
+      assert.ok(!labels.includes('Open Chat'), `${title}: terminal run must hide Open Chat`)
+      assert.ok(labels.includes('Open Run in Web ↗'), `${title}: terminal run should still show Open Run in Web`)
+      await closeDrawer()
+    }
+
+    // 8. Outside Runs & Logs scope (All Fleet), steering in Run Log Drawer refreshes fleet.runLogs without calling fleet.runs
+    const allFleetNav = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+      .find((el) => el.textContent.includes('All Fleet'))
+    assert.ok(allFleetNav)
+    allFleetNav.click()
+    await flushMicrotasks()
+
+    const liveCardLogsBtn = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Logs')
+    assert.ok(liveCardLogsBtn, 'expected Logs button on Live Work card')
+    liveCardLogsBtn.click()
+    await flushMicrotasks()
+
+    const runsBeforeAllFleetSteer = runsFetches
+    const logsBeforeAllFleetSteer = runLogFetches.length
+    overlayButtons()
+      .find((b) => b.textContent.trim() === 'Steer')!
+      .click()
+    await flushMicrotasks()
+    const steerInputAll = dash.doc.root.querySelector('.detail-overlay')!.findAll((el) => el.tagName === 'INPUT')[0]
+    assert.ok(steerInputAll)
+    steerInputAll.value = 'Focus on tests'
+    steerInputAll.dispatchEvent('input')
+    overlayButtons()
+      .find((b) => b.textContent.trim() === 'Send')!
+      .click()
+    await flushMicrotasks()
+
+    assert.equal(runsFetches, runsBeforeAllFleetSteer, 'must not call fleet.runs when not in Runs & Logs scope')
+    assert.equal(runLogFetches.length, logsBeforeAllFleetSteer + 1, 'must still refresh open fleet.runLogs outside Runs & Logs scope')
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Steered: Focus on tests'))
+  } finally {
+    dash.cleanup()
+  }
+
+  // 9. Sidebar Run Log Drawer also renders live controls (Open Chat, Steer, Stop) and refreshes fleet.runLogs on action
+  const sbLogFetches: string[] = []
+  let sbRunsFetches = 0
+  const sb = mountUiHarness('sidebar', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      const base = makeUiSnapshot({ updatedAt: 1000 })
+      return {
+        ...base,
+        webUrl: 'https://board.example.test',
+        snapshot: {
+          ...base.snapshot,
+          runs: [makeRun('run-sb-live', 'running', { taskId: 'agent-board-1', title: 'Sidebar live run' })]
+        }
+      }
+    }
+    if (method === 'fleet.runs') {
+      sbRunsFetches += 1
+      return { runs: [], error: null } satisfies RunsListPayload
+    }
+    if (method === 'fleet.runLogs') {
+      const runId = String(input.runId)
+      sbLogFetches.push(runId)
+      return {
+        runId,
+        events: [{ seq: sbLogFetches.length, runId, kind: 'phase', at: '2026-12-30T10:02:00Z', summary: `SB log #${sbLogFetches.length}`, meta: {} }],
+        error: null
+      } satisfies RunLogsPayload
+    }
+    if (method === 'fleet.steer') return { ok: true, message: 'Sent steer' } satisfies ActionResult
+    return {}
+  })
+  try {
+    await flushMicrotasks()
+    const logsBtn = sb.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Logs')
+    assert.ok(logsBtn, 'expected Logs button in sidebar')
+    logsBtn.click()
+    await flushMicrotasks()
+
+    const sbLabels = sb.doc.root.findAll((el) => el.tagName === 'BUTTON').map((b) => b.textContent.trim())
+    assert.ok(sbLabels.includes('Open Chat'), 'sidebar live Run Log Drawer should show Open Chat')
+    assert.ok(sbLabels.includes('Steer'), 'sidebar live Run Log Drawer should show Steer')
+    assert.ok(sbLabels.includes('Stop'), 'sidebar live Run Log Drawer should show Stop')
+    assert.ok(sbLabels.includes('Open Run in Web ↗'), 'sidebar live Run Log Drawer should show Open Run in Web')
+
+    sb.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((b) => b.textContent.trim() === 'Steer')!
+      .click()
+    await flushMicrotasks()
+    const sbInput = sb.doc.root.findAll((el) => el.tagName === 'INPUT')[0]
+    assert.ok(sbInput)
+    sbInput.value = 'Check sidebar'
+    sbInput.dispatchEvent('input')
+    sb.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((b) => b.textContent.trim() === 'Send')!
+      .click()
+    await flushMicrotasks()
+
+    assert.equal(sbRunsFetches, 0, 'sidebar action must not call fleet.runs')
+    assert.equal(sbLogFetches.length, 2, 'sidebar steer must refresh fleet.runLogs')
+    assert.ok(sb.doc.root.textContent.includes('SB log #2'))
+  } finally {
+    sb.cleanup()
+  }
+})
