@@ -14436,3 +14436,502 @@ test('Task Detail Back navigation re-fetches previously errored tasks non-silent
     dash.cleanup()
   }
 })
+
+test('Run Log Drawer shows loading state when recovering from a cached error via Refresh or reopen and ignores superseded loads', async () => {
+  let snapUpdatedAt = 1000
+  let logCalls = 0
+  let deferLogs = false
+  let nextLogsResponse: RunLogsPayload = {
+    runId: 'run-1',
+    events: [],
+    error: 'run logs backend unavailable'
+  }
+  const logResolvers: Array<(payload: RunLogsPayload) => void> = []
+
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return makeUiSnapshot({ updatedAt: snapUpdatedAt })
+    if (method === 'fleet.runLogs') {
+      logCalls += 1
+      const runId = String(input.runId)
+      if (deferLogs) {
+        return new Promise<RunLogsPayload>((resolve) => {
+          logResolvers.push(resolve)
+        })
+      }
+      return { ...nextLogsResponse, runId }
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const openRunLog = async (): Promise<void> => {
+      const logsBtn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === 'Logs')
+      assert.ok(logsBtn, 'expected Logs button on live run card')
+      logsBtn.click()
+      await flushMicrotasks()
+    }
+
+    const clickDrawerRefresh = async (): Promise<void> => {
+      const refreshBtn = dash.doc.root
+        .querySelector('.detail-overlay')!
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === '↻')
+      assert.ok(refreshBtn, 'expected ↻ button in Run Log Drawer')
+      refreshBtn.click()
+      await flushMicrotasks()
+    }
+
+    const closeDrawer = async (): Promise<void> => {
+      const closeBtn = dash.doc.root
+        .querySelector('.detail-overlay')!
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === '✕')
+      assert.ok(closeBtn, 'expected ✕ button in Run Log Drawer')
+      closeBtn.click()
+      await flushMicrotasks()
+    }
+
+    // 1. Initial open caches an error payload
+    await openRunLog()
+    assert.equal(logCalls, 1)
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('run logs backend unavailable'))
+
+    // 2. Background poll starts silently; drawer ↻ supersedes non-silently and shows loading state
+    deferLogs = true
+    snapUpdatedAt += 1000
+    dash.emit('fleet.updated', makeUiSnapshot({ updatedAt: snapUpdatedAt }))
+    await flushMicrotasks()
+    assert.equal(logCalls, 2)
+    assert.equal(logResolvers.length, 1)
+
+    await clickDrawerRefresh()
+    assert.equal(logCalls, 3)
+    assert.equal(logResolvers.length, 2)
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Loading structured run events…'),
+      'retrying cached error in Run Log Drawer must render loading state'
+    )
+    assert.ok(
+      !dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('run logs backend unavailable')
+    )
+
+    // Superseded background poll resolving first must not clear loading state or restore error
+    const stalePollResolve = logResolvers.shift()!
+    const retryResolve = logResolvers.shift()!
+    stalePollResolve({ runId: 'run-1', events: [], error: 'stale poll error' })
+    await flushMicrotasks()
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Loading structured run events…'),
+      'superseded run log poll must not clear loading state prematurely'
+    )
+
+    retryResolve({
+      runId: 'run-1',
+      events: [
+        {
+          seq: 1,
+          runId: 'run-1',
+          kind: 'phase',
+          at: '2026-12-30T10:00:00Z',
+          summary: 'Recovered run log event',
+          meta: {}
+        }
+      ],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Recovered run log event'))
+
+    // 3. Re-opening a run with a cached error shows loading state until retry resolves
+    deferLogs = false
+    nextLogsResponse = { runId: 'run-1', events: [], error: 'second transient error' }
+    await clickDrawerRefresh()
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('second transient error'))
+    await closeDrawer()
+
+    deferLogs = true
+    await openRunLog()
+    assert.equal(logResolvers.length, 1)
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Loading structured run events…'),
+      'reopening a cached-error run log must render loading state'
+    )
+
+    logResolvers.shift()!({
+      runId: 'run-1',
+      events: [
+        {
+          seq: 2,
+          runId: 'run-1',
+          kind: 'phase',
+          at: '2026-12-30T10:01:00Z',
+          summary: 'Reopened recovered event',
+          meta: {}
+        }
+      ],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Reopened recovered event'))
+  } finally {
+    dash.cleanup()
+  }
+})
+
+test('Board Zoom shows loading state when recovering from a cached error via manual Refresh, selectScope, or runAction and guards finally cleanup with sequence checks', async () => {
+  let snapUpdatedAt = 1000
+  let boardDetailCalls = 0
+  let deferBoard = false
+  let nextBoardResponse: BoardDetailPayload = {
+    board: 'agent-board',
+    tasks: [],
+    iceboxTasks: [],
+    recentDone: [],
+    recentDropped: [],
+    error: 'board detail backend unavailable'
+  }
+  const boardResolvers: Array<(payload: BoardDetailPayload) => void> = []
+
+  const dash = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot' || method === 'fleet.refresh') {
+      return makeUiSnapshot({ updatedAt: snapUpdatedAt })
+    }
+    if (method === 'fleet.togglePause') {
+      return { ok: true, message: 'Paused agent-board' } satisfies ActionResult
+    }
+    if (method === 'fleet.boardDetail') {
+      boardDetailCalls += 1
+      if (deferBoard) {
+        return new Promise<BoardDetailPayload>((resolve) => {
+          boardResolvers.push(resolve)
+        })
+      }
+      return nextBoardResponse
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const clickBoardScope = async (): Promise<void> => {
+      const btn = dash.doc.root.findAll(
+        (el) => el.tagName === 'BUTTON' && el.getAttribute('data-board-slug') === 'agent-board'
+      )[0]
+      assert.ok(btn, 'expected agent-board nav button')
+      btn.click()
+      await flushMicrotasks()
+    }
+
+    const clickAllScope = async (): Promise<void> => {
+      const btn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+        .find((el) => el.textContent.includes('All Fleet'))
+      assert.ok(btn, 'expected All Fleet nav button')
+      btn.click()
+      await flushMicrotasks()
+    }
+
+    const clickMainRefresh = async (): Promise<void> => {
+      const btn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.getAttribute('title') === 'Refresh now' && el.textContent.trim() === '↻')
+      assert.ok(btn, 'expected top-level manual Refresh button')
+      btn.click()
+      await flushMicrotasks()
+    }
+
+    // 1. Initial Board Zoom load caches an error
+    await clickBoardScope()
+    assert.equal(boardDetailCalls, 1)
+    assert.ok(dash.doc.root.textContent.includes('board detail backend unavailable'))
+
+    // 2. Re-entering Board Zoom via selectScope after a cached error runs non-silently and shows loading state
+    await clickAllScope()
+    deferBoard = true
+    await clickBoardScope()
+    assert.equal(boardDetailCalls, 2)
+    assert.equal(boardResolvers.length, 1)
+    assert.ok(
+      dash.doc.root.textContent.includes('Loading agent-board tasks'),
+      'selectScope into cached-error Board Zoom must run non-silently and show loading state'
+    )
+    assert.ok(!dash.doc.root.textContent.includes('board detail backend unavailable'))
+
+    // 3. Running an action (Pause) while Board Zoom has a cached error supersedes non-silently;
+    //    earlier superseded load resolving first must not clear loading state prematurely
+    const pauseBtn = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Pause')
+    assert.ok(pauseBtn, 'expected Pause button in Board Zoom topbar')
+    pauseBtn.click()
+    await flushMicrotasks()
+    assert.equal(boardDetailCalls, 3)
+    assert.equal(boardResolvers.length, 2)
+    assert.ok(dash.doc.root.textContent.includes('Loading agent-board tasks'))
+
+    const supersededSelectResolve = boardResolvers.shift()!
+    const actionRefreshResolve = boardResolvers.shift()!
+    supersededSelectResolve({
+      board: 'agent-board',
+      tasks: [],
+      iceboxTasks: [],
+      recentDone: [],
+      recentDropped: [],
+      error: 'superseded selectScope error'
+    })
+    await flushMicrotasks()
+    assert.ok(
+      dash.doc.root.textContent.includes('Loading agent-board tasks'),
+      'superseded non-silent loadBoardDetail must not clear loading state for newer load'
+    )
+
+    actionRefreshResolve({
+      board: 'agent-board',
+      tasks: [],
+      iceboxTasks: [],
+      recentDone: [],
+      recentDropped: [],
+      error: 'board still down after pause'
+    })
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.textContent.includes('board still down after pause'))
+
+    // 4. Background poll starts silently; manual Refresh supersedes non-silently and shows loading state
+    snapUpdatedAt += 1000
+    dash.emit('fleet.updated', makeUiSnapshot({ updatedAt: snapUpdatedAt }))
+    await flushMicrotasks()
+    assert.equal(boardDetailCalls, 4)
+    assert.equal(boardResolvers.length, 1)
+
+    await clickMainRefresh()
+    assert.equal(boardDetailCalls, 5)
+    assert.equal(boardResolvers.length, 2)
+    assert.ok(
+      dash.doc.root.textContent.includes('Loading agent-board tasks'),
+      'manual Refresh on cached-error Board Zoom must render loading state'
+    )
+    assert.ok(!dash.doc.root.textContent.includes('board still down after pause'))
+
+    // Superseded background poll resolving first must not clear loadingBoard prematurely
+    const stalePollResolve = boardResolvers.shift()!
+    const freshRetryResolve = boardResolvers.shift()!
+    stalePollResolve({
+      board: 'agent-board',
+      tasks: [],
+      iceboxTasks: [],
+      recentDone: [],
+      recentDropped: [],
+      error: 'stale board poll error'
+    })
+    await flushMicrotasks()
+    assert.ok(
+      dash.doc.root.textContent.includes('Loading agent-board tasks'),
+      'superseded loadBoardDetail must not clear loading state prematurely'
+    )
+
+    freshRetryResolve({
+      board: 'agent-board',
+      tasks: [makeUiTask('agent-board-81', 'Recovered Board Zoom Task')],
+      iceboxTasks: [],
+      recentDone: [],
+      recentDropped: [],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(!dash.doc.root.textContent.includes('Loading agent-board tasks'))
+    assert.ok(dash.doc.root.textContent.includes('Recovered Board Zoom Task'))
+  } finally {
+    dash.cleanup()
+  }
+})
+
+test('Asks history shows loading state when recovering from a cached error via manual Refresh, selectScope, or tab retry and guards finally cleanup with per-status sequence checks', async () => {
+  let snapUpdatedAt = 1000
+  let asksCalls = 0
+  let deferAsks = false
+  const nextAnsweredResponse: AsksListPayload = {
+    status: 'answered',
+    board: null,
+    asks: [],
+    error: 'asks history unavailable'
+  }
+  const asksResolvers: Array<{ status: string; resolve: (payload: AsksListPayload) => void }> = []
+
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot' || method === 'fleet.refresh') {
+      return makeUiSnapshot({ updatedAt: snapUpdatedAt })
+    }
+    if (method === 'fleet.asks') {
+      asksCalls += 1
+      const status = String(input.status)
+      if (deferAsks) {
+        return new Promise<AsksListPayload>((resolve) => {
+          asksResolvers.push({ status, resolve })
+        })
+      }
+      if (status === 'answered') return nextAnsweredResponse
+      return { status, board: null, asks: [], error: null } satisfies AsksListPayload
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const clickNav = async (label: string): Promise<void> => {
+      const btn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+        .find((el) => el.textContent.includes(label))
+      assert.ok(btn, `expected ${label} nav button`)
+      btn.click()
+      await flushMicrotasks()
+    }
+
+    const clickAsksTab = async (label: string): Promise<void> => {
+      const btn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('tier-tab'))
+        .find((el) => el.textContent.trim() === label)
+      assert.ok(btn, `expected ${label} asks tab`)
+      btn.click()
+      await flushMicrotasks()
+    }
+
+    const clickMainRefresh = async (): Promise<void> => {
+      const btn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.getAttribute('title') === 'Refresh now' && el.textContent.trim() === '↻')
+      assert.ok(btn, 'expected top-level manual Refresh button')
+      btn.click()
+      await flushMicrotasks()
+    }
+
+    // 1. Open Asks -> Answered tab caches an error
+    await clickNav('Needs You')
+    await clickAsksTab('Answered')
+    assert.equal(asksCalls, 1)
+    assert.ok(dash.doc.root.textContent.includes('asks history unavailable'))
+
+    // 2. Leave Asks -> selectScope back into cached-error Asks history runs non-silently and shows loading state
+    await clickNav('All Fleet')
+    deferAsks = true
+    await clickNav('Needs You')
+    assert.equal(asksCalls, 2)
+    assert.equal(asksResolvers.length, 1)
+    assert.equal(asksResolvers[0].status, 'answered')
+    assert.ok(
+      dash.doc.root.textContent.includes('Loading ask history…'),
+      'selectScope into cached-error Asks history must run non-silently and show loading state'
+    )
+    assert.ok(!dash.doc.root.textContent.includes('asks history unavailable'))
+
+    asksResolvers.shift()!.resolve({
+      status: 'answered',
+      board: null,
+      asks: [],
+      error: 'answered cache errored again'
+    })
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.textContent.includes('answered cache errored again'))
+
+    // 3. Background poll starts silently; manual Refresh supersedes non-silently and shows loading state
+    snapUpdatedAt += 1000
+    dash.emit('fleet.updated', makeUiSnapshot({ updatedAt: snapUpdatedAt }))
+    await flushMicrotasks()
+    assert.equal(asksCalls, 3)
+    assert.equal(asksResolvers.length, 1)
+
+    await clickMainRefresh()
+    assert.equal(asksCalls, 4)
+    assert.equal(asksResolvers.length, 2)
+    assert.ok(
+      dash.doc.root.textContent.includes('Loading ask history…'),
+      'manual Refresh on cached-error Asks history must render loading state'
+    )
+    assert.ok(!dash.doc.root.textContent.includes('answered cache errored again'))
+
+    // Superseded background poll resolving first must not clear loading state prematurely
+    const stalePoll = asksResolvers.shift()!
+    const freshRetry = asksResolvers.shift()!
+    stalePoll.resolve({ status: 'answered', board: null, asks: [], error: 'stale asks poll error' })
+    await flushMicrotasks()
+    assert.ok(
+      dash.doc.root.textContent.includes('Loading ask history…'),
+      'superseded loadAsks must not clear loading state prematurely'
+    )
+
+    freshRetry.resolve({
+      status: 'answered',
+      board: null,
+      asks: [
+        {
+          id: 901,
+          board: 'agent-board',
+          task: 'agent-board-90',
+          kind: 'question',
+          status: 'answered',
+          question: 'Recovered answered ask',
+          options: ['Yes'],
+          agent: 'antigravity:abcd',
+          answer: 'Yes',
+          answeredVia: 'cli',
+          answeredAt: '2026-12-30T10:05:00Z',
+          createdAt: '2026-12-30T10:00:00Z'
+        }
+      ],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(!dash.doc.root.textContent.includes('Loading ask history…'))
+    assert.ok(dash.doc.root.textContent.includes('Recovered answered ask'))
+
+    // 4. Per-status isolation: switching to All History while Answered is in flight;
+    //    All History error clears its own loading state, and retrying All History shows loading state
+    await clickAsksTab('Answered')
+    assert.equal(asksResolvers.length, 1)
+    assert.equal(asksResolvers[0].status, 'answered')
+
+    await clickAsksTab('All History')
+    assert.equal(asksResolvers.length, 2)
+    assert.equal(asksResolvers[1].status, 'all')
+    assert.ok(dash.doc.root.textContent.includes('Loading ask history…'))
+
+    const answeredInFlight = asksResolvers.shift()!
+    const allHistoryInFlight = asksResolvers.shift()!
+    allHistoryInFlight.resolve({
+      status: 'all',
+      board: null,
+      asks: [],
+      error: 'all history fetch failed'
+    })
+    await flushMicrotasks()
+    assert.ok(
+      dash.doc.root.textContent.includes('all history fetch failed'),
+      'All History error must render even while a different asks filter is still in flight'
+    )
+    assert.ok(!dash.doc.root.textContent.includes('Loading ask history…'))
+
+    // Retrying All History by clicking its tab again shows loading state until resolved
+    await clickAsksTab('All History')
+    assert.equal(asksResolvers.length, 1)
+    assert.ok(dash.doc.root.textContent.includes('Loading ask history…'))
+
+    // Earlier Answered request finishing does not clear All History loading state
+    answeredInFlight.resolve({ status: 'answered', board: null, asks: [], error: null })
+    await flushMicrotasks()
+    assert.ok(
+      dash.doc.root.textContent.includes('Loading ask history…'),
+      'completing a different asks filter must not clear active tab loading state'
+    )
+
+    asksResolvers.shift()!.resolve({ status: 'all', board: null, asks: [], error: null })
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.textContent.includes('No all asks found.'))
+  } finally {
+    dash.cleanup()
+  }
+})
