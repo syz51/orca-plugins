@@ -1055,10 +1055,10 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         if (inFlightRunsLoad === task) {
           inFlightRunsLoad = null
         }
-        if (!silent) {
+        if (runsLoadSeq === seq) {
           state.loadingRuns = false
+          renderAfterFetch(silent)
         }
-        renderAfterFetch(silent)
       }
     })()
 
@@ -1361,7 +1361,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       }
       state.activeTaskId = prev
       taskDetailWasActive.set(prev, isTaskCurrentlyActive(prev))
-      if (!state.taskDetails[prev]) void fetchTaskDetail(prev)
+      const cached = state.taskDetails[prev]
+      void fetchTaskDetail(prev, { silent: Boolean(cached?.detail && !cached.error) })
       render()
     } else {
       closeTaskDetail()
@@ -2591,7 +2592,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
 
   function renderTaskDetailContent(taskId: string): HTMLElement {
     const cached = state.taskDetails[taskId]
-    const isLoading = state.loadingTaskId === taskId && !cached
+    const isLoading =
+      state.loadingTaskId === taskId && (!cached || !cached.detail || Boolean(cached.error))
     const liveRun = (state.data?.snapshot.runs ?? []).find(
       (r) => r.taskId === taskId && isLiveRunState(r.state)
     )
@@ -3684,11 +3686,23 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
             )
           )
         ),
-        el('button', { className: 'btn mono', type: 'button', onClick: () => void loadRuns({ silent: Boolean(state.runsList) }) }, '↻ Refresh')
+        el(
+          'button',
+          {
+            className: 'btn mono',
+            type: 'button',
+            onClick: () =>
+              void loadRuns({
+                silent: Boolean(state.runsList && !state.runsList.error),
+                force: true
+              })
+          },
+          '↻ Refresh'
+        )
       )
     )
 
-    if (state.loadingRuns && !state.runsList) {
+    if (state.loadingRuns && (!state.runsList || Boolean(state.runsList.error))) {
       stack.appendChild(el('div', { className: 'calm-empty' }, 'Loading fleet run history…'))
       return stack
     }
