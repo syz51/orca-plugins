@@ -835,6 +835,18 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
           force: true
         })
       }
+      if (res.ok && state.surface === 'dashboard' && state.scope === 'runs') {
+        void loadRuns({
+          silent: Boolean(state.runsList),
+          force: true
+        })
+      }
+      if (res.ok && state.activeRunLogId) {
+        const cached = state.runLogsCache[state.activeRunLogId]
+        void fetchRunLogs(state.activeRunLogId, {
+          silent: Boolean(cached && !cached.error)
+        })
+      }
     } catch (err) {
       if (disposed) return
       showToast('err', err instanceof Error ? err.message : String(err))
@@ -2248,8 +2260,11 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     const cached = state.runLogsCache[runId]
     const isLoading = state.loadingRunLogId === runId && !cached
     const run =
-      (state.runsList?.runs ?? []).find((r) => r.id === runId) ??
+      (state.surface === 'dashboard' && state.scope === 'runs'
+        ? (state.runsList?.runs ?? []).find((r) => r.id === runId)
+        : undefined) ??
       (state.data?.snapshot.runs ?? []).find((r) => r.id === runId) ??
+      (state.runsList?.runs ?? []).find((r) => r.id === runId) ??
       Object.values(state.taskRunsCache)
         .flat()
         .find((r) => r.id === runId) ??
@@ -2282,12 +2297,13 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     if (toastInDrawer) body.appendChild(toastInDrawer)
     if (run) {
       const role = humanRunRole(run.kind)
+      const isLive = isLiveRunState(run.state)
       body.appendChild(
         el(
           'div',
           { className: 'badges' },
           el('span', { className: `tag tag-${role.tone}` }, role.label),
-          el('span', { className: `tag ${isLiveRunState(run.state) ? 'tag-worker' : run.state === 'succeeded' ? 'tag-ok' : 'tag-muted'}` }, run.state),
+          el('span', { className: `tag ${isLive ? 'tag-worker' : run.state === 'succeeded' ? 'tag-ok' : 'tag-muted'}` }, run.state),
           el('span', { className: 'tag tag-muted mono' }, `${shortDevice(run.device)} · ${run.runner}`),
           run.taskId
             ? el(
@@ -2306,7 +2322,63 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         )
       )
       body.appendChild(el('div', { className: 'detail-title' }, cleanRunTitle(run, null)))
-      if (state.data?.webUrl) {
+      if (isLive) {
+        const isSteerOpen = state.openSteerRunId === run.id
+        const leftActions = el('div', { className: 'actions-left' })
+        if (run.taskId) {
+          leftActions.appendChild(
+            el(
+              'button',
+              {
+                className: 'btn btn-primary',
+                type: 'button',
+                disabled: Boolean(state.busyAction),
+                onClick: () =>
+                  void runAction(`surface:${run.taskId}`, () =>
+                    requestSurface({ taskId: run.taskId! })
+                  )
+              },
+              'Open Chat'
+            )
+          )
+        }
+        leftActions.appendChild(
+          el(
+            'button',
+            {
+              className: 'btn',
+              type: 'button',
+              onClick: () => {
+                state.openSteerRunId = isSteerOpen ? null : run.id
+                render()
+              }
+            },
+            isSteerOpen ? 'Close steer' : 'Steer'
+          )
+        )
+        if (state.data?.webUrl) {
+          leftActions.appendChild(
+            el(
+              'button',
+              { className: 'btn', type: 'button', onClick: () => openWebUrl(`/runs/${runId}`) },
+              'Open Run in Web ↗'
+            )
+          )
+        }
+        body.appendChild(
+          el(
+            'div',
+            { className: 'detail-run-banner' },
+            el(
+              'div',
+              { className: 'actions' },
+              leftActions,
+              el('div', { className: 'actions-right' }, renderCancelButton(run))
+            ),
+            isSteerOpen ? renderSteerDrawer(run) : null
+          )
+        )
+      } else if (state.data?.webUrl) {
         body.appendChild(
           el(
             'div',
