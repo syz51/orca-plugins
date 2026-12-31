@@ -14177,3 +14177,262 @@ test('top-level manual Refresh (refreshCurrentView) force-refreshes underlying v
     dash.cleanup()
   }
 })
+
+test('Runs & Logs inline Refresh button supersedes in-flight background loadRuns (force: true) and shows loading state when recovering from a cached error', async () => {
+  let snapUpdatedAt = 1000
+  const makeRun = (id: string, title: string) => ({
+    id,
+    kind: 'worker',
+    origin: 'daemon',
+    board: 'agent-board',
+    taskId: 'agent-board-60',
+    state: 'succeeded',
+    device: 'dev-workstation',
+    runner: 'antigravity',
+    title,
+    startedAt: '2026-12-30T10:00:00Z',
+    updatedAt: '2026-12-30T10:01:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  })
+
+  let runsCalls = 0
+  let deferRuns = false
+  let nextRunsResponse: RunsListPayload = {
+    runs: [],
+    error: 'runs backend unavailable'
+  }
+  const runsResolvers: Array<(payload: RunsListPayload) => void> = []
+
+  const dash = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot') return makeUiSnapshot({ updatedAt: snapUpdatedAt })
+    if (method === 'fleet.runs') {
+      runsCalls += 1
+      if (deferRuns) {
+        return new Promise<RunsListPayload>((resolve) => {
+          runsResolvers.push(resolve)
+        })
+      }
+      return nextRunsResponse
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const findInlineRefreshBtn = (): MockElement => {
+      const btn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === '↻ Refresh')
+      assert.ok(btn, 'expected inline ↻ Refresh button in Runs & Logs view')
+      return btn
+    }
+
+    const runsNav = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+      .find((el) => el.textContent.includes('Runs & Logs'))
+    assert.ok(runsNav)
+    runsNav.click()
+    await flushMicrotasks()
+    assert.equal(runsCalls, 1)
+    assert.ok(dash.doc.root.textContent.includes('runs backend unavailable'))
+
+    // 1. Cached error state + in-flight background poll: inline Refresh supersedes non-silently and shows loading state
+    deferRuns = true
+    snapUpdatedAt += 1000
+    dash.emit('fleet.updated', makeUiSnapshot({ updatedAt: snapUpdatedAt }))
+    await flushMicrotasks()
+    assert.equal(runsCalls, 2)
+    assert.equal(runsResolvers.length, 1)
+
+    findInlineRefreshBtn().click()
+    await flushMicrotasks()
+    assert.equal(runsCalls, 3, 'inline ↻ Refresh must supersede background poll when recovering from error')
+    assert.equal(runsResolvers.length, 2)
+    assert.ok(
+      dash.doc.root.textContent.includes('Loading fleet run history…'),
+      'recovering from cached error via inline ↻ Refresh must show loading state'
+    )
+    assert.ok(!dash.doc.root.textContent.includes('runs backend unavailable'))
+
+    // Stale background poll resolving first must not clear loading state or restore error
+    const staleErrPollResolve = runsResolvers.shift()!
+    const recoveredResolve = runsResolvers.shift()!
+    staleErrPollResolve({ runs: [], error: 'stale poll error' })
+    await flushMicrotasks()
+    assert.ok(
+      dash.doc.root.textContent.includes('Loading fleet run history…'),
+      'stale superseded poll must not prematurely clear loading state'
+    )
+
+    recoveredResolve({ runs: [makeRun('run-3', 'Recovered Runs History v3')], error: null })
+    await flushMicrotasks()
+    assert.ok(!dash.doc.root.textContent.includes('Loading fleet run history…'))
+    assert.ok(dash.doc.root.textContent.includes('Recovered Runs History v3'))
+
+    // 2. Valid cache + in-flight background poll: inline Refresh supersedes silently (force: true)
+    snapUpdatedAt += 1000
+    dash.emit('fleet.updated', makeUiSnapshot({ updatedAt: snapUpdatedAt }))
+    await flushMicrotasks()
+    assert.equal(runsCalls, 4)
+    assert.equal(runsResolvers.length, 1)
+
+    findInlineRefreshBtn().click()
+    await flushMicrotasks()
+    assert.equal(
+      runsCalls,
+      5,
+      'inline ↻ Refresh must issue a fresh fleet.runs request instead of coalescing onto in-flight poll'
+    )
+    assert.equal(runsResolvers.length, 2)
+    assert.ok(
+      dash.doc.root.textContent.includes('Recovered Runs History v3'),
+      'refreshing valid cached runs should remain silent without clearing the visible list'
+    )
+    assert.ok(!dash.doc.root.textContent.includes('Loading fleet run history…'))
+
+    // Fresh response (#5) arrives before stale background poll (#4); stale response is ignored
+    const stalePollResolve = runsResolvers.shift()!
+    const freshManualResolve = runsResolvers.shift()!
+    freshManualResolve({ runs: [makeRun('run-5', 'Fresh Inline Refresh v5')], error: null })
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.textContent.includes('Fresh Inline Refresh v5'))
+
+    stalePollResolve({ runs: [makeRun('run-4', 'Stale Background Poll v4')], error: null })
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.textContent.includes('Fresh Inline Refresh v5'))
+    assert.ok(!dash.doc.root.textContent.includes('Stale Background Poll v4'))
+  } finally {
+    dash.cleanup()
+  }
+})
+
+test('Task Detail Back navigation re-fetches previously errored tasks non-silently and silently refreshes valid cached tasks', async () => {
+  const detailCalls: string[] = []
+  let deferTaskDetailId: string | null = null
+  const deferredResolvers: Array<(payload: TaskDetailPayload) => void> = []
+  let taskAErrMode = true
+  let taskCVersion = 1
+
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return makeUiSnapshot()
+    if (method === 'fleet.runs') return { runs: [], error: null } satisfies RunsListPayload
+    if (method === 'fleet.taskDetail') {
+      const taskId = String(input.taskId)
+      detailCalls.push(taskId)
+      if (deferTaskDetailId === taskId) {
+        return new Promise<TaskDetailPayload>((resolve) => {
+          deferredResolvers.push(resolve)
+        })
+      }
+      if (taskId === 'agent-board-70') {
+        if (taskAErrMode) {
+          return {
+            taskId,
+            detail: null,
+            error: 'transient task A fetch error'
+          } satisfies TaskDetailPayload
+        }
+        return makeUiTaskDetail(taskId, 'Recovered Task A', [{ id: 1, text: 'Task A recovered note' }])
+      }
+      if (taskId === 'agent-board-71') {
+        return makeUiTaskDetail(taskId, 'Linked Task B', [{ id: 2, text: 'Task B note' }])
+      }
+      if (taskId === 'agent-board-72') {
+        return makeUiTaskDetail(taskId, `Valid Task C v${taskCVersion}`, [
+          { id: taskCVersion, text: `Task C note v${taskCVersion}` }
+        ])
+      }
+      return makeUiTaskDetail(taskId, `Task ${taskId}`, [])
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const openTaskById = async (taskId: string): Promise<void> => {
+      const quickInput = dash.doc.getElementById('af-global-search')
+      assert.ok(quickInput, 'expected quick search input')
+      quickInput.value = taskId
+      quickInput.dispatchEvent('input')
+      quickInput.dispatchEvent('keydown', { key: 'Enter', metaKey: true, isComposing: false })
+      await flushMicrotasks()
+    }
+
+    const clickBack = async (): Promise<void> => {
+      const backBtn = dash.doc.root
+        .querySelector('.detail-overlay')!
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === '← Back')
+      assert.ok(backBtn, 'expected ← Back button in Task Detail drawer')
+      backBtn.click()
+      await flushMicrotasks()
+    }
+
+    // 1. Task A fails on initial open -> navigate to Task B -> click ← Back
+    await openTaskById('agent-board-70')
+    assert.equal(detailCalls.filter((id) => id === 'agent-board-70').length, 1)
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('transient task A fetch error'))
+
+    await openTaskById('agent-board-71')
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Linked Task B'))
+
+    taskAErrMode = false
+    deferTaskDetailId = 'agent-board-70'
+    await clickBack()
+    assert.equal(
+      detailCalls.filter((id) => id === 'agent-board-70').length,
+      2,
+      '← Back must re-fetch a previously errored task'
+    )
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Loading agent-board-70…'),
+      '← Back to a previously errored task must be non-silent and show loading state'
+    )
+    assert.ok(
+      !dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('transient task A fetch error')
+    )
+
+    deferredResolvers.shift()!(
+      makeUiTaskDetail('agent-board-70', 'Recovered Task A', [{ id: 1, text: 'Task A recovered note' }])
+    )
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Task A recovered note'))
+
+    // 2. Valid cached Task C -> navigate to Task B -> click ← Back -> silent refresh preserves cache then updates
+    deferTaskDetailId = null
+    await openTaskById('agent-board-72')
+    assert.equal(detailCalls.filter((id) => id === 'agent-board-72').length, 1)
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Task C note v1'))
+
+    await openTaskById('agent-board-71')
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Linked Task B'))
+
+    taskCVersion = 2
+    deferTaskDetailId = 'agent-board-72'
+    await clickBack()
+    assert.equal(
+      detailCalls.filter((id) => id === 'agent-board-72').length,
+      2,
+      '← Back must silently refresh a valid cached task'
+    )
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Task C note v1'),
+      'silent refresh on ← Back must keep valid cached detail visible while fetching'
+    )
+    assert.ok(
+      !dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Loading agent-board-72…')
+    )
+
+    deferredResolvers.shift()!(
+      makeUiTaskDetail('agent-board-72', 'Valid Task C v2', [{ id: 2, text: 'Task C note v2' }])
+    )
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Task C note v2'))
+  } finally {
+    dash.cleanup()
+  }
+})
