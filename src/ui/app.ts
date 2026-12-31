@@ -1088,7 +1088,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     if (manualRefreshCount === 1) {
       manualRefreshSawUpdated = false
     }
-    const detailPromise = refreshActiveDetailView()
+    const detailPromise = refreshActiveDetailView({ force: true })
     const snapshotPromise = (async () => {
       try {
         const res = (await orca.plugin.request('fleet.refresh', {})) as FleetStatePayload | undefined

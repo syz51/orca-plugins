@@ -12692,6 +12692,245 @@ test('All Fleet Dashboard shows overflow button only when >8 open asks exist and
   }
 })
 
+test('manual Refresh (refreshCurrentView) force-refreshes active board detail, runs, and non-open asks instead of coalescing onto stale in-flight fetches', async () => {
+  let snapUpdatedAt = 1000
+  const boardDetailResolvers: Array<(payload: BoardDetailPayload) => void> = []
+  const runsResolvers: Array<(payload: RunsListPayload) => void> = []
+  const asksResolvers: Array<(payload: AsksListPayload) => void> = []
+  let boardDetailCalls = 0
+  let runsCalls = 0
+  let asksCalls = 0
+
+  const makeRun = (id: string, label: string) => ({
+    id,
+    board: 'agent-board',
+    taskId: 'agent-board-1',
+    title: `work agent-board-1 ${label}`,
+    kind: 'worker',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'yizhemacbook-pro',
+    state: 'succeeded',
+    startedAt: '2026-12-30T12:00:00Z',
+    updatedAt: '2026-12-30T12:05:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  })
+
+  const makeAnsweredAsk = (id: number, question: string) => ({
+    id,
+    board: 'agent-board',
+    task: 'agent-board-1',
+    kind: 'decision',
+    status: 'answered',
+    question,
+    options: ['Approve'],
+    agent: 'orca:1',
+    createdAt: '2026-12-30T11:00:00Z',
+    answer: 'Approve',
+    answeredAt: '2026-12-30T11:05:00Z',
+    answeredVia: 'web'
+  })
+
+  const ui = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({ updatedAt: snapUpdatedAt })
+    }
+    if (method === 'fleet.refresh') {
+      snapUpdatedAt += 1000
+      const payload = makeUiSnapshot({ updatedAt: snapUpdatedAt })
+      ui.emit('fleet.updated', payload)
+      return payload
+    }
+    if (method === 'fleet.boardDetail') {
+      boardDetailCalls += 1
+      if (boardDetailCalls === 1) {
+        return {
+          board: String(input.board),
+          tasks: [makeUiTask('agent-board-1', 'Initial Board Task')],
+          iceboxTasks: [],
+          recentDone: [],
+          recentDropped: [],
+          error: null
+        } satisfies BoardDetailPayload
+      }
+      return new Promise<BoardDetailPayload>((resolve) => {
+        boardDetailResolvers.push(resolve)
+      })
+    }
+    if (method === 'fleet.runs') {
+      runsCalls += 1
+      if (runsCalls === 1) {
+        return {
+          runs: [makeRun('run-init', 'Initial Run')],
+          error: null
+        } satisfies RunsListPayload
+      }
+      return new Promise<RunsListPayload>((resolve) => {
+        runsResolvers.push(resolve)
+      })
+    }
+    if (method === 'fleet.asks') {
+      asksCalls += 1
+      if (asksCalls === 1) {
+        return {
+          status: String(input.status),
+          board: null,
+          asks: [makeAnsweredAsk(801, 'Initial Answered Ask')],
+          error: null
+        } satisfies AsksListPayload
+      }
+      return new Promise<AsksListPayload>((resolve) => {
+        asksResolvers.push(resolve)
+      })
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const findButton = (label: string): MockElement => {
+      const btn = ui.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === label || el.textContent.includes(label))
+      assert.ok(btn, `Expected button containing "${label}"`)
+      return btn
+    }
+
+    // 1. Board detail: background poll leaves a stale fetch in flight; manual Refresh starts a fresh fetch
+    findButton('agent-board').click()
+    await flushMicrotasks()
+    assert.equal(boardDetailCalls, 1)
+    assert.ok(ui.doc.root.textContent.includes('Initial Board Task'))
+
+    snapUpdatedAt += 1000
+    ui.emit('fleet.updated', makeUiSnapshot({ updatedAt: snapUpdatedAt }))
+    await flushMicrotasks()
+    assert.equal(boardDetailCalls, 2)
+    assert.equal(boardDetailResolvers.length, 1, 'expected background boardDetail fetch to be in flight')
+
+    ui.requests.length = 0
+    findButton('↻').click()
+    await flushMicrotasks()
+    assert.deepEqual(
+      ui.requests.map((r) => r.method),
+      ['fleet.boardDetail', 'fleet.refresh']
+    )
+    assert.equal(boardDetailCalls, 3)
+    assert.equal(boardDetailResolvers.length, 2, 'manual Refresh must issue a fresh boardDetail fetch')
+
+    // Stale in-flight fetch resolving before the newer manual refresh must be ignored
+    boardDetailResolvers[0]!({
+      board: 'agent-board',
+      tasks: [makeUiTask('agent-board-2', 'Stale In-Flight Board Task')],
+      iceboxTasks: [],
+      recentDone: [],
+      recentDropped: [],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Initial Board Task'))
+    assert.ok(!ui.doc.root.textContent.includes('Stale In-Flight Board Task'))
+
+    boardDetailResolvers[1]!({
+      board: 'agent-board',
+      tasks: [makeUiTask('agent-board-3', 'Fresh Manual Board Task')],
+      iceboxTasks: [],
+      recentDone: [],
+      recentDropped: [],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Fresh Manual Board Task'))
+    assert.ok(!ui.doc.root.textContent.includes('Stale In-Flight Board Task'))
+
+    // 2. Runs view: manual Refresh supersedes an in-flight background fleet.runs fetch
+    findButton('Runs & Logs').click()
+    await flushMicrotasks()
+    assert.equal(runsCalls, 1)
+    assert.ok(ui.doc.root.textContent.includes('Initial Run'))
+
+    snapUpdatedAt += 1000
+    ui.emit('fleet.updated', makeUiSnapshot({ updatedAt: snapUpdatedAt }))
+    await flushMicrotasks()
+    assert.equal(runsCalls, 2)
+    assert.equal(runsResolvers.length, 1, 'expected background runs fetch to be in flight')
+
+    ui.requests.length = 0
+    findButton('↻').click()
+    await flushMicrotasks()
+    assert.deepEqual(
+      ui.requests.map((r) => r.method),
+      ['fleet.runs', 'fleet.refresh']
+    )
+    assert.equal(runsCalls, 3)
+    assert.equal(runsResolvers.length, 2, 'manual Refresh must issue a fresh runs fetch')
+
+    // Newer manual fetch resolves first, then stale in-flight fetch resolves afterwards and must not overwrite
+    runsResolvers[1]!({
+      runs: [makeRun('run-fresh', 'Fresh Manual Run')],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Fresh Manual Run'))
+
+    runsResolvers[0]!({
+      runs: [makeRun('run-stale', 'Stale In-Flight Run')],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Fresh Manual Run'))
+    assert.ok(!ui.doc.root.textContent.includes('Stale In-Flight Run'))
+
+    // 3. Non-open asks view: manual Refresh supersedes an in-flight background fleet.asks fetch
+    findButton('Needs You').click()
+    await flushMicrotasks()
+    findButton('Answered').click()
+    await flushMicrotasks()
+    assert.equal(asksCalls, 1)
+    assert.ok(ui.doc.root.textContent.includes('Initial Answered Ask'))
+
+    snapUpdatedAt += 1000
+    ui.emit('fleet.updated', makeUiSnapshot({ updatedAt: snapUpdatedAt }))
+    await flushMicrotasks()
+    assert.equal(asksCalls, 2)
+    assert.equal(asksResolvers.length, 1, 'expected background asks fetch to be in flight')
+
+    ui.requests.length = 0
+    findButton('↻').click()
+    await flushMicrotasks()
+    assert.deepEqual(
+      ui.requests.map((r) => r.method),
+      ['fleet.asks', 'fleet.refresh']
+    )
+    assert.equal(asksCalls, 3)
+    assert.equal(asksResolvers.length, 2, 'manual Refresh must issue a fresh asks fetch')
+
+    asksResolvers[1]!({
+      status: 'answered',
+      board: null,
+      asks: [makeAnsweredAsk(803, 'Fresh Manual Answered Ask')],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Fresh Manual Answered Ask'))
+
+    asksResolvers[0]!({
+      status: 'answered',
+      board: null,
+      asks: [makeAnsweredAsk(802, 'Stale In-Flight Answered Ask')],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Fresh Manual Answered Ask'))
+    assert.ok(!ui.doc.root.textContent.includes('Stale In-Flight Answered Ask'))
+  } finally {
+    ui.cleanup()
+  }
+})
+
 test('Run Log Drawer renders Steer, two-click Stop, and Open Chat only for live runs and refreshes fleet.runs + fleet.runLogs after actions', async () => {
   const makeRun = (
     id: string,
