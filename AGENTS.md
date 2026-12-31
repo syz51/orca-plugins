@@ -13,6 +13,10 @@ Do not run bare `bunx --bun tsc --noEmit` in a fresh worktree before bootstrappi
 - **Targeted checks:**
   - `orca plugin test . --json` — unit tests (`src/*.test.ts`; run via `orca plugin test` or `bun run verify`, not `bun test`, because tests resolve `orca/testing` through Orca's Node loader)
   - `bun run types` — regenerate `.orca/types/` from the local `orca` CLI
+- **Headless `orcad` hosts & UI verification fallback:**
+  Headless `orcad` runtimes (`desktopWindowStatus=blocked`, `installMode=unsupported-headless-serve`) do not expose `PluginService`, so host-RPC plugin commands (`orca plugin list`, `orca plugin shot`, `orca plugin open`, `orca plugin dev load`) fail with `runtime_error` (`Plugin service is not available on this runtime`). Offline CLI checks (`bun run verify`, `orca plugin validate/check/inspect/test/types`) still work locally.
+  - Probe local runtime support before calling host-RPC commands: `uv run ~/.config/orca/orca_host.py check-plugin-runtime --json` (when installed).
+  - For visual UI verification on headless `orcad` hosts, run `bun run verify` and use `headless-browser` (Playwright / headless Chromium) instead of `orca plugin shot` (or target a reachable interactive desktop Orca host with `--environment <desktop-host>` for live host-RPC commands).
 
 ## Conventions
 
