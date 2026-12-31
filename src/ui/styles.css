@@ -13,8 +13,11 @@
   --af-bg: var(--orca-background, #303446);
   --af-rail: color-mix(in srgb, var(--orca-card, #292c3c) 96%, #000);
   --af-surface: color-mix(in srgb, var(--orca-card, #292c3c) 86%, var(--af-bg));
-  --af-surface-elevated: color-mix(in srgb, var(--orca-card, #292c3c) 72%, var(--orca-accent, #414559));
-  --af-surface-hover: color-mix(in srgb, var(--orca-accent, #414559) 46%, var(--orca-card, #292c3c));
+  --af-accent: var(--orca-accent, #414559);
+  --af-muted-bg: var(--orca-muted, #414559);
+  --af-track: color-mix(in srgb, var(--af-bg) 70%, #000);
+  --af-surface-elevated: color-mix(in srgb, var(--orca-card, #292c3c) 72%, var(--af-accent));
+  --af-surface-hover: color-mix(in srgb, var(--af-accent) 46%, var(--orca-card, #292c3c));
   --af-fg: var(--orca-foreground, #c6d0f5);
   --af-muted: var(--orca-muted-foreground, #a5adce);
   --af-border: color-mix(in srgb, var(--orca-border, #51576d) 72%, transparent);
@@ -33,8 +36,11 @@ html.light {
   --af-bg: var(--orca-background, #eff1f5);
   --af-rail: color-mix(in srgb, var(--orca-card, #e6e9ef) 94%, var(--af-bg));
   --af-surface: color-mix(in srgb, var(--orca-card, #e6e9ef) 76%, #fff);
+  --af-accent: var(--orca-accent, #ccd0da);
+  --af-muted-bg: var(--orca-muted, #dce0e8);
+  --af-track: color-mix(in srgb, var(--af-bg) 35%, var(--orca-border, #bcc0cc));
   --af-surface-elevated: color-mix(in srgb, var(--orca-card, #e6e9ef) 58%, #fff);
-  --af-surface-hover: color-mix(in srgb, var(--orca-accent, #ccd0da) 52%, var(--orca-card, #e6e9ef));
+  --af-surface-hover: color-mix(in srgb, var(--af-accent) 52%, var(--orca-card, #e6e9ef));
   --af-fg: var(--orca-foreground, #4c4f69);
   --af-muted: var(--orca-muted-foreground, #6c6f85);
   --af-border: color-mix(in srgb, var(--orca-border, #bcc0cc) 85%, transparent);
@@ -236,7 +242,7 @@ html, body {
 }
 
 .nav-item.active {
-  background: var(--orca-accent, #414559);
+  background: var(--af-accent);
   color: var(--orca-accent-foreground, var(--af-fg));
   font-weight: 600;
 }
@@ -438,14 +444,14 @@ html, body {
   width: 34px;
   height: 5px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--af-bg) 70%, #000);
+  background: var(--af-track);
   overflow: hidden;
 }
 
 .bar-track {
   height: 6px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--af-bg) 72%, #000);
+  background: var(--af-track);
   overflow: hidden;
 }
 
@@ -766,7 +772,7 @@ html, body {
 }
 
 .tag-muted {
-  background: color-mix(in srgb, var(--orca-muted, #414559) 80%, transparent);
+  background: color-mix(in srgb, var(--af-muted-bg) 80%, transparent);
   color: var(--af-muted);
   font-weight: 500;
 }
@@ -796,7 +802,7 @@ html, body {
 
 .btn {
   border: 1px solid var(--af-border);
-  background: color-mix(in srgb, var(--orca-muted, #414559) 55%, transparent);
+  background: color-mix(in srgb, var(--af-muted-bg) 55%, transparent);
   color: var(--af-fg);
   border-radius: 6px;
   padding: 4px 10px;
@@ -809,7 +815,7 @@ html, body {
 }
 
 .btn:hover:not(:disabled) {
-  background: var(--orca-accent, #414559);
+  background: var(--af-accent);
   border-color: var(--af-border-strong);
 }
 
@@ -1132,7 +1138,7 @@ html, body {
 }
 
 .sb-tab.active {
-  background: var(--orca-accent, #414559);
+  background: var(--af-accent);
   color: var(--orca-accent-foreground, var(--af-fg));
   font-weight: 600;
 }
@@ -1241,7 +1247,7 @@ html, body {
 /* Link Chips & Details Drawer */
 .link-chip {
   border: 1px solid var(--af-border);
-  background: color-mix(in srgb, var(--orca-muted, #414559) 48%, transparent);
+  background: color-mix(in srgb, var(--af-muted-bg) 48%, transparent);
   color: var(--af-blue);
   border-radius: 5px;
   padding: 1.5px 6.5px;
@@ -1475,7 +1481,7 @@ details.collapsible summary::-webkit-details-marker {
 
 .tier-tab:hover {
   color: var(--af-fg);
-  background: color-mix(in srgb, var(--orca-accent, #414559) 45%, transparent);
+  background: color-mix(in srgb, var(--af-accent) 45%, transparent);
 }
 
 .tier-tab.active {
