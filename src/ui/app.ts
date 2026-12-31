@@ -69,7 +69,7 @@ interface UiState {
   // Asks history
   asksFilter: AskFilterStatus
   asksCache: Record<string, AsksListPayload>
-  loadingAsks: boolean
+  loadingAsks: AskFilterStatus | null
   // Runs explorer & logs
   runsList: RunsListPayload | null
   loadingRuns: boolean
@@ -286,7 +286,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     searching: false,
     asksFilter: 'open',
     asksCache: {},
-    loadingAsks: false,
+    loadingAsks: null,
     runsList: null,
     loadingRuns: false,
     runStateFilter: 'all',
@@ -822,8 +822,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       if (disposed) return
       showToast(res.ok ? 'ok' : 'err', res.message)
       if (res.ok && !STATIC_SCOPES.has(state.scope)) {
+        const cached = state.boardDetail[state.scope]
         void loadBoardDetail(state.scope, {
-          silent: Boolean(state.boardDetail[state.scope]),
+          silent: Boolean(cached && !cached.error),
           force: true
         })
       }
@@ -835,14 +836,15 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         })
       }
       if (res.ok && isViewingNonOpenAsks()) {
+        const cached = state.asksCache[state.asksFilter]
         void loadAsks(state.asksFilter, {
-          silent: Boolean(state.asksCache[state.asksFilter]),
+          silent: Boolean(cached && !cached.error),
           force: true
         })
       }
       if (res.ok && state.surface === 'dashboard' && state.scope === 'runs') {
         void loadRuns({
-          silent: Boolean(state.runsList),
+          silent: Boolean(state.runsList && !state.runsList.error),
           force: true
         })
       }
@@ -866,12 +868,18 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     board: string,
     opts: { silent?: boolean; force?: boolean } = {}
   ): Promise<void> {
+    const silent = Boolean(opts.silent)
     const existing = inFlightBoardLoads.get(board)
-    if (existing && !opts.force) return existing
+    if (existing && !opts.force) {
+      if (!silent) {
+        state.loadingBoard = board
+        render()
+      }
+      return existing
+    }
 
     const seq = (boardLoadSeq.get(board) ?? 0) + 1
     boardLoadSeq.set(board, seq)
-    const silent = Boolean(opts.silent)
     if (!silent) {
       state.loadingBoard = board
       render()
@@ -905,10 +913,12 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         if (inFlightBoardLoads.get(board) === task) {
           inFlightBoardLoads.delete(board)
         }
-        if (!silent && state.loadingBoard === board) {
-          state.loadingBoard = null
+        if (boardLoadSeq.get(board) === seq) {
+          if (state.loadingBoard === board) {
+            state.loadingBoard = null
+          }
+          renderAfterFetch(silent)
         }
-        renderAfterFetch(silent)
       }
     })()
 
@@ -974,12 +984,18 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       return
     }
     const existing = inFlightAsksLoads.get(status)
-    if (existing && !opts.force) return existing
+    if (existing && !opts.force) {
+      if (!silent) {
+        state.loadingAsks = status
+        render()
+      }
+      return existing
+    }
 
     const seq = (asksLoadSeq.get(status) ?? 0) + 1
     asksLoadSeq.set(status, seq)
     if (!silent) {
-      state.loadingAsks = true
+      state.loadingAsks = status
       render()
     }
 
@@ -1010,10 +1026,12 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         if (inFlightAsksLoads.get(status) === task) {
           inFlightAsksLoads.delete(status)
         }
-        if (!silent && inFlightAsksLoads.size === 0) {
-          state.loadingAsks = false
+        if (asksLoadSeq.get(status) === seq) {
+          if (state.loadingAsks === status) {
+            state.loadingAsks = null
+          }
+          renderAfterFetch(silent)
         }
-        renderAfterFetch(silent)
       }
     })()
 
@@ -1022,10 +1040,16 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   }
 
   async function loadRuns(opts: { silent?: boolean; force?: boolean } = {}): Promise<void> {
-    if (inFlightRunsLoad && !opts.force) return inFlightRunsLoad
+    const silent = Boolean(opts.silent)
+    if (inFlightRunsLoad && !opts.force) {
+      if (!silent) {
+        state.loadingRuns = true
+        render()
+      }
+      return inFlightRunsLoad
+    }
 
     const seq = ++runsLoadSeq
-    const silent = Boolean(opts.silent)
     if (!silent) {
       state.loadingRuns = true
       render()
@@ -1106,23 +1130,25 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     const tasks: Promise<void>[] = []
 
     if (!STATIC_SCOPES.has(state.scope)) {
+      const cached = state.boardDetail[state.scope]
       tasks.push(
         loadBoardDetail(state.scope, {
-          silent: opts.silent ?? Boolean(state.boardDetail[state.scope]),
+          silent: opts.silent ?? Boolean(cached && !cached.error),
           force: opts.force
         })
       )
     } else if (state.surface === 'dashboard' && state.scope === 'runs') {
       tasks.push(
         loadRuns({
-          silent: opts.silent ?? Boolean(state.runsList),
+          silent: opts.silent ?? Boolean(state.runsList && !state.runsList.error),
           force: opts.force
         })
       )
     } else if (isViewingNonOpenAsks()) {
+      const cached = state.asksCache[state.asksFilter]
       tasks.push(
         loadAsks(state.asksFilter, {
-          silent: opts.silent ?? Boolean(state.asksCache[state.asksFilter]),
+          silent: opts.silent ?? Boolean(cached && !cached.error),
           force: opts.force
         })
       )
@@ -1205,12 +1231,18 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     runId: string,
     opts: { silent?: boolean; force?: boolean } = {}
   ): Promise<void> {
+    const silent = Boolean(opts.silent)
     const existing = inFlightRunLogs.get(runId)
-    if (existing && !opts.force) return existing
+    if (existing && !opts.force) {
+      if (!silent) {
+        state.loadingRunLogId = runId
+        render()
+      }
+      return existing
+    }
 
     const seq = (runLogsSeq.get(runId) ?? 0) + 1
     runLogsSeq.set(runId, seq)
-    const silent = Boolean(opts.silent)
     if (!silent) {
       state.loadingRunLogId = runId
       render()
@@ -1276,12 +1308,18 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     taskId: string,
     opts: { silent?: boolean; force?: boolean } = {}
   ): Promise<void> {
+    const silent = Boolean(opts.silent)
     const existing = inFlightTaskDetails.get(taskId)
-    if (existing && !opts.force) return existing
+    if (existing && !opts.force) {
+      if (!silent) {
+        state.loadingTaskId = taskId
+        render()
+      }
+      return existing
+    }
 
     const seq = (taskDetailSeq.get(taskId) ?? 0) + 1
     taskDetailSeq.set(taskId, seq)
-    const silent = Boolean(opts.silent)
     if (!silent) {
       state.loadingTaskId = taskId
       render()
@@ -1386,11 +1424,13 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       else if (nextScope === 'all') state.sidebarTab = 'now'
     }
     if (nextScope === 'runs') {
-      void loadRuns({ silent: Boolean(state.runsList) })
+      void loadRuns({ silent: Boolean(state.runsList && !state.runsList.error) })
     } else if (nextScope === 'asks' && state.asksFilter !== 'open') {
-      void loadAsks(state.asksFilter, { silent: Boolean(state.asksCache[state.asksFilter]) })
+      const cached = state.asksCache[state.asksFilter]
+      void loadAsks(state.asksFilter, { silent: Boolean(cached && !cached.error) })
     } else if (!STATIC_SCOPES.has(nextScope)) {
-      void loadBoardDetail(nextScope, { silent: Boolean(state.boardDetail[nextScope]) })
+      const cached = state.boardDetail[nextScope]
+      void loadBoardDetail(nextScope, { silent: Boolean(cached && !cached.error) })
     }
     render()
   }
@@ -2399,7 +2439,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
 
   function renderRunLogDrawer(runId: string): HTMLElement {
     const cached = state.runLogsCache[runId]
-    const isLoading = state.loadingRunLogId === runId && !cached
+    const isLoading = state.loadingRunLogId === runId && (!cached || Boolean(cached.error))
     const run =
       (state.surface === 'dashboard' && state.scope === 'runs'
         ? (state.runsList?.runs ?? []).find((r) => r.id === runId)
@@ -2991,7 +3031,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   function renderBoardZoomView(board: FleetBoard): HTMLElement {
     const snap = state.data!.snapshot
     const detail = state.boardDetail[board.slug]
-    const isLoading = state.loadingBoard === board.slug && !detail
+    const isLoading = state.loadingBoard === board.slug && (!detail || Boolean(detail.error))
     const boardAsks = snap.asks.filter((a) => a.board === board.slug)
     const mergedActive = resolveBoardActiveTasks(
       board,
@@ -3807,11 +3847,11 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       return stack
     }
 
-    if (state.loadingAsks && !state.asksCache[state.asksFilter]) {
+    const cached = state.asksCache[state.asksFilter]
+    if (state.loadingAsks === state.asksFilter && (!cached || Boolean(cached.error))) {
       stack.appendChild(el('div', { className: 'calm-empty' }, 'Loading ask history…'))
       return stack
     }
-    const cached = state.asksCache[state.asksFilter]
     if (cached?.error) {
       stack.appendChild(el('div', { className: 'banner banner-err' }, cached.error))
       return stack
@@ -4545,8 +4585,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
                 onClick: () => {
                   state.sidebarTab = 'asks'
                   if (state.asksFilter !== 'open') {
+                    const cached = state.asksCache[state.asksFilter]
                     void loadAsks(state.asksFilter, {
-                      silent: Boolean(state.asksCache[state.asksFilter])
+                      silent: Boolean(cached && !cached.error)
                     })
                   }
                   render()
@@ -4927,7 +4968,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       autoFollowed = true
     }
     if (autoFollowed) {
-      const hasCached = Boolean(state.boardDetail[state.scope])
+      const cached = state.boardDetail[state.scope]
+      const hasCached = Boolean(cached && !cached.error)
       if (hasCached || inFlightBoardLoads.has(state.scope)) {
         render()
       }
@@ -5028,10 +5070,11 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       const outcome = acceptIncomingSnapshot(initial)
       const silentLoad = outcome === 'deferred' || isDeferringRender()
       if (state.scope === 'runs') {
-        void loadRuns({ silent: Boolean(state.runsList) || silentLoad })
+        void loadRuns({ silent: Boolean(state.runsList && !state.runsList.error) || silentLoad })
       } else if (!STATIC_SCOPES.has(state.scope)) {
+        const cached = state.boardDetail[state.scope]
         void loadBoardDetail(state.scope, {
-          silent: Boolean(state.boardDetail[state.scope]) || silentLoad
+          silent: Boolean(cached && !cached.error) || silentLoad
         })
       }
     } catch (err) {
