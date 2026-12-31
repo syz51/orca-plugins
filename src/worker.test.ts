@@ -97,7 +97,7 @@ function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
         kind: 'worker',
         origin: 'managed',
         runner: 'acp',
-        device: 'yizhemacbook-pro',
+        device: 'dev-workstation',
         state: 'running',
         started_at: '2026-12-26T12:00:00Z',
         conflict_locks: [{ key: 'repo:github.com/syz51/agent-board:path:src/worker.ts' }]
@@ -164,14 +164,14 @@ function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
       }
     ],
     usage: {
-      device: 'yizhemacbook-pro',
+      device: 'dev-workstation',
       read_at: '2026-12-26T12:20:00Z',
       five_hour: { percent: 12.4, resets_at: '2026-12-26T14:20:00Z' },
       seven_day: { percent: 64.2, resets_at: '2026-12-27T00:10:00Z' }
     },
     devices: [
       {
-        name: 'yizhemacbook-pro',
+        name: 'dev-workstation',
         role: 'runner',
         status: 'online',
         preference: 10,
@@ -181,7 +181,7 @@ function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
         total_units: 12
       },
       {
-        name: 'yizhemacbook-pro-approver',
+        name: 'dev-workstation-approver',
         role: 'control',
         status: 'offline',
         preference: 0,
@@ -210,7 +210,7 @@ function makeMockCli(overrides: Partial<Record<string, unknown>> = {}): {
       }
     ],
     task: { task: 'agent-board-1078', host_kind: 'orca', session_id: 'orca_session_id:123' },
-    steer: { wake_id: 'w-1', run_id: 'run-abc123', device: 'yizhemacbook-pro' },
+    steer: { wake_id: 'w-1', run_id: 'run-abc123', device: 'dev-workstation' },
     cancel: { run_id: 'run-abc123', state: 'cancelled' },
     answer: { id: 274, status: 'answered' },
     approved: { id: 274, status: 'answered', answered_via: 'cli' },
@@ -515,7 +515,7 @@ test('openDashboard ignores remote workspaces and reports missing Home folder', 
         project: 'Home',
         path: '/Users/remote/orca/projects/Home',
         branch: null,
-        hostId: 'sunmacbook-air'
+        hostId: 'dev-laptop'
       },
       {
         id: 'ws-other',
@@ -576,7 +576,7 @@ test('present helpers deduplicate live runs from waiting tasks and clean titles/
       task_id: 'agent-board-1086',
       title: 'work agent-board-1086 Reconcile all locally installed interactive hosts',
       kind: 'worker',
-      device: 'sunmacbook-air',
+      device: 'dev-laptop',
       state: 'running',
       started_at: '2026-12-26T13:40:00Z'
     },
@@ -586,7 +586,7 @@ test('present helpers deduplicate live runs from waiting tasks and clean titles/
       task_id: 'agent-desktop-146',
       title: 'work agent-desktop-146 Proposal: Fix OmniVoice cold-start latency',
       kind: 'worker',
-      device: 'sunmacbook-air',
+      device: 'dev-laptop',
       state: 'succeeded',
       started_at: '2026-12-26T13:20:00Z',
       updated_at: '2026-12-26T13:35:00Z'
@@ -876,7 +876,7 @@ test('worker supports global search (merging icebox), ask history, runs, run log
               task_id: 'agent-board-1094',
               title: 'work agent-board-1094',
               kind: 'worker',
-              device: 'yizhemacbook-pro',
+              device: 'dev-workstation',
               state: 'succeeded',
               started_at: '2026-12-26T12:00:00Z',
               updated_at: '2026-12-26T12:05:00Z'
@@ -1251,7 +1251,7 @@ function makeUiSnapshot(overrides: Partial<FleetStatePayload> = {}): FleetStateP
           kind: 'worker',
           origin: 'managed',
           runner: 'acp',
-          device: 'yizhemacbook-pro',
+          device: 'dev-workstation',
           state: 'running',
           startedAt: '2026-12-26T12:00:00Z',
           updatedAt: '2026-12-26T12:01:00Z',
@@ -1501,7 +1501,7 @@ test('dashboard manual refresh reloads snapshot plus active boardDetail, runsLis
             kind: 'worker',
             origin: 'managed',
             runner: 'acp',
-            device: 'yizhemacbook-pro',
+            device: 'dev-workstation',
             state: 'succeeded',
             startedAt: '2026-12-26T12:00:00Z',
             updatedAt: '2026-12-26T12:05:00Z',
@@ -2486,21 +2486,21 @@ test('detectBoardDevice reads top-level device from primary config.toml and fall
       [
         '# top comment',
         'server = "https://board.example.test"',
-        'device = "yizhemacbook-pro" # inline comment',
+        'device = "dev-workstation" # inline comment',
         '[interactive_host]',
         'device = "ignored-nested-device"'
       ].join('\n'),
       'utf8'
     )
-    assert.equal(detectBoardDevice(tmpPrimary), 'yizhemacbook-pro')
+    assert.equal(detectBoardDevice(tmpPrimary), 'dev-workstation')
 
     mkdirSync(join(tmpFallback, '.config', 'board'), { recursive: true })
     writeFileSync(
       join(tmpFallback, '.config', 'board', 'config.toml'),
-      "device = 'sunmacbook-air'\n",
+      "device = 'dev-laptop'\n",
       'utf8'
     )
-    assert.equal(detectBoardDevice(tmpFallback), 'sunmacbook-air')
+    assert.equal(detectBoardDevice(tmpFallback), 'dev-laptop')
 
     // Primary without top-level device falls back to ~/.config/board/config.toml
     mkdirSync(join(tmpNestedOnly, '.local', 'share', 'agent-board'), { recursive: true })
@@ -2607,7 +2607,7 @@ test('findWorkspaceForTask matches paths, branches, and tokens safely without pr
       project: 'orca-plugins',
       path: '/Users/remote/orca/worktrees/orca-plugins/task-orca-plugins-11',
       branch: 'task/orca-plugins-11',
-      hostId: 'ssh:sunmacbook-air'
+      hostId: 'ssh:dev-laptop'
     },
     {
       id: 'ws-110',
@@ -2678,7 +2678,7 @@ test('fleet.surface passes default --device from config.toml, preserves override
   mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
   writeFileSync(
     join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
-    'server = "https://board.example.test"\ndevice = "yizhemacbook-pro"\n',
+    'server = "https://board.example.test"\ndevice = "dev-workstation"\n',
     'utf8'
   )
 
@@ -2709,7 +2709,7 @@ test('fleet.surface passes default --device from config.toml, preserves override
     const { runner, calls } = makeMockCli({
       task: {
         task: 'orca-plugins-11',
-        device: 'yizhemacbook-pro',
+        device: 'dev-workstation',
         host_kind: 'orca',
         session_id: 'orca:sess-11',
         worktree: '/Users/demo/orca/worktrees/orca-plugins/task-orca-plugins-11',
@@ -2780,7 +2780,7 @@ test('fleet.surface passes default --device from config.toml, preserves override
       'surface',
       'orca-plugins-11',
       '--device',
-      'yizhemacbook-pro',
+      'dev-workstation',
       '--json'
     ])
     assert.equal(surfCall.timeoutMs, 85000)
@@ -2799,10 +2799,10 @@ test('fleet.surface passes default --device from config.toml, preserves override
       0
     )
 
-    // 3. Explicit remote device override bypasses local workspace reuse and passes --device sunmacbook-air
+    // 3. Explicit remote device override bypasses local workspace reuse and passes --device dev-laptop
     const remoteRes = (await worker.request('fleet.surface', {
       taskId: 'orca-plugins-11',
-      device: 'sunmacbook-air'
+      device: 'dev-laptop'
     })) as ActionResult
     assert.equal(remoteRes.ok, true)
     const remoteCall = calls
@@ -2813,7 +2813,7 @@ test('fleet.surface passes default --device from config.toml, preserves override
       'surface',
       'orca-plugins-11',
       '--device',
-      'sunmacbook-air',
+      'dev-laptop',
       '--json'
     ])
     // Did not open local ws-surfaced-11 for a remote device request
@@ -2839,7 +2839,7 @@ test('fleet.surface recovers from 409 already-surfaced conflict locally and repo
   mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
   writeFileSync(
     join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
-    'device = "yizhemacbook-pro"\n',
+    'device = "dev-workstation"\n',
     'utf8'
   )
 
@@ -2870,11 +2870,11 @@ test('fleet.surface recovers from 409 already-surfaced conflict locally and repo
       if (args[0] === 'task' && args[1] === 'surface') {
         if (conflictMode === 'local') {
           throw new Error(
-            'version_conflict: orca-plugins-22 is already actively surfaced in interactive session orca:99 (orca) on yizhemacbook-pro\nnext: open the existing session'
+            'version_conflict: orca-plugins-22 is already actively surfaced in interactive session orca:99 (orca) on dev-workstation\nnext: open the existing session'
           )
         }
         throw new Error(
-          'version_conflict: orca-plugins-22 is already actively surfaced in interactive session orca:88 (orca) on sunmacbook-air\nnext: open the existing session'
+          'version_conflict: orca-plugins-22 is already actively surfaced in interactive session orca:88 (orca) on dev-laptop\nnext: open the existing session'
         )
       }
       if (args[0] === 'runs' && args.includes('--task')) {
@@ -2888,7 +2888,7 @@ test('fleet.surface recovers from 409 already-surfaced conflict locally and repo
               kind: 'worker',
               origin: 'interactive',
               runner: 'orca',
-              device: 'yizhemacbook-pro',
+              device: 'dev-workstation',
               state: 'running',
               cwd: '/Users/demo/orca/worktrees/orca-plugins/custom-chat'
             }
@@ -2933,13 +2933,13 @@ test('fleet.surface recovers from 409 already-surfaced conflict locally and repo
     assert.equal(recovered.detail?.workspaceId, 'ws-custom')
     assert.deepEqual(opened, ['ws-custom'])
 
-    // 2. Remote 409 conflict (on sunmacbook-air): does NOT falsely focus local ws-custom; returns clean error
+    // 2. Remote 409 conflict (on dev-laptop): does NOT falsely focus local ws-custom; returns clean error
     conflictMode = 'remote'
     const remoteConflict = (await worker.request('fleet.surface', {
       taskId: 'orca-plugins-22'
     })) as ActionResult
     assert.equal(remoteConflict.ok, false)
-    assert.ok(remoteConflict.message.includes('on sunmacbook-air'))
+    assert.ok(remoteConflict.message.includes('on dev-laptop'))
     assert.deepEqual(opened, ['ws-custom'])
 
     assert.deepEqual(worker.refusals, [])
@@ -3149,7 +3149,7 @@ test('detectBoardUserAuthMode, hasBoardUserToken, resolvePluginAgentId, and trun
     writeFileSync(join(approverHome, 'token'), 'approver-token\n', 'utf8')
     writeFileSync(
       join(approverHome, 'config.toml'),
-      'server = "https://board.example.test"\ndevice = "sunmacbook-air-approver"\n\n[other]\ndevice = "ignored"\n',
+      'server = "https://board.example.test"\ndevice = "dev-laptop-approver"\n\n[other]\ndevice = "ignored"\n',
       'utf8'
     )
     assert.equal(detectBoardUserAuthMode('~/.local/share/agent-board-user', tmp), 'approver')
@@ -3167,7 +3167,7 @@ test('detectBoardUserAuthMode, hasBoardUserToken, resolvePluginAgentId, and trun
     const fullUserHome = join(tmp, 'full-user')
     mkdirSync(fullUserHome, { recursive: true })
     writeFileSync(join(fullUserHome, 'token'), 'user-token\n', 'utf8')
-    writeFileSync(join(fullUserHome, 'config.toml'), 'device = "sunmacbook-air-user"\n', 'utf8')
+    writeFileSync(join(fullUserHome, 'config.toml'), 'device = "dev-laptop-user"\n', 'utf8')
     assert.equal(detectBoardUserAuthMode(fullUserHome, tmp), 'user')
     assert.equal(hasBoardUserToken(fullUserHome, tmp), true)
 
@@ -3178,11 +3178,11 @@ test('detectBoardUserAuthMode, hasBoardUserToken, resolvePluginAgentId, and trun
     mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
     writeFileSync(
       join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
-      'server = "https://board.example.test"\ndevice = "sunmacbook-air"\n\n[section]\ndevice = "wrong"\n',
+      'server = "https://board.example.test"\ndevice = "dev-laptop"\n\n[section]\ndevice = "wrong"\n',
       'utf8'
     )
-    assert.equal(detectBoardDevice(tmp), 'sunmacbook-air')
-    assert.equal(resolvePluginAgentId(tmp), 'script:orca-agent-fleet-sunmacbook-air')
+    assert.equal(detectBoardDevice(tmp), 'dev-laptop')
+    assert.equal(resolvePluginAgentId(tmp), 'script:orca-agent-fleet-dev-laptop')
 
     // Truncation respects Unicode scalar count (<= 500 chars, never splits surrogate pairs)
     assert.equal(truncateApprovalSaid('  short reply  '), 'short reply')
@@ -3200,14 +3200,14 @@ test('worker authenticates fleet.addNote and fleet.answerAsk cleanly with scoped
   mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
   writeFileSync(
     join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
-    'server = "https://board.example.test"\ndevice = "sunmacbook-air"\n',
+    'server = "https://board.example.test"\ndevice = "dev-laptop"\n',
     'utf8'
   )
   mkdirSync(join(tmp, '.local', 'share', 'agent-board-user'), { recursive: true })
   writeFileSync(join(tmp, '.local', 'share', 'agent-board-user', 'token'), 'approver-tok\n', 'utf8')
   writeFileSync(
     join(tmp, '.local', 'share', 'agent-board-user', 'config.toml'),
-    'server = "https://board.example.test"\ndevice = "sunmacbook-air-approver"\n',
+    'server = "https://board.example.test"\ndevice = "dev-laptop-approver"\n',
     'utf8'
   )
 
@@ -3243,7 +3243,7 @@ test('worker authenticates fleet.addNote and fleet.answerAsk cleanly with scoped
     const snap = (await worker.request('fleet.snapshot', { force: true })) as FleetStatePayload
     assert.equal(snap.canAnswerAsks, true)
 
-    // 1. First answerAsk registers script:orca-agent-fleet-sunmacbook-air via regular login, then calls board approved answer
+    // 1. First answerAsk registers script:orca-agent-fleet-dev-laptop via regular login, then calls board approved answer
     const ans1 = (await worker.request('fleet.answerAsk', {
       askId: 274,
       answer: '- Use option B'
@@ -3256,7 +3256,7 @@ test('worker authenticates fleet.addNote and fleet.answerAsk cleanly with scoped
       'leases',
       '--mine',
       '--agent',
-      'script:orca-agent-fleet-sunmacbook-air',
+      'script:orca-agent-fleet-dev-laptop',
       '--register',
       '--json'
     ])
@@ -3271,7 +3271,7 @@ test('worker authenticates fleet.addNote and fleet.answerAsk cleanly with scoped
       'approved',
       'answer',
       '--agent',
-      'script:orca-agent-fleet-sunmacbook-air',
+      'script:orca-agent-fleet-dev-laptop',
       '--said=- Use option B',
       '--json',
       '--',
@@ -3305,7 +3305,7 @@ test('worker authenticates fleet.addNote and fleet.answerAsk cleanly with scoped
     assert.deepEqual(noteCall?.args, [
       'note',
       '--agent',
-      'script:orca-agent-fleet-sunmacbook-air',
+      'script:orca-agent-fleet-dev-laptop',
       '--register',
       '--json',
       '--',
@@ -3335,7 +3335,7 @@ test('worker falls back from board answer to board approved answer on 403 approv
   mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
   writeFileSync(
     join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
-    'device = "yizhemacbook-pro"\n',
+    'device = "dev-workstation"\n',
     'utf8'
   )
   // Custom device name without -approver suffix whose server token is still scoped --approver
@@ -3363,7 +3363,7 @@ test('worker falls back from board answer to board approved answer on 403 approv
       if (cmd === 'approved') {
         approvedAttempts += 1
         if (approvedAttempts === 1) {
-          throw new Error('board: not found: agent script:orca-agent-fleet-yizhemacbook-pro is not registered')
+          throw new Error('board: not found: agent script:orca-agent-fleet-dev-workstation is not registered')
         }
         return { stdout: JSON.stringify({ id: 274, status: 'answered' }), stderr: '' }
       }
@@ -3522,7 +3522,7 @@ test('fleet.steer and fleet.cancel await initPromise, strip inherited agent env 
   mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
   writeFileSync(
     join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
-    'server = "https://board.example.test"\ndevice = "sunmacbook-air"\n',
+    'server = "https://board.example.test"\ndevice = "dev-laptop"\n',
     'utf8'
   )
   const userHome = join(tmp, 'custom-user-home')
@@ -3530,7 +3530,7 @@ test('fleet.steer and fleet.cancel await initPromise, strip inherited agent env 
   writeFileSync(join(userHome, 'token'), 'full-user-token\n', 'utf8')
   writeFileSync(
     join(userHome, 'config.toml'),
-    'server = "https://board.example.test"\ndevice = "sunmacbook-air-user"\n',
+    'server = "https://board.example.test"\ndevice = "dev-laptop-user"\n',
     'utf8'
   )
 
@@ -3568,7 +3568,7 @@ test('fleet.steer and fleet.cancel await initPromise, strip inherited agent env 
               kind: 'worker',
               origin: 'managed',
               runner: 'acp',
-              device: 'sunmacbook-air',
+              device: 'dev-laptop',
               state: 'running'
             },
             {
@@ -3579,7 +3579,7 @@ test('fleet.steer and fleet.cancel await initPromise, strip inherited agent env 
               kind: 'worker',
               origin: 'managed',
               runner: 'acp',
-              device: 'yizhemacbook-pro',
+              device: 'dev-workstation',
               state: 'running'
             }
           ]),
@@ -3590,7 +3590,7 @@ test('fleet.steer and fleet.cancel await initPromise, strip inherited agent env 
         const targetRun = args[args.indexOf('--') + 1]
         if (targetRun === 'run-unlisted-remote' && options.env.BOARD_HOME !== userHome) {
           throw new Error(
-            'board: forbidden: run run-unlisted-remote belongs to device yizhemacbook-pro'
+            'board: forbidden: run run-unlisted-remote belongs to device dev-workstation'
           )
         }
         return { stdout: JSON.stringify({ run_id: targetRun, ok: true }), stderr: '' }
@@ -3778,7 +3778,7 @@ test('fleet.steer and fleet.cancel fall back from approver-only boardUserHome, r
   mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
   writeFileSync(
     join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
-    'device = "sunmacbook-air"\n',
+    'device = "dev-laptop"\n',
     'utf8'
   )
 
@@ -3810,7 +3810,7 @@ test('fleet.steer and fleet.cancel fall back from approver-only boardUserHome, r
               kind: 'worker',
               origin: 'managed',
               runner: 'acp',
-              device: 'yizhemacbook-pro',
+              device: 'dev-workstation',
               state: 'running'
             }
           ]),
@@ -3828,7 +3828,7 @@ test('fleet.steer and fleet.cancel fall back from approver-only boardUserHome, r
           return { stdout: JSON.stringify({ run_id: targetRun, ok: true }), stderr: '' }
         }
         throw new Error(
-          `board: forbidden: run ${targetRun} belongs to device yizhemacbook-pro\nnext: only the user or device yizhemacbook-pro may ${cmd} run ${targetRun}`
+          `board: forbidden: run ${targetRun} belongs to device dev-workstation\nnext: only the user or device dev-workstation may ${cmd} run ${targetRun}`
         )
       }
       if (cmd === 'usage') return { stdout: 'null', stderr: '' }
@@ -3877,7 +3877,7 @@ test('fleet.steer and fleet.cancel fall back from approver-only boardUserHome, r
     assert.equal(cancelAfterDetect.ok, false)
     assert.ok(cancelAfterDetect.message.includes('--approver'))
     assert.ok(cancelAfterDetect.message.includes('--user'))
-    assert.ok(cancelAfterDetect.message.includes('yizhemacbook-pro'))
+    assert.ok(cancelAfterDetect.message.includes('dev-workstation'))
     assert.ok(cancelAfterDetect.message.includes('https://board.example.test/runs/run-pro-1'))
     const cancelCalls1b = calls1.filter((c) => c.args[0] === 'cancel')
     assert.equal(cancelCalls1b.length, 1)
@@ -3895,7 +3895,7 @@ test('fleet.steer and fleet.cancel fall back from approver-only boardUserHome, r
         if (options.env.BOARD_HOME === disguisedApproverHome) {
           throw new Error('board: forbidden: approver tokens may only call approved-change endpoints')
         }
-        throw new Error('board: forbidden: run run-unlisted-2 belongs to device yizhemacbook-pro')
+        throw new Error('board: forbidden: run run-unlisted-2 belongs to device dev-workstation')
       }
       if (cmd === 'usage') return { stdout: 'null', stderr: '' }
       return { stdout: '[]', stderr: '' }
@@ -3912,7 +3912,7 @@ test('fleet.steer and fleet.cancel fall back from approver-only boardUserHome, r
     assert.equal(unlistedApproverErr.ok, false)
     assert.ok(unlistedApproverErr.message.includes('--approver'))
     assert.ok(unlistedApproverErr.message.includes('https://board.example.test/runs/run-unlisted-2'))
-    assert.ok(unlistedApproverErr.message.includes('yizhemacbook-pro'))
+    assert.ok(unlistedApproverErr.message.includes('dev-workstation'))
     const steerCalls2 = calls2.filter((c) => c.args[0] === 'steer')
     assert.equal(steerCalls2.length, 2)
     assert.equal(steerCalls2[0].boardHome, process.env.BOARD_HOME)
@@ -3937,7 +3937,7 @@ test('fleet.steer and fleet.cancel fall back from approver-only boardUserHome, r
     // 3. No --user token AND no boardWebUrl configured: actionable error points to owning device and Board Web UI without broken URL, while non-cross-device errors pass through verbatim
     const noTokenRunner: CliRunner = async (_bin, args) => {
       if (args[0] === 'steer') {
-        throw new Error('board: forbidden: run run-pro-9 belongs to device yizhemacbook-pro')
+        throw new Error('board: forbidden: run run-pro-9 belongs to device dev-workstation')
       }
       if (args[0] === 'cancel') {
         throw new Error('board: conflict: run run-local-done is already finished')
@@ -3967,7 +3967,7 @@ test('fleet.steer and fleet.cancel fall back from approver-only boardUserHome, r
     })) as ActionResult
     assert.equal(noWebErr.ok, false)
     assert.ok(noWebErr.message.includes('--user'))
-    assert.ok(noWebErr.message.includes('yizhemacbook-pro'))
+    assert.ok(noWebErr.message.includes('dev-workstation'))
     assert.ok(noWebErr.message.includes('Board Web UI'))
     assert.ok(!noWebErr.message.includes('undefined'))
 
@@ -4103,7 +4103,7 @@ test('sidebar boot leaves requestedScope for dashboard and dashboard-targeted fl
       ...makeUiSnapshot().snapshot,
       devices: [
         {
-          name: 'yizhemacbook-pro',
+          name: 'dev-workstation',
           role: 'runner',
           status: 'online',
           preference: 10,
@@ -4674,7 +4674,7 @@ test('BoardClient uses keep-alive HTTP transport with socket reuse, quota bucket
             kind: 'worker',
             origin: 'managed',
             runner: 'acp',
-            device: 'yizhemacbook-pro',
+            device: 'dev-workstation',
             state: 'running',
             started_at: '2026-12-28T00:00:00Z'
           }
@@ -4712,7 +4712,7 @@ test('BoardClient uses keep-alive HTTP transport with socket reuse, quota bucket
           {
             provider: 'antigravity',
             account: 'default',
-            device: 'yizhemacbook-pro',
+            device: 'dev-workstation',
             read_at: '2026-12-28T00:05:00Z',
             five_hour: { percent: 18, resets_at: '2026-12-28T04:00:00Z' },
             seven_day: { percent: 44, resets_at: '2026-12-30T00:00:00Z' }
@@ -4721,7 +4721,7 @@ test('BoardClient uses keep-alive HTTP transport with socket reuse, quota bucket
       } else if (url === '/v1/devices') {
         finish(200, [
           {
-            name: 'yizhemacbook-pro',
+            name: 'dev-workstation',
             role: 'runner',
             status: 'online',
             preference: 10,
@@ -4840,7 +4840,7 @@ test('parseSecrets keeps metadata only, rejects unsafe URLs and non-pending prom
   const secrets = parseSecrets([
     {
       request_id: 'sec-old',
-      device: 'sunmacbook-air',
+      device: 'dev-laptop',
       agent: 'antigravity:a111',
       label: 'SSH password for root@198.51.100.10',
       reason: 'Verify Tailscale VPS',
@@ -4859,7 +4859,7 @@ test('parseSecrets keeps metadata only, rejects unsafe URLs and non-pending prom
     },
     {
       request_id: 'sec-new',
-      device: 'yizhemacbook-pro',
+      device: 'dev-workstation',
       label: 'API token',
       reason: 'Deploy check',
       status: 'pending',
@@ -4870,7 +4870,7 @@ test('parseSecrets keeps metadata only, rejects unsafe URLs and non-pending prom
     },
     {
       request_id: 'sec-saved',
-      device: 'sunmacbook-air',
+      device: 'dev-laptop',
       label: 'Already saved',
       reason: 'Done',
       status: 'saved',
@@ -4958,7 +4958,7 @@ test('worker polls board secrets --json with boardUserHome and isolateAgentEnv, 
     let currentSecrets: unknown = [
       {
         request_id: 'sec-remote-1',
-        device: 'sunmacbook-air',
+        device: 'dev-laptop',
         agent: 'antigravity:b435',
         label: 'SSH password for root@198.51.100.10',
         reason: 'Verify remote VPS connectivity',
@@ -5028,7 +5028,7 @@ test('worker polls board secrets --json with boardUserHome and isolateAgentEnv, 
     assert.equal(call.env.ANTIGRAVITY_CONVERSATION_ID, undefined)
 
     assert.equal(notifications.length, 1)
-    assert.ok(notifications[0].title.includes('sunmacbook-air'))
+    assert.ok(notifications[0].title.includes('dev-laptop'))
     assert.ok((notifications[0].body ?? '').includes('SSH password for root@198.51.100.10'))
 
     const fleetBar1 = statusUpdates.filter((u) => u.id === 'fleet').at(-1)
@@ -5050,7 +5050,7 @@ test('worker polls board secrets --json with boardUserHome and isolateAgentEnv, 
     currentSecrets = [
       {
         request_id: 'sec-remote-1',
-        device: 'sunmacbook-air',
+        device: 'dev-laptop',
         label: 'SSH password for root@198.51.100.10',
         reason: 'Verify remote VPS connectivity',
         status: 'pending',
@@ -5067,7 +5067,7 @@ test('worker polls board secrets --json with boardUserHome and isolateAgentEnv, 
       ...(currentSecrets as unknown[]),
       {
         request_id: 'sec-remote-2',
-        device: 'yizhemacbook-pro',
+        device: 'dev-workstation',
         label: 'Sudo password',
         reason: 'Install brew cask',
         status: 'pending',
@@ -5079,7 +5079,7 @@ test('worker polls board secrets --json with boardUserHome and isolateAgentEnv, 
     const s4 = (await worker.request('fleet.refresh', {})) as FleetStatePayload
     assert.equal(s4.snapshot.secrets.length, 2)
     assert.equal(notifications.length, 2)
-    assert.ok(notifications[1].title.includes('yizhemacbook-pro'))
+    assert.ok(notifications[1].title.includes('dev-workstation'))
     assert.ok((notifications[1].body ?? '').includes('Sudo password'))
 
     const fleetBar2 = statusUpdates.filter((u) => u.id === 'fleet').at(-1)
@@ -5257,7 +5257,7 @@ test('worker gracefully falls back to empty secrets when board secrets subcomman
 test('sidebar and Needs You dashboard render prominent Secret Requested card with one-click Open Secure Form button', async () => {
   const secretPrompt = {
     requestId: 'sec-ui-1',
-    device: 'sunmacbook-air',
+    device: 'dev-laptop',
     agent: 'antigravity:b435',
     label: 'SSH password for root@198.51.100.10',
     reason: 'Verify remote VPS connectivity',
@@ -5388,7 +5388,7 @@ test('fleet.surface awaits initPromise, isolates agent env on local calls, and r
   mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
   writeFileSync(
     join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
-    'server = "https://board.example.test"\ndevice = "sunmacbook-air"\n',
+    'server = "https://board.example.test"\ndevice = "dev-laptop"\n',
     'utf8'
   )
   const userHome = join(tmp, 'custom-user-home')
@@ -5396,7 +5396,7 @@ test('fleet.surface awaits initPromise, isolates agent env on local calls, and r
   writeFileSync(join(userHome, 'token'), 'full-user-token\n', 'utf8')
   writeFileSync(
     join(userHome, 'config.toml'),
-    'server = "https://board.example.test"\ndevice = "sunmacbook-air-user"\n',
+    'server = "https://board.example.test"\ndevice = "dev-laptop-user"\n',
     'utf8'
   )
 
@@ -5452,18 +5452,18 @@ test('fleet.surface awaits initPromise, isolates agent env on local calls, and r
               kind: 'worker',
               origin: 'managed',
               runner: 'acp',
-              device: 'yizhemacbook-pro',
+              device: 'dev-workstation',
               state: 'running'
             },
             {
               id: 'run-remote-waiting',
               board: 'orca-plugins',
               task_id: 'orca-plugins-waiting',
-              title: 'Waiting run on Sai',
+              title: 'Waiting run on Server',
               kind: 'worker',
               origin: 'managed',
               runner: 'acp',
-              device: 'sai',
+              device: 'dev-server',
               state: 'waiting_external'
             },
             {
@@ -5474,7 +5474,7 @@ test('fleet.surface awaits initPromise, isolates agent env on local calls, and r
               kind: 'worker',
               origin: 'managed',
               runner: 'acp',
-              device: 'yizhemacbook-pro',
+              device: 'dev-workstation',
               state: 'succeeded'
             }
           ]),
@@ -5484,16 +5484,16 @@ test('fleet.surface awaits initPromise, isolates agent env on local calls, and r
       if (cmd === 'task' && args[1] === 'surface') {
         const taskId = args[2]
         const devIdx = args.indexOf('--device')
-        const reqDevice = devIdx !== -1 ? args[devIdx + 1] : 'sunmacbook-air'
+        const reqDevice = devIdx !== -1 ? args[devIdx + 1] : 'dev-laptop'
         if (taskId === 'orca-plugins-doing-remote' && options.env.BOARD_HOME !== userHome) {
           throw new Error(
-            "board: forbidden: cannot take over doing task orca-plugins-doing-remote owned by antigravity:99 on device yizhemacbook-pro with device sunmacbook-air's token"
+            "board: forbidden: cannot take over doing task orca-plugins-doing-remote owned by antigravity:99 on device dev-workstation with device dev-laptop's token"
           )
         }
         if (taskId === 'orca-plugins-user-only' && options.env.BOARD_HOME !== userHome) {
           throw new Error('board: forbidden: only the user may do this')
         }
-        if (reqDevice === 'sunmacbook-air' && !workspaces.some((w) => w.id === `ws-${taskId}`)) {
+        if (reqDevice === 'dev-laptop' && !workspaces.some((w) => w.id === `ws-${taskId}`)) {
           workspaces.push({
             id: `ws-${taskId}`,
             kind: 'worktree',
@@ -5641,10 +5641,10 @@ test('fleet.surface awaits initPromise, isolates agent env on local calls, and r
     const openedBeforeRemote = opened.length
     const remoteExplicitRes = (await worker.request('fleet.surface', {
       taskId: 'orca-plugins-local',
-      device: 'yizhemacbook-pro'
+      device: 'dev-workstation'
     })) as ActionResult
     assert.equal(remoteExplicitRes.ok, true)
-    assert.ok(remoteExplicitRes.message.includes('on yizhemacbook-pro'))
+    assert.ok(remoteExplicitRes.message.includes('on dev-workstation'))
     assert.equal(opened.length, openedBeforeRemote)
     const remoteExplicitCalls = calls.filter((c) => c.args[0] === 'task')
     assert.equal(remoteExplicitCalls.length, 1)
@@ -5657,7 +5657,7 @@ test('fleet.surface awaits initPromise, isolates agent env on local calls, and r
       'surface',
       'orca-plugins-local',
       '--device',
-      'yizhemacbook-pro',
+      'dev-workstation',
       '--json'
     ])
 
@@ -5679,7 +5679,7 @@ test('fleet.surface awaits initPromise, isolates agent env on local calls, and r
       'surface',
       'orca-plugins-remote-run',
       '--device',
-      'sunmacbook-air',
+      'dev-laptop',
       '--json'
     ])
 
@@ -5737,7 +5737,7 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
   mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
   writeFileSync(
     join(tmp, '.local', 'share', 'agent-board', 'config.toml'),
-    'device = "sunmacbook-air"\n',
+    'device = "dev-laptop"\n',
     'utf8'
   )
 
@@ -5768,7 +5768,7 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
               kind: 'worker',
               origin: 'managed',
               runner: 'acp',
-              device: 'yizhemacbook-pro',
+              device: 'dev-workstation',
               state: 'running'
             }
           ]),
@@ -5786,14 +5786,14 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
           return {
             stdout: JSON.stringify({
               task: taskId,
-              device: 'sunmacbook-air',
+              device: 'dev-laptop',
               host_kind: 'orca'
             }),
             stderr: ''
           }
         }
         throw new Error(
-          `board: forbidden: cannot surface ${taskId} with device sunmacbook-air's token while active managed run run-pro-21 belongs to device yizhemacbook-pro`
+          `board: forbidden: cannot surface ${taskId} with device dev-laptop's token while active managed run run-pro-21 belongs to device dev-workstation`
         )
       }
       if (cmd === 'usage') return { stdout: 'null', stderr: '' }
@@ -5840,7 +5840,7 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
     assert.ok(afterCacheErr.message.includes('--approver'))
     assert.ok(afterCacheErr.message.includes('--user'))
     assert.ok(afterCacheErr.message.includes('boardUserHome'))
-    assert.ok(afterCacheErr.message.includes('yizhemacbook-pro'))
+    assert.ok(afterCacheErr.message.includes('dev-workstation'))
     assert.ok(afterCacheErr.message.includes('https://board.example.test/tasks/orca-plugins-21'))
     const surfCalls1b = calls1.filter((c) => c.args[0] === 'task')
     assert.equal(surfCalls1b.length, 1)
@@ -5857,7 +5857,7 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
           throw new Error('board: forbidden: approver tokens may only call approved-change endpoints')
         }
         throw new Error(
-          "board: forbidden: cannot take over doing task orca-plugins-99 owned by antigravity:42 on device yizhemacbook-pro with device sunmacbook-air's token"
+          "board: forbidden: cannot take over doing task orca-plugins-99 owned by antigravity:42 on device dev-workstation with device dev-laptop's token"
         )
       }
       if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
@@ -5875,7 +5875,7 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
     assert.ok(reactiveApproverErr.message.includes('--approver'))
     assert.ok(reactiveApproverErr.message.includes('--user'))
     assert.ok(reactiveApproverErr.message.includes('boardUserHome'))
-    assert.ok(reactiveApproverErr.message.includes('yizhemacbook-pro'))
+    assert.ok(reactiveApproverErr.message.includes('dev-workstation'))
     assert.ok(reactiveApproverErr.message.includes('https://board.example.test/tasks/orca-plugins-99'))
     const surfCalls2 = calls2.filter((c) => c.args[0] === 'task')
     assert.equal(surfCalls2.length, 2)
@@ -5919,7 +5919,7 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
           return {
             stdout: JSON.stringify({
               task: args[2],
-              device: 'yizhemacbook-pro',
+              device: 'dev-workstation',
               host_kind: 'orca'
             }),
             stderr: ''
@@ -5977,7 +5977,7 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
     )
 
     const inFlightPromise = handlers3.get('fleet.surface')!(
-      { taskId: 'orca-plugins-gen', device: 'yizhemacbook-pro' },
+      { taskId: 'orca-plugins-gen', device: 'dev-workstation' },
       {}
     ) as Promise<ActionResult>
     await firstApproverStartedPromise
@@ -5990,7 +5990,7 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
     // Next call must NOT treat disguisedApproverHome as cached approver because authGeneration incremented
     calls3.length = 0
     const nextGenResult = (await handlers3.get('fleet.surface')!(
-      { taskId: 'orca-plugins-gen', device: 'yizhemacbook-pro' },
+      { taskId: 'orca-plugins-gen', device: 'dev-workstation' },
       {}
     )) as ActionResult
     assert.equal(nextGenResult.ok, true)
@@ -6007,7 +6007,7 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
         }
         if (taskId === 'orca-plugins-active') {
           throw new Error(
-            "board: forbidden: cannot surface orca-plugins-active with device sunmacbook-air's token while active managed run run-x belongs to device yizhemacbook-pro"
+            "board: forbidden: cannot surface orca-plugins-active with device dev-laptop's token while active managed run run-x belongs to device dev-workstation"
           )
         }
         throw new Error('board: forbidden: only the user may do this')
@@ -6041,12 +6041,12 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
     )
     const explicitMissingErr = (await workerWithWeb.request('fleet.surface', {
       taskId: 'orca-plugins-missing',
-      device: 'yizhemacbook-pro'
+      device: 'dev-workstation'
     })) as ActionResult
     assert.equal(explicitMissingErr.ok, false)
     assert.ok(explicitMissingErr.message.includes('--user'))
     assert.ok(explicitMissingErr.message.includes('boardUserHome'))
-    assert.ok(explicitMissingErr.message.includes('yizhemacbook-pro'))
+    assert.ok(explicitMissingErr.message.includes('dev-workstation'))
     assert.ok(
       explicitMissingErr.message.includes('https://board.example.test/tasks/orca-plugins-missing')
     )
@@ -6057,7 +6057,7 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
     assert.equal(activeMissingErr.ok, false)
     assert.ok(activeMissingErr.message.includes('--user'))
     assert.ok(activeMissingErr.message.includes('boardUserHome'))
-    assert.ok(activeMissingErr.message.includes('yizhemacbook-pro'))
+    assert.ok(activeMissingErr.message.includes('dev-workstation'))
     assert.ok(
       activeMissingErr.message.includes('https://board.example.test/tasks/orca-plugins-active')
     )
@@ -6088,12 +6088,12 @@ test('fleet.surface handles disguised --approver boardUserHome, respects authGen
     )
     const noWebErr = (await workerNoWeb.request('fleet.surface', {
       taskId: 'orca-plugins-missing',
-      device: 'yizhemacbook-pro'
+      device: 'dev-workstation'
     })) as ActionResult
     assert.equal(noWebErr.ok, false)
     assert.ok(noWebErr.message.includes('--user'))
     assert.ok(noWebErr.message.includes('boardUserHome'))
-    assert.ok(noWebErr.message.includes('yizhemacbook-pro'))
+    assert.ok(noWebErr.message.includes('dev-workstation'))
     assert.ok(noWebErr.message.includes('Board Web UI'))
     assert.ok(!noWebErr.message.includes('undefined'))
 
@@ -6214,7 +6214,7 @@ test('BoardClient routes fetchBoardDetail, searchTasks, fetchAsks, fetchRuns, fe
       kind: 'worker',
       origin: 'managed',
       runner: 'acp',
-      device: 'sunmacbook-air',
+      device: 'dev-laptop',
       state: 'running',
       started_at: '2026-12-28T11:00:00Z'
     }
@@ -7382,7 +7382,7 @@ test('aborting fleet.snapshot or fleet.refresh caller signal does not abort shar
           kind: 'worker',
           origin: 'managed',
           runner: 'acp',
-          device: 'yizhemacbook-pro',
+          device: 'dev-workstation',
           state: 'running',
           started_at: '2026-12-29T00:00:00Z'
         }))
@@ -10479,7 +10479,7 @@ test('dashboard boot document and requestedScope reads do not clobber live fleet
         kind: 'worker',
         origin: 'managed',
         runner: 'acp',
-        device: 'sunmacbook-air',
+        device: 'dev-laptop',
         state: 'running',
         startedAt: '2026-12-30T01:00:00Z',
         updatedAt: '2026-12-30T01:01:00Z',
@@ -11517,7 +11517,7 @@ test('fetchSnapshot (HTTP and CLI) retains long-running active runs beyond limit
     kind: 'verdict',
     origin: 'managed',
     runner: 'acp',
-    device: 'sunmacbook-air',
+    device: 'dev-laptop',
     state: 'succeeded',
     started_at: `2026-12-30T15:${String(59 - i).padStart(2, '0')}:00Z`,
     updated_at: `2026-12-30T15:${String(59 - i).padStart(2, '0')}:30Z`
@@ -11531,7 +11531,7 @@ test('fetchSnapshot (HTTP and CLI) retains long-running active runs beyond limit
     kind: 'worker',
     origin: 'managed',
     runner: 'acp',
-    device: 'yizhemacbook-pro',
+    device: 'dev-workstation',
     state: 'starting',
     started_at: '2026-12-30T15:58:00Z',
     updated_at: '2026-12-30T15:58:05Z'
@@ -12709,7 +12709,7 @@ test('manual Refresh (refreshCurrentView) force-refreshes active board detail, r
     kind: 'worker',
     origin: 'managed',
     runner: 'acp',
-    device: 'yizhemacbook-pro',
+    device: 'dev-workstation',
     state: 'succeeded',
     startedAt: '2026-12-30T12:00:00Z',
     updatedAt: '2026-12-30T12:05:00Z',
