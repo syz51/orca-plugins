@@ -14935,3 +14935,242 @@ test('Asks history shows loading state when recovering from a cached error via m
     dash.cleanup()
   }
 })
+
+test('clicking a run row inside Task Detail Drawer opens Run Logs without re-fetching taskDetail while Runs & Logs and All Fleet preserve row routing', async () => {
+  const taskDetailCalls: string[] = []
+  const runLogCalls: string[] = []
+  const taskRunsCalls: Array<Record<string, unknown>> = []
+
+  const taskRun = {
+    id: 'run-task-finished-1',
+    board: 'agent-board',
+    taskId: 'agent-board-52',
+    title: 'work agent-board-52 Finished task run',
+    kind: 'worker',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'dev-workstation',
+    state: 'succeeded',
+    startedAt: '2026-12-30T10:00:00Z',
+    updatedAt: '2026-12-30T10:05:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  }
+
+  const tasklessRun = {
+    id: 'run-taskless-1',
+    board: 'agent-board',
+    taskId: null,
+    title: 'goal review agent-board Maintenance',
+    kind: 'review',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'dev-workstation',
+    state: 'succeeded',
+    startedAt: '2026-12-30T10:06:00Z',
+    updatedAt: '2026-12-30T10:08:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  }
+
+  const snap = makeUiSnapshot({
+    snapshot: {
+      ...makeUiSnapshot().snapshot,
+      runs: [taskRun, tasklessRun]
+    }
+  })
+
+  const makeHandler =
+    () =>
+    (method: string, input: Record<string, unknown>) => {
+      if (method === 'fleet.snapshot') return snap
+      if (method === 'fleet.taskDetail') {
+        const taskId = String(input.taskId)
+        taskDetailCalls.push(taskId)
+        return makeUiTaskDetail(taskId, `Detail for ${taskId}`)
+      }
+      if (method === 'fleet.runs') {
+        taskRunsCalls.push(input)
+        if (input.taskId === 'agent-board-52') {
+          return { runs: [taskRun], error: null } satisfies RunsListPayload
+        }
+        return { runs: [taskRun, tasklessRun], error: null } satisfies RunsListPayload
+      }
+      if (method === 'fleet.runLogs') {
+        const runId = String(input.runId)
+        runLogCalls.push(runId)
+        return {
+          runId,
+          events: [
+            {
+              seq: 1,
+              runId,
+              kind: 'phase',
+              at: '2026-12-30T10:01:00Z',
+              summary: `Event for ${runId}`,
+              meta: {}
+            }
+          ],
+          error: null
+        } satisfies RunLogsPayload
+      }
+      return {}
+    }
+
+  const dash = mountUiHarness('dashboard', makeHandler())
+
+  try {
+    await flushMicrotasks()
+
+    const findCompactRunRow = (root: ReturnType<typeof dash.doc.root.querySelector>, needle: string) =>
+      root!
+        .findAll((el) => el.tagName === 'DIV' && el.className.includes('compact-row'))
+        .find((el) => el.textContent.includes(needle))
+
+    const closeDrawer = async (): Promise<void> => {
+      const closeBtn = dash.doc.root
+        .querySelector('.detail-overlay')!
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === '✕')
+      assert.ok(closeBtn, 'expected ✕ close button in drawer')
+      closeBtn.click()
+      await flushMicrotasks()
+    }
+
+    // 1. All Fleet (Recently Finished): clicking a run row with taskId opens Task Detail Drawer
+    const allFleetTaskRow = findCompactRunRow(dash.doc.root, 'Finished task run')
+    assert.ok(allFleetTaskRow, 'expected task run row in All Fleet Recently Finished')
+    allFleetTaskRow.click()
+    await flushMicrotasks()
+
+    assert.deepEqual(taskDetailCalls, ['agent-board-52'])
+    assert.deepEqual(runLogCalls, [])
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Detail for agent-board-52'),
+      'clicking a run with taskId in All Fleet must open Task Detail Drawer'
+    )
+
+    // 2. Inside Task Detail Drawer's Runs section: clicking the run row opens Run Log Drawer
+    //    directly without triggering a redundant fleet.taskDetail or task fleet.runs request
+    const taskRunsCallsBeforeRowClick = taskRunsCalls.length
+    const drawerRunRow = findCompactRunRow(
+      dash.doc.root.querySelector('.detail-overlay'),
+      'Finished task run'
+    )
+    assert.ok(drawerRunRow, 'expected run row inside Task Detail Drawer Runs section')
+    drawerRunRow.click()
+    await flushMicrotasks()
+
+    assert.deepEqual(
+      taskDetailCalls,
+      ['agent-board-52'],
+      'clicking a run row inside Task Detail Drawer must not trigger a redundant fleet.taskDetail request'
+    )
+    assert.equal(
+      taskRunsCalls.length,
+      taskRunsCallsBeforeRowClick,
+      'clicking a run row inside Task Detail Drawer must not trigger a redundant fleet.runs request'
+    )
+    assert.deepEqual(runLogCalls, ['run-task-finished-1'])
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Event for run-task-finished-1'),
+      'clicking a run row inside Task Detail Drawer must open Run Log Drawer'
+    )
+
+    // Closing Run Log Drawer returns to the open Task Detail Drawer; closing that clears overlay
+    await closeDrawer()
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Detail for agent-board-52'),
+      'closing Run Log Drawer must return to Task Detail Drawer'
+    )
+    await closeDrawer()
+    assert.equal(dash.doc.root.querySelector('.detail-overlay'), null)
+
+    // 3. All Fleet (Recently Finished): clicking a taskless run row opens Run Log Drawer
+    const allFleetTasklessRow = findCompactRunRow(dash.doc.root, 'Maintenance')
+    assert.ok(allFleetTasklessRow, 'expected taskless run row in All Fleet Recently Finished')
+    allFleetTasklessRow.click()
+    await flushMicrotasks()
+
+    assert.deepEqual(taskDetailCalls, ['agent-board-52'])
+    assert.deepEqual(runLogCalls, ['run-task-finished-1', 'run-taskless-1'])
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Event for run-taskless-1'),
+      'clicking a taskless run row in All Fleet must open Run Log Drawer'
+    )
+    await closeDrawer()
+
+    // 4. Runs & Logs scope: run row with taskId opens Task Detail; taskless run row opens Run Logs
+    const runsNav = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+      .find((el) => el.textContent.includes('Runs & Logs'))
+    assert.ok(runsNav, 'expected Runs & Logs nav item')
+    runsNav.click()
+    await flushMicrotasks()
+
+    const runsViewTaskRow = findCompactRunRow(dash.doc.root, 'Finished task run')
+    assert.ok(runsViewTaskRow, 'expected task run row in Runs & Logs')
+    runsViewTaskRow.click()
+    await flushMicrotasks()
+
+    assert.deepEqual(taskDetailCalls, ['agent-board-52', 'agent-board-52'])
+    assert.deepEqual(runLogCalls, ['run-task-finished-1', 'run-taskless-1'])
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Detail for agent-board-52'),
+      'clicking a run with taskId in Runs & Logs must open Task Detail Drawer'
+    )
+    await closeDrawer()
+
+    const runsViewTasklessRow = findCompactRunRow(dash.doc.root, 'Maintenance')
+    assert.ok(runsViewTasklessRow, 'expected taskless run row in Runs & Logs')
+    runsViewTasklessRow.click()
+    await flushMicrotasks()
+
+    assert.deepEqual(taskDetailCalls, ['agent-board-52', 'agent-board-52'])
+    assert.deepEqual(runLogCalls, ['run-task-finished-1', 'run-taskless-1', 'run-taskless-1'])
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Event for run-taskless-1'),
+      'clicking a taskless run row in Runs & Logs must open Run Log Drawer'
+    )
+  } finally {
+    dash.cleanup()
+  }
+
+  // 5. Sidebar Task Detail Drawer: clicking a run row also opens Run Log Drawer without re-fetching taskDetail
+  taskDetailCalls.length = 0
+  runLogCalls.length = 0
+  const sb = mountUiHarness('sidebar', makeHandler())
+  try {
+    await flushMicrotasks()
+
+    const sbTaskRow = sb.doc.root
+      .findAll((el) => el.tagName === 'DIV' && el.className.includes('compact-row'))
+      .find((el) => el.textContent.includes('Finished task run'))
+    assert.ok(sbTaskRow, 'expected task run row in Sidebar Recently Finished')
+    sbTaskRow.click()
+    await flushMicrotasks()
+
+    assert.deepEqual(taskDetailCalls, ['agent-board-52'])
+    assert.deepEqual(runLogCalls, [])
+    assert.ok(sb.doc.root.textContent.includes('Detail for agent-board-52'))
+
+    const sbDrawerRunRow = sb.doc.root
+      .findAll((el) => el.tagName === 'DIV' && el.className.includes('compact-row'))
+      .find((el) => el.textContent.includes('Finished task run'))
+    assert.ok(sbDrawerRunRow, 'expected run row inside Sidebar Task Detail Drawer')
+    sbDrawerRunRow.click()
+    await flushMicrotasks()
+
+    assert.deepEqual(
+      taskDetailCalls,
+      ['agent-board-52'],
+      'clicking a run row inside Sidebar Task Detail Drawer must not re-fetch fleet.taskDetail'
+    )
+    assert.deepEqual(runLogCalls, ['run-task-finished-1'])
+    assert.ok(sb.doc.root.textContent.includes('Event for run-task-finished-1'))
+  } finally {
+    sb.cleanup()
+  }
+})

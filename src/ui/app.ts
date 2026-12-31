@@ -1903,7 +1903,12 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     )
   }
 
-  function renderRecentRunsList(runs: FleetRun[], showBoard = false): HTMLElement {
+  function renderRecentRunsList(
+    runs: FleetRun[],
+    opts: { showBoard?: boolean; openLogsOnClick?: boolean } = {}
+  ): HTMLElement {
+    const showBoard = Boolean(opts.showBoard)
+    const openLogsOnClick = Boolean(opts.openLogsOnClick)
     return el(
       'div',
       { className: 'compact-list' },
@@ -1971,7 +1976,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
           {
             className: 'compact-row',
             style: 'cursor:pointer;',
-            onClick: () => (run.taskId ? openTaskDetail(run.taskId) : openRunLogs(run.id))
+            onClick: () => (!openLogsOnClick && run.taskId ? openTaskDetail(run.taskId) : openRunLogs(run.id))
           },
           innerMain,
           innerRight
@@ -2893,7 +2898,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
             el('span', { className: 'mono' }, String(taskRuns.length))
           )
         )
-        body.appendChild(renderRecentRunsList(taskRuns.slice(0, 8)))
+        body.appendChild(renderRecentRunsList(taskRuns.slice(0, 8), { openLogsOnClick: true }))
       }
 
       if (d.evidence.length > 0) {
@@ -3788,7 +3793,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     if (filtered.length === 0) {
       stack.appendChild(el('div', { className: 'calm-empty' }, 'No runs match filter.'))
     } else {
-      stack.appendChild(renderRecentRunsList(filtered, true))
+      stack.appendChild(renderRecentRunsList(filtered, { showBoard: true }))
     }
     return stack
   }
