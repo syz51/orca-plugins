@@ -83,9 +83,10 @@ jobs:
           bin: ${{ steps.orca.outputs.bin }}
         run: |
           set -euo pipefail
-          if [ -f "$cache/$archive" ]; then
+          if [ -f "$cache/$archive" ] && (cd "$cache" && printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check --status); then
             echo "Orca archive: cache hit"
           else
+            rm -f "$cache/$archive"
             echo "Orca archive: cache miss, downloading"
             mkdir -p "$cache"
             curl --fail --silent --show-error --location \
