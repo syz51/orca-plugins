@@ -242,7 +242,16 @@ html, body {
 }
 
 .nav-item.paused {
-  opacity: 0.62;
+  opacity: 0.68;
+}
+
+.nav-item.closed {
+  opacity: 0.56;
+}
+
+.nav-item.active.paused,
+.nav-item.active.closed {
+  opacity: 1;
 }
 
 .draggable-board {
@@ -1146,7 +1155,11 @@ html, body {
 }
 
 .board-row.paused {
-  opacity: 0.64;
+  opacity: 0.68;
+}
+
+.board-row.closed {
+  opacity: 0.58;
 }
 
 .board-row-left {

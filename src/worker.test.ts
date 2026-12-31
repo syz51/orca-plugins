@@ -5,9 +5,11 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import {
+  ACTIVE_RUNS_LIMIT,
   BoardClient,
   BoardHttpError,
   DEFAULT_CLI_TIMEOUT_MS,
+  DEFAULT_RUN_LOGS_LIMIT,
   SNAPSHOT_CLI_CONCURRENCY,
   SNAPSHOT_HTTP_CONCURRENCY,
   STATUS_BAR_OFFLINE_FAILURES,
@@ -23,6 +25,7 @@ import {
   hasBoardUserToken,
   isSurfaceConflictError,
   matchBoardForWorkspace,
+  mergeRuns,
   parseAsks,
   parseBoards,
   parseDevices,
@@ -59,6 +62,7 @@ import {
   partitionBoardTiers,
   partitionFleetWork,
   reorderBoardGroup,
+  resolveBoardActiveTasks,
   taskTierBadge
 } from './ui/present'
 import { bootFleetApp } from './ui/app'
@@ -4592,7 +4596,7 @@ test('BoardClient raises default runJson timeoutMs to >=30s and bounds CLI fetch
     assert.equal(snap.leases.length, 1)
     assert.equal(snap.devices.length, 1)
     assert.ok(snap.usage?.sevenDay)
-    assert.equal(startedCmds.length, 7)
+    assert.equal(startedCmds.length, 8)
     assert.ok(DEFAULT_CLI_TIMEOUT_MS >= 30000)
     assert.ok(seenTimeouts.every((ms) => ms >= 30000))
     assert.ok(
@@ -4660,7 +4664,7 @@ test('BoardClient uses keep-alive HTTP transport with socket reuse, quota bucket
       }
 
       const url = req.url ?? ''
-      if (url === '/v1/runs?limit=40') {
+      if (url === '/v1/runs?limit=40' || url === '/v1/runs?active=true&limit=100') {
         finish(200, [
           {
             id: 'run-http-1',
@@ -4757,22 +4761,23 @@ test('BoardClient uses keep-alive HTTP transport with socket reuse, quota bucket
     assert.equal(detectBoardQuotaProvider('[thread_model]\nprovider = "codex"\n'), 'openai')
     assert.equal(detectBoardQuotaProvider('[acp_runner]\nmodel = "claude-sonnet"\n'), 'anthropic')
 
-    // Run two full snapshots over default keep-alive HTTP transport (14 HTTP requests total)
+    // Run two full snapshots over default keep-alive HTTP transport (16 HTTP requests total)
     client = new BoardClient(defaultCliRunner, tmp, { env: {} })
     const snap1 = await client.fetchSnapshot('/nonexistent/board-should-not-run')
     const snap2 = await client.fetchSnapshot('/nonexistent/board-should-not-run')
 
+    assert.equal(snap1.runs.length, 1)
     assert.equal(snap1.runs[0]?.id, 'run-http-1')
     assert.equal(snap1.boards[0]?.slug, 'orca-plugins')
     assert.equal(snap1.activeTasks[0]?.id, 'orca-plugins-17')
     assert.equal(snap1.usage?.sevenDay?.percent, 44)
     assert.equal(snap2.runs[0]?.id, 'run-http-1')
-    assert.equal(seenPaths.length, 14)
+    assert.equal(seenPaths.length, 16)
     assert.ok(seenAuth.every((h) => h === 'Bearer test-device-token'))
     assert.ok(maxInFlight <= 2, `expected bounded HTTP concurrency <= 2, got ${maxInFlight}`)
     assert.ok(
       connectionCount <= 2,
-      `expected keep-alive socket reuse (<= 2 TCP connections for 14 requests), got ${connectionCount}`
+      `expected keep-alive socket reuse (<= 2 TCP connections for 16 requests), got ${connectionCount}`
     )
 
     // 401 from HTTP cleanly falls back to CLI runner
@@ -4786,7 +4791,7 @@ test('BoardClient uses keep-alive HTTP transport with socket reuse, quota bucket
     })
     const fallbackSnap = await fallbackClient.fetchSnapshot('/usr/local/bin/board')
     assert.equal(fallbackSnap.runs[0]?.id, 'run-abc123')
-    assert.equal(fallbackCalls.length, 7)
+    assert.equal(fallbackCalls.length, 8)
 
     // TLS cert verification error also cleanly falls back to CLI runner
     const { runner: tlsCliRunner, calls: tlsCliCalls } = makeMockCli()
@@ -4799,7 +4804,7 @@ test('BoardClient uses keep-alive HTTP transport with socket reuse, quota bucket
     })
     const tlsSnap = await tlsFallbackClient.fetchSnapshot('/usr/local/bin/board')
     assert.equal(tlsSnap.runs[0]?.id, 'run-abc123')
-    assert.equal(tlsCliCalls.length, 7)
+    assert.equal(tlsCliCalls.length, 8)
 
     // Timeout error from HTTP does NOT double-wait via CLI fallback
     const { runner: noFallbackRunner, calls: noFallbackCalls } = makeMockCli()
@@ -6419,17 +6424,24 @@ test('BoardClient routes fetchBoardDetail, searchTasks, fetchAsks, fetchRuns, fe
     assert.equal(seenUrls[8].searchParams.get('status'), null)
     assert.equal(seenUrls[8].searchParams.get('limit'), '60')
 
-    // 4. fetchRuns: maps taskId -> task query param
+    // 4. fetchRuns: maps taskId -> task query param and merges active runs
     const runsHttp = await client.fetchRuns('/nonexistent/board', {
       board: 'orca-plugins',
       taskId: 'orca-plugins-20',
       limit: 50
     })
+    assert.equal(runsHttp.length, 1)
     assert.equal(runsHttp[0]?.id, 'run-20-alpha')
     assert.equal(seenUrls[9].pathname, '/v1/runs')
     assert.equal(seenUrls[9].searchParams.get('board'), 'orca-plugins')
     assert.equal(seenUrls[9].searchParams.get('task'), 'orca-plugins-20')
     assert.equal(seenUrls[9].searchParams.get('limit'), '50')
+    assert.equal(seenUrls[9].searchParams.get('active'), null)
+    assert.equal(seenUrls[10].pathname, '/v1/runs')
+    assert.equal(seenUrls[10].searchParams.get('board'), 'orca-plugins')
+    assert.equal(seenUrls[10].searchParams.get('task'), 'orca-plugins-20')
+    assert.equal(seenUrls[10].searchParams.get('active'), 'true')
+    assert.equal(seenUrls[10].searchParams.get('limit'), String(ACTIVE_RUNS_LIMIT))
 
     // 5. fetchRunLogs: hits /v1/runs/{id}/events?limit=... and sorts by seq
     const logsHttp = await client.fetchRunLogs('/nonexistent/board', 'run-20-alpha', 80)
@@ -6437,8 +6449,8 @@ test('BoardClient routes fetchBoardDetail, searchTasks, fetchAsks, fetchRuns, fe
       logsHttp.map((e) => e.seq),
       [1, 2]
     )
-    assert.equal(seenUrls[10].pathname, '/v1/runs/run-20-alpha/events')
-    assert.equal(seenUrls[10].searchParams.get('limit'), '80')
+    assert.equal(seenUrls[11].pathname, '/v1/runs/run-20-alpha/events')
+    assert.equal(seenUrls[11].searchParams.get('limit'), '80')
 
     // 6. fetchTaskDetail: hits /v1/tasks/{id} and resolves handles/notes/evidence
     const taskDetailHttp = await client.fetchTaskDetail('/nonexistent/board', 'orca-plugins-20')
@@ -6446,15 +6458,15 @@ test('BoardClient routes fetchBoardDetail, searchTasks, fetchAsks, fetchRuns, fe
     assert.equal(taskDetailHttp?.ownerHandle, 'antigravity:6739')
     assert.equal(taskDetailHttp?.prUrl, 'https://github.com/syz51/orca-plugins/pull/20')
     assert.deepEqual(taskDetailHttp?.blocks, ['orca-plugins-21'])
-    assert.equal(seenUrls[11].pathname, '/v1/tasks/orca-plugins-20')
+    assert.equal(seenUrls[12].pathname, '/v1/tasks/orca-plugins-20')
 
-    // Keep-alive socket reuse and headers across all 12 HTTP requests
-    assert.equal(seenUrls.length, 12)
+    // Keep-alive socket reuse and headers across all 13 HTTP requests
+    assert.equal(seenUrls.length, 13)
     assert.ok(seenAuth.every((h) => h === 'Bearer detail-token'))
     assert.ok(seenAccept.every((h) => h === 'application/json'))
     assert.ok(
       connectionCount <= 2,
-      `expected keep-alive socket reuse (<= 2 TCP connections for 12 requests), got ${connectionCount}`
+      `expected keep-alive socket reuse (<= 2 TCP connections for 13 requests), got ${connectionCount}`
     )
 
     // Verify searchTasks respects httpConcurrency=1
@@ -6704,7 +6716,7 @@ test('BoardClient detail/list reads fall back cleanly to bounded CLI on missing 
           const r = await c.fetchRuns('/usr/local/bin/board', { board: 'orca-plugins' })
           assert.equal(r[0]?.id, 'run-cli-1')
         },
-        expectedCliCalls: 1
+        expectedCliCalls: 2
       },
       {
         name: '501 -> fetchRunLogs',
@@ -7617,7 +7629,7 @@ test('post-mutation handlers and settings.onDidChange during an in-flight poll t
 
     const runner: CliRunner = async (bin, args, options) => {
       const cmd = args[0]
-      if (cmd === 'runs') {
+      if (cmd === 'runs' && !args.includes('--active')) {
         const pollNum = ++pollCounter
         const record = { pollNum, bin, aborted: false }
         pollHistory.push(record)
@@ -7688,7 +7700,7 @@ test('post-mutation handlers and settings.onDidChange during an in-flight poll t
     // Also capture pre-mutation asks/boards for gated polls so Poll N truly returns stale pre-mutation state
     const staleSnapshots = new Map<number, { asks: Record<string, unknown>[]; dotfilesStatus: string }>()
     const wrappedRunner: CliRunner = async (bin, args, options) => {
-      if (args[0] === 'runs') {
+      if (args[0] === 'runs' && !args.includes('--active')) {
         const nextNum = pollCounter + 1
         staleSnapshots.set(nextNum, {
           asks: [...openAsks],
@@ -7934,8 +7946,9 @@ test('deactivate() during an in-flight refresh aborts the poll and suppresses po
 
       const runner: CliRunner = async (_bin, args, options) => {
         const cmd = args[0]
-        if (cmd === 'runs') pollCount += 1
-        if (pollCount === 2 && (cmd === 'runs' || cmd === 'secrets')) {
+        const isPrimaryRuns = cmd === 'runs' && !args.includes('--active')
+        if (isPrimaryRuns) pollCount += 1
+        if (pollCount === 2 && (isPrimaryRuns || cmd === 'secrets')) {
           activeSignals.push({ cmd, signal: options.signal })
           if (activeSignals.length >= 2) gateStartedResolve()
           return new Promise((_resolve, reject) => {
@@ -8055,7 +8068,7 @@ test('deactivate() during an in-flight refresh aborts the poll and suppresses po
 
       const runner: CliRunner = async (_bin, args) => {
         const cmd = args[0]
-        if (cmd === 'runs') {
+        if (cmd === 'runs' && !args.includes('--active')) {
           pollCount += 1
           if (pollCount === 2) {
             poll2StartedResolve()
@@ -10754,7 +10767,7 @@ test('settings.onDidChange cancels stale pendingFreshRefresh during reload and w
         secretsCalls.push({ bin, boardHome: options.env.BOARD_HOME })
         return { stdout: '[]', stderr: '' }
       }
-      if (cmd === 'runs') {
+      if (cmd === 'runs' && !args.includes('--active')) {
         const pollNum = ++pollCounter
         const record = { pollNum, bin, aborted: false }
         pollHistory.push(record)
@@ -10951,7 +10964,7 @@ test('settings.onDidChange immediately clears pollTimer, converges rapid consecu
 
     const pollBins: string[] = []
     const runner: CliRunner = async (bin, args) => {
-      if (args[0] === 'runs') {
+      if (args[0] === 'runs' && !args.includes('--active')) {
         pollBins.push(bin)
         return { stdout: '[]', stderr: '' }
       }
@@ -11492,5 +11505,1820 @@ test('pendingData queueing enforces updatedAt monotonicity across bootFleetApp, 
     } finally {
       ui.cleanup()
     }
+  }
+})
+
+test('fetchSnapshot (HTTP and CLI) retains long-running active runs beyond limit=40 in Running Now and status bar count', async () => {
+  const terminalRuns = Array.from({ length: 40 }, (_, i) => ({
+    id: `run-term-${String(i + 1).padStart(2, '0')}`,
+    board: 'agent-board',
+    task_id: `agent-board-${2000 + i}`,
+    title: `verdict agent-board-${2000 + i}`,
+    kind: 'verdict',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'sunmacbook-air',
+    state: 'succeeded',
+    started_at: `2026-12-30T15:${String(59 - i).padStart(2, '0')}:00Z`,
+    updated_at: `2026-12-30T15:${String(59 - i).padStart(2, '0')}:30Z`
+  }))
+  // Also include a run that appears in both recent (older heartbeat) and active (newer heartbeat)
+  const overlapRecentRun = {
+    id: 'run-overlap-live',
+    board: 'orca-plugins',
+    task_id: 'orca-plugins-39',
+    title: 'work orca-plugins-39 Merge active runs',
+    kind: 'worker',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'yizhemacbook-pro',
+    state: 'starting',
+    started_at: '2026-12-30T15:58:00Z',
+    updated_at: '2026-12-30T15:58:05Z'
+  }
+  const overlapActiveRun = {
+    ...overlapRecentRun,
+    state: 'running',
+    updated_at: '2026-12-30T16:05:00Z'
+  }
+  const recent40 = [overlapRecentRun, ...terminalRuns.slice(0, 39)]
+  const longRunningLive = {
+    id: 'run-long-live',
+    board: 'kb-rag',
+    task_id: 'kb-rag-312',
+    title: 'work kb-rag-312 Long running indexing worker',
+    kind: 'worker',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'intel-mbp',
+    state: 'running',
+    started_at: '2026-12-30T14:54:57Z',
+    updated_at: '2026-12-30T16:05:47Z'
+  }
+  const doingTasks = [
+    {
+      id: 'kb-rag-312',
+      board: 'kb-rag',
+      title: 'Long running indexing worker',
+      status: 'doing',
+      effective_priority: 'p2',
+      updated_at: '2026-12-30T14:54:57Z'
+    },
+    {
+      id: 'orca-plugins-39',
+      board: 'orca-plugins',
+      title: 'Merge active runs',
+      status: 'doing',
+      effective_priority: 'p2',
+      updated_at: '2026-12-30T15:58:00Z'
+    }
+  ]
+  const boards = [
+    {
+      slug: 'kb-rag',
+      title: 'kb-rag',
+      status: 'active',
+      autopilot: true,
+      parallel_tasks: 2,
+      open_asks: 0,
+      repos: ['github.com/knowledge-base-rag/kb-rag'],
+      counts: { open: 1, doing: 1, review: 0, blocked: 0, done: 10, ready: 0, ready_auto: 0 }
+    },
+    {
+      slug: 'orca-plugins',
+      title: 'orca-plugins',
+      status: 'active',
+      autopilot: true,
+      parallel_tasks: 2,
+      open_asks: 0,
+      repos: ['github.com/syz51/orca-plugins'],
+      counts: { open: 1, doing: 1, review: 0, blocked: 0, done: 10, ready: 0, ready_auto: 0 }
+    }
+  ]
+
+  const assertActiveRetention = (snap: Awaited<ReturnType<BoardClient['fetchSnapshot']>>) => {
+    assert.equal(snap.runs.length, 41)
+    assert.equal(
+      snap.runs.filter((r) => r.id === 'run-overlap-live').length,
+      1,
+      'overlapping active run must be deduplicated'
+    )
+    assert.equal(
+      snap.runs.find((r) => r.id === 'run-overlap-live')?.state,
+      'running',
+      'fresher timestamp on active run should replace older recent copy'
+    )
+
+    const part = partitionFleetWork(snap.runs, snap.activeTasks)
+    assert.deepEqual(
+      part.liveItems.map((item) => item.run.id),
+      ['run-overlap-live', 'run-long-live']
+    )
+    assert.equal(
+      part.waitingTasks.length,
+      0,
+      'doing tasks with active workers must not fall into Waiting / Claimed · no active worker'
+    )
+
+    const bar = computeStatusBar(snap, null, Date.parse('2026-12-30T16:06:00Z'))
+    assert.equal(bar.fleet.text, '2 active')
+    assert.ok(bar.fleet.tooltip.includes('2 active runs'))
+  }
+
+  // 1. HTTP path
+  const seenHttpUrls: string[] = []
+  const httpClient = new BoardClient(defaultCliRunner, '/nonexistent-home', {
+    httpConfig: { baseUrl: 'http://127.0.0.1:4321', token: 'tok', quotaProvider: 'antigravity' },
+    httpGet: async (url) => {
+      seenHttpUrls.push(url)
+      if (url.endsWith('/v1/runs?limit=40')) return recent40
+      if (url.endsWith(`/v1/runs?active=true&limit=${ACTIVE_RUNS_LIMIT}`)) {
+        return [overlapActiveRun, longRunningLive]
+      }
+      if (url.endsWith('/v1/asks?status=open&limit=40')) return []
+      if (url.endsWith('/v1/boards')) return boards
+      if (url.endsWith('/v1/tasks?status=doing,review&limit=40')) return doingTasks
+      return []
+    }
+  })
+  const httpSnap = await httpClient.fetchSnapshot('/usr/local/bin/board')
+  assert.ok(seenHttpUrls.includes('http://127.0.0.1:4321/v1/runs?limit=40'))
+  assert.ok(seenHttpUrls.includes(`http://127.0.0.1:4321/v1/runs?active=true&limit=${ACTIVE_RUNS_LIMIT}`))
+  assertActiveRetention(httpSnap)
+
+  // 2. CLI path
+  const seenCliArgs: string[][] = []
+  const cliClient = new BoardClient(
+    async (_bin, args) => {
+      seenCliArgs.push(args)
+      if (args[0] === 'runs' && args.includes('--active')) {
+        return { stdout: JSON.stringify([overlapActiveRun, longRunningLive]), stderr: '' }
+      }
+      if (args[0] === 'runs') {
+        return { stdout: JSON.stringify(recent40), stderr: '' }
+      }
+      if (args[0] === 'boards') return { stdout: JSON.stringify(boards), stderr: '' }
+      if (args[0] === 'ls') return { stdout: JSON.stringify(doingTasks), stderr: '' }
+      if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    },
+    '/nonexistent-home',
+    { httpConfig: null }
+  )
+  const cliSnap = await cliClient.fetchSnapshot('/usr/local/bin/board')
+  assert.ok(seenCliArgs.some((a) => a.join(' ') === 'runs --limit 40 --json'))
+  assert.ok(seenCliArgs.some((a) => a.join(' ') === `runs --active --limit ${ACTIVE_RUNS_LIMIT} --json`))
+  assertActiveRetention(cliSnap)
+
+  // 3. mergeRuns keeps terminal state from recent when recent has newer updatedAt than stale active
+  const mergedStaleActive = mergeRuns(
+    parseRuns([
+      {
+        id: 'run-raced',
+        state: 'succeeded',
+        started_at: '2026-12-30T15:00:00Z',
+        updated_at: '2026-12-30T16:00:05Z'
+      }
+    ]),
+    parseRuns([
+      {
+        id: 'run-raced',
+        state: 'running',
+        started_at: '2026-12-30T15:00:00Z',
+        updated_at: '2026-12-30T16:00:00Z'
+      }
+    ])
+  )
+  assert.equal(mergedStaleActive.length, 1)
+  assert.equal(mergedStaleActive[0]?.state, 'succeeded')
+})
+
+test('fetchRuns (HTTP and CLI) merges active runs with matching filters and degrades gracefully if active query fails', async () => {
+  const recentOnly = [
+    {
+      id: 'run-recent-1',
+      board: 'kb-rag',
+      task_id: 'kb-rag-300',
+      title: 'verdict kb-rag-300',
+      kind: 'verdict',
+      state: 'succeeded',
+      started_at: '2026-12-30T16:00:00Z'
+    }
+  ]
+  const olderActive = [
+    {
+      id: 'run-old-active',
+      board: 'kb-rag',
+      task_id: 'kb-rag-300',
+      title: 'work kb-rag-300',
+      kind: 'worker',
+      state: 'running',
+      started_at: '2026-12-30T14:00:00Z'
+    }
+  ]
+
+  // HTTP path: merges active runs with matching board/task filters
+  const httpUrls: URL[] = []
+  const httpClient = new BoardClient(defaultCliRunner, '/nonexistent-home', {
+    httpConfig: { baseUrl: 'http://127.0.0.1:4321', token: 'tok', quotaProvider: 'antigravity' },
+    httpGet: async (url) => {
+      const parsed = new URL(url)
+      httpUrls.push(parsed)
+      return parsed.searchParams.get('active') === 'true' ? olderActive : recentOnly
+    }
+  })
+  const httpRuns = await httpClient.fetchRuns('/usr/local/bin/board', {
+    board: 'kb-rag',
+    taskId: 'kb-rag-300',
+    limit: 20
+  })
+  assert.deepEqual(
+    httpRuns.map((r) => r.id),
+    ['run-recent-1', 'run-old-active']
+  )
+  assert.equal(httpUrls.length, 2)
+  assert.equal(httpUrls[0].searchParams.get('limit'), '20')
+  assert.equal(httpUrls[0].searchParams.get('active'), null)
+  assert.equal(httpUrls[1].searchParams.get('active'), 'true')
+  assert.equal(httpUrls[1].searchParams.get('limit'), String(ACTIVE_RUNS_LIMIT))
+  assert.equal(httpUrls[1].searchParams.get('board'), 'kb-rag')
+  assert.equal(httpUrls[1].searchParams.get('task'), 'kb-rag-300')
+
+  // HTTP path: optional active=true failure does not fail fetchRuns
+  const degradedHttpClient = new BoardClient(defaultCliRunner, '/nonexistent-home', {
+    httpConfig: { baseUrl: 'http://127.0.0.1:4321', token: 'tok', quotaProvider: 'antigravity' },
+    httpGet: async (url) => {
+      if (url.includes('active=true')) throw new BoardHttpError('bad request', 'http', 400)
+      return recentOnly
+    }
+  })
+  const degradedRuns = await degradedHttpClient.fetchRuns('/usr/local/bin/board', { board: 'kb-rag' })
+  assert.deepEqual(
+    degradedRuns.map((r) => r.id),
+    ['run-recent-1']
+  )
+
+  // CLI path: merges active runs with matching flags
+  const cliArgs: string[][] = []
+  const cliClient = new BoardClient(
+    async (_bin, args) => {
+      cliArgs.push(args)
+      return { stdout: JSON.stringify(args.includes('--active') ? olderActive : recentOnly), stderr: '' }
+    },
+    '/nonexistent-home',
+    { httpConfig: null }
+  )
+  const cliRuns = await cliClient.fetchRuns('/usr/local/bin/board', {
+    board: 'kb-rag',
+    taskId: 'kb-rag-300',
+    limit: 20
+  })
+  assert.deepEqual(
+    cliRuns.map((r) => r.id),
+    ['run-recent-1', 'run-old-active']
+  )
+  assert.ok(cliArgs.some((a) => a.join(' ') === 'runs --limit 20 --board kb-rag --task kb-rag-300 --json'))
+  assert.ok(
+    cliArgs.some(
+      (a) => a.join(' ') === `runs --active --limit ${ACTIVE_RUNS_LIMIT} --board kb-rag --task kb-rag-300 --json`
+    )
+  )
+})
+
+test('fetchRunLogs defaults to 200 events across BoardClient (HTTP/CLI), worker RPC, and UI drawer', async () => {
+  assert.equal(DEFAULT_RUN_LOGS_LIMIT, 200)
+
+  // 1. BoardClient HTTP default limit = 200
+  const seenHttpUrls: URL[] = []
+  const httpClient = new BoardClient(defaultCliRunner, '/nonexistent-home', {
+    httpConfig: { baseUrl: 'http://127.0.0.1:4321', token: 'tok', quotaProvider: 'antigravity' },
+    httpGet: async (url) => {
+      seenHttpUrls.push(new URL(url))
+      return [
+        { seq: 579, run_id: 'run-tail', kind: 'tool', at: '2026-12-30T16:01:14Z', summary: 'latest' }
+      ]
+    }
+  })
+  const httpEvents = await httpClient.fetchRunLogs('/usr/local/bin/board', 'run-tail')
+  assert.equal(httpEvents[0]?.seq, 579)
+  assert.equal(seenHttpUrls[0]?.pathname, '/v1/runs/run-tail/events')
+  assert.equal(seenHttpUrls[0]?.searchParams.get('limit'), '200')
+
+  // 2. BoardClient CLI default limit = 200
+  const seenCliArgs: string[][] = []
+  const cliClient = new BoardClient(
+    async (_bin, args) => {
+      seenCliArgs.push(args)
+      return {
+        stdout: JSON.stringify([
+          { seq: 579, run_id: 'run-tail', kind: 'tool', at: '2026-12-30T16:01:14Z', summary: 'latest' }
+        ]),
+        stderr: ''
+      }
+    },
+    '/nonexistent-home',
+    { httpConfig: null }
+  )
+  const cliEvents = await cliClient.fetchRunLogs('/usr/local/bin/board', 'run-tail')
+  assert.equal(cliEvents[0]?.seq, 579)
+  assert.equal(seenCliArgs[0]?.join(' '), 'logs run-tail --limit 200 --json')
+
+  // 3. Worker fleet.runLogs handler default limit = 200 when omitted
+  const tmp = mkdtempSync(join(tmpdir(), 'af-runlogs-200-'))
+  try {
+    const workerCalls: string[][] = []
+    const worker = await mountWorker(
+      {
+        default: createWorker({
+          runner: async (_bin, args) => {
+            workerCalls.push(args)
+            if (args[0] === 'logs') {
+              return {
+                stdout: JSON.stringify([
+                  { seq: 579, run_id: 'run-tail', kind: 'tool', at: '2026-12-30T16:01:14Z', summary: 'latest' }
+                ]),
+                stderr: ''
+              }
+            }
+            if (args[0] === 'usage') return { stdout: 'null', stderr: '' }
+            return { stdout: '[]', stderr: '' }
+          },
+          home: tmp,
+          disableTimer: true
+        })
+      },
+      {
+        host: mockHost({
+          results: {
+            'workspace.readContext': null,
+            'workspace.list': { workspaces: [], truncated: false },
+            'statusBar.update': { ok: true }
+          }
+        })
+      }
+    )
+    try {
+      const res = (await worker.request('fleet.runLogs', { runId: 'run-tail' })) as RunLogsPayload
+      assert.equal(res.error, null)
+      assert.equal(res.events[0]?.seq, 579)
+      assert.ok(workerCalls.some((a) => a.join(' ') === 'logs run-tail --limit 200 --json'))
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+
+  // 4. UI Run Logs drawer requests limit=200
+  const runLogRequests: { runId?: string; limit?: number }[] = []
+  const ui = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return makeUiSnapshot({ updatedAt: 1000 })
+    if (method === 'fleet.runs') return { runs: [], error: null } satisfies RunsListPayload
+    if (method === 'fleet.runLogs') {
+      runLogRequests.push(input as { runId?: string; limit?: number })
+      return {
+        runId: 'run-1',
+        events: [
+          {
+            seq: 579,
+            runId: 'run-1',
+            kind: 'tool',
+            at: '2026-12-30T16:01:14Z',
+            summary: 'live tail event',
+            meta: {}
+          }
+        ],
+        error: null
+      } satisfies RunLogsPayload
+    }
+    return {}
+  })
+  try {
+    await flushMicrotasks()
+    const logsBtn = ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Logs')
+    assert.ok(logsBtn, 'expected Logs button on live run card')
+    logsBtn.click()
+    await flushMicrotasks()
+    assert.equal(runLogRequests.length, 1)
+    assert.equal(runLogRequests[0]?.runId, 'run-1')
+    assert.equal(runLogRequests[0]?.limit, 200)
+    assert.ok(ui.doc.root.textContent.includes('live tail event'))
+  } finally {
+    ui.cleanup()
+  }
+})
+
+test('parseBoards sorts active < paused < closed and board reorder helpers strictly isolate paused from closed', () => {
+  const boards = parseBoards([
+    { slug: 'closed-b', status: 'closed', counts: { doing: 3, review: 0 } },
+    { slug: 'paused-b', status: 'paused', counts: { doing: 0, review: 0 } },
+    { slug: 'active-b', status: 'active', counts: { doing: 0, review: 0 } },
+    { slug: 'closed-a', status: 'closed', counts: { doing: 0, review: 0 } },
+    { slug: 'paused-a', status: 'paused', counts: { doing: 1, review: 0 } },
+    { slug: 'active-a', status: 'active', counts: { doing: 2, review: 0 } }
+  ])
+
+  assert.deepEqual(
+    boards.map((b) => `${b.slug}:${b.status}`),
+    [
+      'active-a:active',
+      'active-b:active',
+      'paused-a:paused',
+      'paused-b:paused',
+      'closed-b:closed',
+      'closed-a:closed'
+    ]
+  )
+
+  // Reordering paused boards ignores closed boards completely
+  const reorderedPaused = reorderBoardGroup(
+    boards,
+    ['active-b', 'active-a'],
+    'paused',
+    'paused-b',
+    'paused-a',
+    'before'
+  )
+  assert.deepEqual(reorderedPaused, ['active-b', 'active-a', 'paused-b', 'paused-a'])
+
+  // Closed boards cannot be dragged into or within the paused group
+  assert.equal(
+    reorderBoardGroup(boards, reorderedPaused!, 'paused', 'closed-a', 'paused-a', 'before'),
+    null
+  )
+  assert.equal(
+    reorderBoardGroup(boards, reorderedPaused!, 'paused', 'paused-a', 'closed-a', 'after'),
+    null
+  )
+  assert.equal(
+    reorderBoardGroup(boards, reorderedPaused!, 'paused', 'closed-a', 'closed-b', 'before'),
+    null
+  )
+
+  // Keyboard move in paused group stops at the paused boundary (does not cross into closed)
+  assert.equal(moveBoardInGroup(boards, reorderedPaused!, 'paused', 'paused-a', 1), null)
+  assert.equal(moveBoardInGroup(boards, reorderedPaused!, 'paused', 'closed-b', -1), null)
+  assert.deepEqual(moveBoardInGroup(boards, reorderedPaused!, 'paused', 'paused-a', -1), [
+    'active-b',
+    'active-a',
+    'paused-a',
+    'paused-b'
+  ])
+})
+
+test('dashboard and sidebar render closed boards separately from paused, show Closed badge in Board Zoom, and hide Pause/Resume on closed boards', async () => {
+  const makeBoard = (slug: string, status: 'active' | 'paused' | 'closed') => ({
+    slug,
+    title: slug,
+    goal: '',
+    kind: 'project',
+    status,
+    autopilot: true,
+    parallelTasks: 2,
+    usageStopAt: 90,
+    deployMode: 'manual',
+    goalReviewEverySecs: null,
+    homeDevices: [],
+    openAsks: 0,
+    repos: [],
+    counts: { open: 1, doing: 0, review: 0, blocked: 0, done: 2, dropped: 0, ready: 1, readyAuto: 1 }
+  })
+
+  const payload = makeUiSnapshot({
+    updatedAt: 1000,
+    boardOrder: ['paused-2', 'paused-1'],
+    snapshot: {
+      ...makeUiSnapshot().snapshot,
+      boards: [
+        makeBoard('alpha', 'active'),
+        makeBoard('paused-1', 'paused'),
+        makeBoard('paused-2', 'paused'),
+        makeBoard('closed-1', 'closed'),
+        makeBoard('closed-2', 'closed')
+      ]
+    }
+  })
+
+  const toggleCalls: { board: string; pause: boolean }[] = []
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return payload
+    if (method === 'fleet.boardDetail') {
+      return {
+        board: String(input.board ?? ''),
+        tasks: [],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    if (method === 'fleet.togglePause') {
+      toggleCalls.push(input as { board: string; pause: boolean })
+      return { ok: true, message: 'ok' } satisfies ActionResult
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const detailsGroups = dash.doc.root.findAll((el) => el.tagName === 'DETAILS')
+    const pausedGroup = detailsGroups.find((el) => el.textContent.includes('Paused (2)'))
+    const closedGroup = detailsGroups.find((el) => el.textContent.includes('Closed (2)'))
+    assert.ok(pausedGroup, 'expected Paused (2) rail group')
+    assert.ok(closedGroup, 'expected Closed (2) rail group')
+    assert.ok(!pausedGroup.textContent.includes('closed-1'), 'closed boards must not be inside Paused group')
+    assert.ok(closedGroup.textContent.includes('closed-1'))
+    assert.ok(closedGroup.textContent.includes('closed-2'))
+    assert.equal(closedGroup.getAttribute('open'), null, 'Closed group starts collapsed')
+
+    // Closed rail items are non-draggable and not part of active/paused drag groups
+    const closedNavBtns = closedGroup.findAll((el) => el.tagName === 'BUTTON')
+    assert.equal(closedNavBtns.length, 2)
+    assert.ok(closedNavBtns.every((el) => el.getAttribute('draggable') === null))
+    assert.ok(closedNavBtns.every((el) => el.getAttribute('data-board-group') === null))
+
+    // Filtering by a closed board auto-expands Closed (1)
+    const filterInput = dash.doc.getElementById('af-board-filter')
+    assert.ok(filterInput)
+    filterInput.value = 'closed-2'
+    filterInput.dispatchEvent('input', { isComposing: false })
+    const filteredClosedGroup = dash.doc.root
+      .findAll((el) => el.tagName === 'DETAILS')
+      .find((el) => el.textContent.includes('Closed (1)'))
+    assert.ok(filteredClosedGroup, 'expected Closed (1) while filtering for closed-2')
+    assert.equal(filteredClosedGroup.getAttribute('open'), '')
+
+    filterInput.value = ''
+    filterInput.dispatchEvent('input', { isComposing: false })
+
+    // Zooming into a closed board shows Closed tag (not Paused), auto-expands Closed group, and hides Pause/Resume button
+    const closed1Btn = dash.doc.root.findAll(
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('data-board-slug') === 'closed-1'
+    )[0]
+    assert.ok(closed1Btn)
+    closed1Btn.click()
+    await flushMicrotasks()
+
+    const zoomedClosedGroup = dash.doc.root
+      .findAll((el) => el.tagName === 'DETAILS')
+      .find((el) => el.textContent.includes('Closed (2)'))
+    assert.ok(zoomedClosedGroup)
+    assert.equal(zoomedClosedGroup.getAttribute('open'), '', 'Closed group expands when viewing a closed board')
+
+    const topbar = dash.doc.root.findAll((el) => el.tagName === 'HEADER')[0]
+    assert.ok(topbar)
+    const topbarTags = topbar.findAll((el) => el.className.includes('tag')).map((el) => el.textContent.trim())
+    assert.ok(topbarTags.includes('Closed'), `expected Closed tag in topbar, got ${JSON.stringify(topbarTags)}`)
+    assert.ok(!topbarTags.includes('Paused'), `closed board must not show Paused tag, got ${JSON.stringify(topbarTags)}`)
+    const topbarButtons = topbar.findAll((el) => el.tagName === 'BUTTON').map((el) => el.textContent.trim())
+    assert.ok(topbarButtons.includes('Open Workspace'))
+    assert.ok(!topbarButtons.includes('Pause'), 'closed board zoom must not render Pause button')
+    assert.ok(!topbarButtons.includes('Resume'), 'closed board zoom must not render Resume button')
+
+    // Zooming into a paused board shows Paused tag and renders Resume button
+    const paused1Btn = dash.doc.root.findAll(
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('data-board-slug') === 'paused-1'
+    )[0]
+    assert.ok(paused1Btn)
+    paused1Btn.click()
+    await flushMicrotasks()
+
+    const pausedTopbar = dash.doc.root.findAll((el) => el.tagName === 'HEADER')[0]
+    const pausedTopbarTags = pausedTopbar
+      .findAll((el) => el.className.includes('tag'))
+      .map((el) => el.textContent.trim())
+    assert.ok(pausedTopbarTags.includes('Paused'))
+    const resumeBtn = pausedTopbar
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Resume')
+    assert.ok(resumeBtn, 'paused board zoom must render Resume button')
+
+    // Search All dropdown orders active -> paused (custom order) -> closed
+    const searchBtn = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('Search All'))
+    assert.ok(searchBtn)
+    searchBtn.click()
+    const optionValues = dash.doc.root
+      .findAll((el) => el.tagName === 'OPTION')
+      .map((el) => el.getAttribute('value'))
+    assert.deepEqual(optionValues, ['', 'alpha', 'paused-2', 'paused-1', 'closed-1', 'closed-2'])
+  } finally {
+    dash.cleanup()
+  }
+
+  // Sidebar Boards tab and Sidebar Board Zoom
+  const sb = mountUiHarness('sidebar', (method, input) => {
+    if (method === 'fleet.snapshot') return payload
+    if (method === 'fleet.boardDetail') {
+      return {
+        board: String(input.board ?? ''),
+        tasks: [],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+    const boardsTab = sb.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Boards')
+    assert.ok(boardsTab)
+    boardsTab.click()
+
+    const sbDetails = sb.doc.root.findAll((el) => el.tagName === 'DETAILS')
+    const sbPaused = sbDetails.find((el) => el.textContent.includes('Paused (2)'))
+    const sbClosed = sbDetails.find((el) => el.textContent.includes('Closed (2)'))
+    assert.ok(sbPaused, 'expected Paused (2) in Sidebar Boards')
+    assert.ok(sbClosed, 'expected Closed (2) in Sidebar Boards')
+    assert.ok(!sbPaused.textContent.includes('closed-1'))
+
+    // Paused rows keep Resume buttons; closed rows have NO Pause/Resume buttons and are non-draggable
+    const pausedRowBtns = sbPaused.findAll((el) => el.tagName === 'BUTTON').map((el) => el.textContent.trim())
+    assert.deepEqual(pausedRowBtns, ['Resume', 'Resume'])
+
+    const closedRows = sbClosed.findAll((el) => el.getAttribute('data-board-status') === 'closed')
+    assert.equal(closedRows.length, 2)
+    assert.ok(closedRows.every((el) => el.getAttribute('draggable') === null))
+    assert.equal(sbClosed.findAll((el) => el.tagName === 'BUTTON').length, 0)
+
+    // Clicking a closed board in Sidebar opens Board Zoom with Closed tag (not Paused)
+    closedRows[0].click()
+    await flushMicrotasks()
+    const sbHeader = sb.doc.root.findAll((el) => el.className.includes('sb-header'))[0]
+    assert.ok(sbHeader)
+    const sbHeaderTags = sbHeader.findAll((el) => el.className.includes('tag')).map((el) => el.textContent.trim())
+    assert.ok(sbHeaderTags.includes('Closed'))
+    assert.ok(!sbHeaderTags.includes('Paused'))
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('fleet.togglePause rejects closed boards and no-op pause/resume responses excluding the requested board', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'af-toggle-closed-'))
+  try {
+    let externalStatus = 'paused'
+    let resumeResponse: unknown = []
+    let pauseResponse: unknown = []
+    const cliCalls: string[][] = []
+
+    const runner: CliRunner = async (_bin, args) => {
+      cliCalls.push(args)
+      const cmd = args[0]
+      if (cmd === 'boards') {
+        return {
+          stdout: JSON.stringify([
+            {
+              slug: 'known-closed',
+              title: 'known-closed',
+              status: 'closed',
+              autopilot: false,
+              parallel_tasks: 1,
+              open_asks: 0,
+              repos: [],
+              counts: { open: 0, doing: 0, review: 0, blocked: 0, done: 5, ready: 0, ready_auto: 0 }
+            },
+            {
+              slug: 'external-close',
+              title: 'external-close',
+              status: externalStatus,
+              autopilot: false,
+              parallel_tasks: 1,
+              open_asks: 0,
+              repos: [],
+              counts: { open: 0, doing: 0, review: 0, blocked: 0, done: 1, ready: 0, ready_auto: 0 }
+            },
+            {
+              slug: 'dotfiles',
+              title: 'dotfiles',
+              status: 'active',
+              autopilot: true,
+              parallel_tasks: 1,
+              open_asks: 0,
+              repos: [],
+              counts: { open: 1, doing: 0, review: 0, blocked: 0, done: 1, ready: 1, ready_auto: 1 }
+            }
+          ]),
+          stderr: ''
+        }
+      }
+      if (cmd === 'resume') {
+        return { stdout: JSON.stringify(resumeResponse), stderr: '' }
+      }
+      if (cmd === 'pause') {
+        return { stdout: JSON.stringify(pauseResponse), stderr: '' }
+      }
+      if (cmd === 'usage') return { stdout: 'null', stderr: '' }
+      return { stdout: '[]', stderr: '' }
+    }
+
+    const host = mockHost({
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': { workspaces: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const worker = await mountWorker(
+      { default: createWorker({ runner, home: tmp, disableTimer: true }) },
+      { host }
+    )
+
+    try {
+      // Populate latest snapshot with known-closed (closed), external-close (paused), dotfiles (active)
+      const initial = (await worker.request('fleet.snapshot', { force: true })) as FleetStatePayload
+      assert.equal(initial.snapshot.boards.find((b) => b.slug === 'known-closed')?.status, 'closed')
+
+      // 1. Known closed board is rejected before invoking CLI
+      cliCalls.length = 0
+      const closedResumeRes = (await worker.request('fleet.togglePause', {
+        board: 'known-closed',
+        pause: false
+      })) as ActionResult
+      assert.equal(closedResumeRes.ok, false)
+      assert.match(closedResumeRes.message, /known-closed is closed/i)
+      assert.match(closedResumeRes.message, /--status active/i)
+      assert.equal(
+        cliCalls.filter((a) => a[0] === 'resume' || a[0] === 'pause').length,
+        0,
+        'must not invoke board resume/pause CLI for a board known to be closed'
+      )
+
+      const closedPauseRes = (await worker.request('fleet.togglePause', {
+        board: 'known-closed',
+        pause: true
+      })) as ActionResult
+      assert.equal(closedPauseRes.ok, false)
+      assert.match(closedPauseRes.message, /known-closed is closed/i)
+
+      // 2. Board closed externally after stale snapshot: board resume returns [] -> refreshes and returns closed error
+      externalStatus = 'closed'
+      resumeResponse = []
+      const staleClosedRes = (await worker.request('fleet.togglePause', {
+        board: 'external-close',
+        pause: false
+      })) as ActionResult
+      assert.equal(staleClosedRes.ok, false)
+      assert.match(staleClosedRes.message, /external-close is closed/i)
+
+      // 3. CLI returns array excluding requested board (e.g. another board or empty) -> ok: false
+      pauseResponse = [{ slug: 'other-board', status: 'paused' }]
+      const excludedPauseRes = (await worker.request('fleet.togglePause', {
+        board: 'dotfiles',
+        pause: true
+      })) as ActionResult
+      assert.equal(excludedPauseRes.ok, false)
+      assert.match(excludedPauseRes.message, /dotfiles was not paused/i)
+
+      resumeResponse = []
+      const emptyResumeRes = (await worker.request('fleet.togglePause', {
+        board: 'dotfiles',
+        pause: false
+      })) as ActionResult
+      assert.equal(emptyResumeRes.ok, false)
+      assert.match(emptyResumeRes.message, /dotfiles was not resumed/i)
+
+      // 4. String-array response containing the board succeeds cleanly
+      pauseResponse = ['dotfiles']
+      const okStringRes = (await worker.request('fleet.togglePause', {
+        board: 'dotfiles',
+        pause: true
+      })) as ActionResult
+      assert.equal(okStringRes.ok, true)
+      assert.equal(okStringRes.message, 'Paused dotfiles')
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('resolveBoardActiveTasks prevents stale resurrection and merges truncated snapshots without dropping tasks', () => {
+  const makeBoard = (doing: number, review: number) => ({
+    slug: 'agent-board',
+    counts: { open: 2, doing, review, blocked: 0, done: 5, dropped: 0, ready: 1, readyAuto: 1 }
+  })
+
+  const snapDoingFresh = {
+    ...makeUiTask('agent-board-10', 'Fresh title from snapshot', 'agent-board'),
+    status: 'doing',
+    updatedAt: '2026-12-30T12:05:00Z'
+  }
+  const detailDoingStale = {
+    ...makeUiTask('agent-board-10', 'Stale title from boardDetail', 'agent-board'),
+    status: 'doing',
+    updatedAt: '2026-12-30T12:00:00Z'
+  }
+  const detailReviewTruncated = {
+    ...makeUiTask('agent-board-11', 'Truncated review task', 'agent-board'),
+    status: 'review',
+    prUrl: 'https://github.com/syz51/agent-board/pull/701',
+    updatedAt: '2026-12-30T12:02:00Z'
+  }
+  const detailDoingTruncated = {
+    ...makeUiTask('agent-board-12', 'Truncated doing task', 'agent-board'),
+    status: 'doing',
+    updatedAt: '2026-12-30T12:01:00Z'
+  }
+  const detailOpenTask = {
+    ...makeUiTask('agent-board-13', 'Open queue task', 'agent-board'),
+    status: 'open'
+  }
+  const otherBoardDoing = {
+    ...makeUiTask('dotfiles-99', 'Other board doing task', 'dotfiles'),
+    status: 'doing'
+  }
+
+  // 1. Stale resurrection guard: counts.doing + counts.review === 0 always returns []
+  assert.deepEqual(
+    resolveBoardActiveTasks(
+      makeBoard(0, 0),
+      [otherBoardDoing],
+      [detailDoingStale, detailReviewTruncated, detailOpenTask],
+      false
+    ),
+    []
+  )
+
+  // 2. Snapshot already satisfies expected count: prefer snapBoardActive and do not resurrect extra stale detail tasks
+  const fullSnap = resolveBoardActiveTasks(
+    makeBoard(1, 0),
+    [snapDoingFresh, otherBoardDoing],
+    [detailDoingStale, detailReviewTruncated],
+    false
+  )
+  assert.deepEqual(
+    fullSnap.map((t) => [t.id, t.title]),
+    [['agent-board-10', 'Fresh title from snapshot']]
+  )
+
+  // 3. Truncated snapshot (1 of 3 active tasks present): merge with detailActive, dedupe by ID preferring snapshot
+  const mergedTruncated = resolveBoardActiveTasks(
+    makeBoard(2, 1),
+    [snapDoingFresh, otherBoardDoing],
+    [detailDoingStale, detailReviewTruncated, detailDoingTruncated, detailOpenTask, otherBoardDoing],
+    false
+  )
+  assert.deepEqual(
+    mergedTruncated.map((t) => [t.id, t.title]),
+    [
+      ['agent-board-10', 'Fresh title from snapshot'],
+      ['agent-board-11', 'Truncated review task'],
+      ['agent-board-12', 'Truncated doing task']
+    ]
+  )
+
+  // 4. Empty snapBoardActive (e.g. failed optional activeTasks fetch or other boards filled limit=40) with positive counts
+  const mergedFromDetailOnly = resolveBoardActiveTasks(
+    makeBoard(1, 1),
+    [otherBoardDoing],
+    [detailDoingStale, detailReviewTruncated, detailOpenTask],
+    false
+  )
+  assert.deepEqual(
+    mergedFromDetailOnly.map((t) => t.id),
+    ['agent-board-10', 'agent-board-11']
+  )
+
+  // 5. When detail has an error or is missing, keep available snapBoardActive without merging errored detailTasks
+  assert.deepEqual(
+    resolveBoardActiveTasks(
+      makeBoard(2, 1),
+      [snapDoingFresh],
+      [detailDoingStale, detailReviewTruncated],
+      true
+    ).map((t) => t.id),
+    ['agent-board-10']
+  )
+  assert.deepEqual(
+    resolveBoardActiveTasks(makeBoard(2, 1), [snapDoingFresh], undefined, false).map((t) => t.id),
+    ['agent-board-10']
+  )
+})
+
+test('Board Zoom renders merged truncated active tasks and clears Active Now without stale resurrection on fleet.updated', async () => {
+  const snapSharedTask = {
+    ...makeUiTask('agent-board-20', 'Shared task (fresh snapshot)', 'agent-board'),
+    status: 'review',
+    prUrl: 'https://github.com/syz51/agent-board/pull/820',
+    updatedAt: '2026-12-30T12:10:00Z'
+  }
+  const detailSharedTaskStale = {
+    ...makeUiTask('agent-board-20', 'Shared task (older detail)', 'agent-board'),
+    status: 'doing',
+    prUrl: null,
+    updatedAt: '2026-12-30T12:00:00Z'
+  }
+  const detailTruncatedReview = {
+    ...makeUiTask('agent-board-21', 'Truncated review task', 'agent-board'),
+    status: 'review',
+    prUrl: 'https://github.com/syz51/agent-board/pull/821',
+    updatedAt: '2026-12-30T12:05:00Z'
+  }
+  const detailTruncatedDoing = {
+    ...makeUiTask('agent-board-22', 'Truncated doing task', 'agent-board'),
+    status: 'doing',
+    updatedAt: '2026-12-30T12:04:00Z'
+  }
+
+  const initialPayload = makeUiSnapshot({
+    updatedAt: 1000,
+    snapshot: {
+      ...makeUiSnapshot().snapshot,
+      runs: [],
+      boards: [
+        {
+          ...makeUiSnapshot().snapshot.boards[0],
+          counts: {
+            open: 1,
+            doing: 1,
+            review: 2,
+            blocked: 0,
+            done: 1,
+            dropped: 0,
+            ready: 1,
+            readyAuto: 1
+          }
+        }
+      ],
+      // Simulates fleet-wide limit=40 truncation: only 1 of 3 active board tasks appears in snapshot.activeTasks
+      activeTasks: [snapSharedTask]
+    }
+  })
+
+  let detailCallCount = 0
+  const pendingDetailResolvers: ((payload: BoardDetailPayload) => void)[] = []
+
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return initialPayload
+    if (method === 'fleet.boardDetail') {
+      detailCallCount += 1
+      if (detailCallCount === 1) {
+        return {
+          board: String(input.board ?? ''),
+          tasks: [detailSharedTaskStale, detailTruncatedReview, detailTruncatedDoing],
+          iceboxTasks: [],
+          recentDone: [],
+          recentDropped: [],
+          error: null
+        } satisfies BoardDetailPayload
+      }
+      // Keep the second silent refresh pending to simulate cached stale boardDetail during snapshot update
+      return new Promise<BoardDetailPayload>((resolve) => {
+        pendingDetailResolvers.push(resolve)
+      })
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const boardBtn = dash.doc.root.findAll(
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('data-board-slug') === 'agent-board'
+    )[0]
+    assert.ok(boardBtn, 'expected agent-board nav button')
+    boardBtn.click()
+    await flushMicrotasks()
+
+    const findActiveSection = () =>
+      dash.doc.root
+        .findAll((el) => el.className.includes('section-block'))
+        .find((el) => el.textContent.includes('Active Now'))
+
+    // 1. Truncation-merge in Board Zoom: all 3 active tasks render, deduped with fresh snapshot version winning
+    const activeSection = findActiveSection()
+    assert.ok(activeSection, 'expected Active Now section in Board Zoom')
+    assert.ok(
+      activeSection.textContent.includes('0 running · 3 waiting'),
+      `expected 3 waiting tasks in Active Now, got: ${activeSection.textContent}`
+    )
+    assert.ok(activeSection.textContent.includes('Shared task (fresh snapshot)'))
+    assert.ok(!activeSection.textContent.includes('Shared task (older detail)'))
+    assert.ok(activeSection.textContent.includes('Truncated review task'))
+    assert.ok(activeSection.textContent.includes('Truncated doing task'))
+
+    // 2. Stale-resurrection guard in Board Zoom: newer snapshot reports 0 active tasks while cached boardDetail is stale
+    dash.emit(
+      'fleet.updated',
+      makeUiSnapshot({
+        updatedAt: 2000,
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          runs: [],
+          boards: [
+            {
+              ...makeUiSnapshot().snapshot.boards[0],
+              counts: {
+                open: 1,
+                doing: 0,
+                review: 0,
+                blocked: 0,
+                done: 4,
+                dropped: 0,
+                ready: 1,
+                readyAuto: 1
+              }
+            }
+          ],
+          activeTasks: []
+        }
+      })
+    )
+    await flushMicrotasks()
+
+    assert.equal(detailCallCount, 2, 'expected silent boardDetail refresh to be in-flight')
+    const clearedSection = findActiveSection()
+    assert.ok(clearedSection, 'expected Active Now section after fleet.updated')
+    assert.ok(
+      clearedSection.textContent.includes('0 running · 0 waiting'),
+      `expected 0 waiting after counts dropped to 0, got: ${clearedSection.textContent}`
+    )
+    assert.ok(clearedSection.textContent.includes('No active runs on agent-board.'))
+    assert.ok(!clearedSection.textContent.includes('Shared task'))
+    assert.ok(!clearedSection.textContent.includes('Truncated review task'))
+    assert.ok(!clearedSection.textContent.includes('Truncated doing task'))
+
+    // Resolve pending detail request cleanly before teardown
+    for (const resolve of pendingDetailResolvers) {
+      resolve({
+        board: 'agent-board',
+        tasks: [],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      })
+    }
+    await flushMicrotasks()
+  } finally {
+    dash.cleanup()
+  }
+})
+
+test('All Fleet Dashboard shows overflow button only when >8 open asks exist and navigates to Needs You with all open asks', async () => {
+  const makeOpenAsks = (count: number) =>
+    Array.from({ length: count }, (_, idx) => ({
+      id: idx + 1,
+      board: 'agent-board',
+      task: `agent-board-${idx + 1}`,
+      kind: 'decision',
+      status: 'open',
+      question: `Open ask question #${idx + 1}`,
+      options: ['Approve', 'Reject'],
+      agent: 'antigravity:test',
+      answer: null,
+      answeredVia: null,
+      createdAt: '2026-12-30T12:00:00Z',
+      answeredAt: null
+    }))
+
+  // 1. <= 8 open asks (exact boundary 8): renders all 8 ask cards and no overflow button
+  const dash8 = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot') {
+      const base = makeUiSnapshot({ updatedAt: 1000 })
+      return {
+        ...base,
+        snapshot: {
+          ...base.snapshot,
+          asks: makeOpenAsks(8)
+        }
+      }
+    }
+    return {}
+  })
+  try {
+    await flushMicrotasks()
+    const askCards8 = dash8.doc.root.findAll((el) => el.className.includes('ask-headline'))
+    assert.equal(askCards8.length, 8)
+    const overflowBtn8 = dash8.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => /View all \d+ open asks/.test(el.textContent))
+    assert.equal(overflowBtn8, undefined, 'must not render overflow button when <=8 open asks exist')
+  } finally {
+    dash8.cleanup()
+  }
+
+  // 2. > 8 open asks (11): renders 8 ask cards + "View all 11 open asks →" button; clicking switches to Needs You showing all 11
+  const dash11 = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot') {
+      const base = makeUiSnapshot({ updatedAt: 1000 })
+      return {
+        ...base,
+        snapshot: {
+          ...base.snapshot,
+          asks: makeOpenAsks(11)
+        }
+      }
+    }
+    if (method === 'fleet.asks') {
+      return { asks: [], status: 'answered', board: null, error: null } satisfies AsksListPayload
+    }
+    return {}
+  })
+  try {
+    await flushMicrotasks()
+
+    const needsSection = dash11.doc.root
+      .findAll((el) => el.className.includes('section-block'))
+      .find((el) => el.textContent.includes('Needs Your Input'))
+    assert.ok(needsSection, 'expected Needs Your Input section on All Fleet Dashboard')
+    assert.ok(needsSection.textContent.includes('11 open'))
+
+    const askCardsBefore = needsSection.findAll((el) => el.className.includes('ask-headline'))
+    assert.equal(askCardsBefore.length, 8, 'All Fleet Dashboard should cap inline asks at 8')
+    assert.ok(!needsSection.textContent.includes('Open ask question #9'))
+
+    const overflowBtn = needsSection
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'View all 11 open asks →')
+    assert.ok(overflowBtn, 'expected "View all 11 open asks →" button in Needs Your Input section')
+
+    overflowBtn.click()
+    await flushMicrotasks()
+
+    const scopeHeading = dash11.doc.root.findAll((el) => el.className.includes('scope-heading'))[0]
+    assert.equal(scopeHeading?.textContent.trim(), 'Needs You')
+    const needsYouNav = dash11.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+      .find((el) => el.textContent.includes('Needs You'))
+    assert.ok(needsYouNav?.className.includes('active'), 'Needs You nav item should be active')
+
+    const askCardsAfter = dash11.doc.root.findAll((el) => el.className.includes('ask-headline'))
+    assert.equal(askCardsAfter.length, 11, 'Needs You scope should render all 11 open asks')
+    assert.ok(dash11.doc.root.textContent.includes('Open ask question #11'))
+
+    // Even if operator previously switched to Answered tab and returned to All Fleet,
+    // clicking "View all 11 open asks →" resets back to Open asks view.
+    const answeredTab = dash11.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('tier-tab'))
+      .find((el) => el.textContent.trim() === 'Answered')
+    assert.ok(answeredTab)
+    answeredTab.click()
+    await flushMicrotasks()
+
+    const allFleetNav = dash11.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+      .find((el) => el.textContent.includes('All Fleet'))
+    assert.ok(allFleetNav)
+    allFleetNav.click()
+    await flushMicrotasks()
+
+    const overflowBtnAgain = dash11.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'View all 11 open asks →')
+    assert.ok(overflowBtnAgain)
+    overflowBtnAgain.click()
+    await flushMicrotasks()
+
+    const openTab = dash11.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('tier-tab'))
+      .find((el) => el.textContent.trim() === 'Open (11)')
+    assert.ok(openTab?.className.includes('active'), 'Open tab should be active after clicking overflow button')
+    assert.equal(dash11.doc.root.findAll((el) => el.className.includes('ask-headline')).length, 11)
+  } finally {
+    dash11.cleanup()
+  }
+})
+
+test('manual Refresh (refreshCurrentView) force-refreshes active board detail, runs, and non-open asks instead of coalescing onto stale in-flight fetches', async () => {
+  let snapUpdatedAt = 1000
+  const boardDetailResolvers: Array<(payload: BoardDetailPayload) => void> = []
+  const runsResolvers: Array<(payload: RunsListPayload) => void> = []
+  const asksResolvers: Array<(payload: AsksListPayload) => void> = []
+  let boardDetailCalls = 0
+  let runsCalls = 0
+  let asksCalls = 0
+
+  const makeRun = (id: string, label: string) => ({
+    id,
+    board: 'agent-board',
+    taskId: 'agent-board-1',
+    title: `work agent-board-1 ${label}`,
+    kind: 'worker',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'yizhemacbook-pro',
+    state: 'succeeded',
+    startedAt: '2026-12-30T12:00:00Z',
+    updatedAt: '2026-12-30T12:05:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  })
+
+  const makeAnsweredAsk = (id: number, question: string) => ({
+    id,
+    board: 'agent-board',
+    task: 'agent-board-1',
+    kind: 'decision',
+    status: 'answered',
+    question,
+    options: ['Approve'],
+    agent: 'orca:1',
+    createdAt: '2026-12-30T11:00:00Z',
+    answer: 'Approve',
+    answeredAt: '2026-12-30T11:05:00Z',
+    answeredVia: 'web'
+  })
+
+  const ui = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({ updatedAt: snapUpdatedAt })
+    }
+    if (method === 'fleet.refresh') {
+      snapUpdatedAt += 1000
+      const payload = makeUiSnapshot({ updatedAt: snapUpdatedAt })
+      ui.emit('fleet.updated', payload)
+      return payload
+    }
+    if (method === 'fleet.boardDetail') {
+      boardDetailCalls += 1
+      if (boardDetailCalls === 1) {
+        return {
+          board: String(input.board),
+          tasks: [makeUiTask('agent-board-1', 'Initial Board Task')],
+          iceboxTasks: [],
+          recentDone: [],
+          recentDropped: [],
+          error: null
+        } satisfies BoardDetailPayload
+      }
+      return new Promise<BoardDetailPayload>((resolve) => {
+        boardDetailResolvers.push(resolve)
+      })
+    }
+    if (method === 'fleet.runs') {
+      runsCalls += 1
+      if (runsCalls === 1) {
+        return {
+          runs: [makeRun('run-init', 'Initial Run')],
+          error: null
+        } satisfies RunsListPayload
+      }
+      return new Promise<RunsListPayload>((resolve) => {
+        runsResolvers.push(resolve)
+      })
+    }
+    if (method === 'fleet.asks') {
+      asksCalls += 1
+      if (asksCalls === 1) {
+        return {
+          status: String(input.status),
+          board: null,
+          asks: [makeAnsweredAsk(801, 'Initial Answered Ask')],
+          error: null
+        } satisfies AsksListPayload
+      }
+      return new Promise<AsksListPayload>((resolve) => {
+        asksResolvers.push(resolve)
+      })
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const findButton = (label: string): MockElement => {
+      const btn = ui.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === label || el.textContent.includes(label))
+      assert.ok(btn, `Expected button containing "${label}"`)
+      return btn
+    }
+
+    // 1. Board detail: background poll leaves a stale fetch in flight; manual Refresh starts a fresh fetch
+    findButton('agent-board').click()
+    await flushMicrotasks()
+    assert.equal(boardDetailCalls, 1)
+    assert.ok(ui.doc.root.textContent.includes('Initial Board Task'))
+
+    snapUpdatedAt += 1000
+    ui.emit('fleet.updated', makeUiSnapshot({ updatedAt: snapUpdatedAt }))
+    await flushMicrotasks()
+    assert.equal(boardDetailCalls, 2)
+    assert.equal(boardDetailResolvers.length, 1, 'expected background boardDetail fetch to be in flight')
+
+    ui.requests.length = 0
+    findButton('↻').click()
+    await flushMicrotasks()
+    assert.deepEqual(
+      ui.requests.map((r) => r.method),
+      ['fleet.boardDetail', 'fleet.refresh']
+    )
+    assert.equal(boardDetailCalls, 3)
+    assert.equal(boardDetailResolvers.length, 2, 'manual Refresh must issue a fresh boardDetail fetch')
+
+    // Stale in-flight fetch resolving before the newer manual refresh must be ignored
+    boardDetailResolvers[0]!({
+      board: 'agent-board',
+      tasks: [makeUiTask('agent-board-2', 'Stale In-Flight Board Task')],
+      iceboxTasks: [],
+      recentDone: [],
+      recentDropped: [],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Initial Board Task'))
+    assert.ok(!ui.doc.root.textContent.includes('Stale In-Flight Board Task'))
+
+    boardDetailResolvers[1]!({
+      board: 'agent-board',
+      tasks: [makeUiTask('agent-board-3', 'Fresh Manual Board Task')],
+      iceboxTasks: [],
+      recentDone: [],
+      recentDropped: [],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Fresh Manual Board Task'))
+    assert.ok(!ui.doc.root.textContent.includes('Stale In-Flight Board Task'))
+
+    // 2. Runs view: manual Refresh supersedes an in-flight background fleet.runs fetch
+    findButton('Runs & Logs').click()
+    await flushMicrotasks()
+    assert.equal(runsCalls, 1)
+    assert.ok(ui.doc.root.textContent.includes('Initial Run'))
+
+    snapUpdatedAt += 1000
+    ui.emit('fleet.updated', makeUiSnapshot({ updatedAt: snapUpdatedAt }))
+    await flushMicrotasks()
+    assert.equal(runsCalls, 2)
+    assert.equal(runsResolvers.length, 1, 'expected background runs fetch to be in flight')
+
+    ui.requests.length = 0
+    findButton('↻').click()
+    await flushMicrotasks()
+    assert.deepEqual(
+      ui.requests.map((r) => r.method),
+      ['fleet.runs', 'fleet.refresh']
+    )
+    assert.equal(runsCalls, 3)
+    assert.equal(runsResolvers.length, 2, 'manual Refresh must issue a fresh runs fetch')
+
+    // Newer manual fetch resolves first, then stale in-flight fetch resolves afterwards and must not overwrite
+    runsResolvers[1]!({
+      runs: [makeRun('run-fresh', 'Fresh Manual Run')],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Fresh Manual Run'))
+
+    runsResolvers[0]!({
+      runs: [makeRun('run-stale', 'Stale In-Flight Run')],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Fresh Manual Run'))
+    assert.ok(!ui.doc.root.textContent.includes('Stale In-Flight Run'))
+
+    // 3. Non-open asks view: manual Refresh supersedes an in-flight background fleet.asks fetch
+    findButton('Needs You').click()
+    await flushMicrotasks()
+    findButton('Answered').click()
+    await flushMicrotasks()
+    assert.equal(asksCalls, 1)
+    assert.ok(ui.doc.root.textContent.includes('Initial Answered Ask'))
+
+    snapUpdatedAt += 1000
+    ui.emit('fleet.updated', makeUiSnapshot({ updatedAt: snapUpdatedAt }))
+    await flushMicrotasks()
+    assert.equal(asksCalls, 2)
+    assert.equal(asksResolvers.length, 1, 'expected background asks fetch to be in flight')
+
+    ui.requests.length = 0
+    findButton('↻').click()
+    await flushMicrotasks()
+    assert.deepEqual(
+      ui.requests.map((r) => r.method),
+      ['fleet.asks', 'fleet.refresh']
+    )
+    assert.equal(asksCalls, 3)
+    assert.equal(asksResolvers.length, 2, 'manual Refresh must issue a fresh asks fetch')
+
+    asksResolvers[1]!({
+      status: 'answered',
+      board: null,
+      asks: [makeAnsweredAsk(803, 'Fresh Manual Answered Ask')],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Fresh Manual Answered Ask'))
+
+    asksResolvers[0]!({
+      status: 'answered',
+      board: null,
+      asks: [makeAnsweredAsk(802, 'Stale In-Flight Answered Ask')],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(ui.doc.root.textContent.includes('Fresh Manual Answered Ask'))
+    assert.ok(!ui.doc.root.textContent.includes('Stale In-Flight Answered Ask'))
+  } finally {
+    ui.cleanup()
+  }
+})
+
+test('Run Log Drawer renders Steer, two-click Stop, and Open Chat only for live runs and refreshes fleet.runs + fleet.runLogs after actions', async () => {
+  const makeRun = (
+    id: string,
+    state: string,
+    opts: { taskId?: string | null; kind?: string; title?: string } = {}
+  ) => ({
+    id,
+    kind: opts.kind ?? 'worker',
+    origin: 'daemon',
+    board: 'agent-board',
+    taskId: opts.taskId === undefined ? 'agent-board-1' : opts.taskId,
+    state,
+    device: 'mac-pro',
+    runner: 'antigravity',
+    title: opts.title ?? `Run ${id}`,
+    startedAt: '2026-12-30T10:00:00Z',
+    updatedAt: '2026-12-30T10:01:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  })
+
+  const runsState = [
+    makeRun('run-live-task', 'running', { taskId: 'agent-board-1', title: 'Live task run' }),
+    makeRun('run-queued', 'queued', { taskId: 'agent-board-2', title: 'Queued task run' }),
+    makeRun('run-starting', 'starting', { taskId: 'agent-board-3', title: 'Starting task run' }),
+    makeRun('run-leased', 'leased', { taskId: 'agent-board-4', title: 'Leased task run' }),
+    makeRun('run-live-taskless', 'running', { taskId: null, kind: 'curate', title: 'Curate board queue' }),
+    makeRun('run-done', 'succeeded', { taskId: 'agent-board-5', title: 'Finished run' }),
+    makeRun('run-failed', 'failed', { taskId: 'agent-board-6', title: 'Failed run' }),
+    makeRun('run-cancelled', 'cancelled', { taskId: null, kind: 'goal', title: 'Cancelled goal run' })
+  ]
+
+  const logEventsByRun: Record<string, { seq: number; summary: string }[]> = {
+    'run-live-task': [{ seq: 1, summary: 'Working on task' }],
+    'run-queued': [{ seq: 1, summary: 'Queued on host' }],
+    'run-starting': [{ seq: 1, summary: 'Starting container' }],
+    'run-leased': [{ seq: 1, summary: 'Leased by daemon' }],
+    'run-live-taskless': [{ seq: 1, summary: 'Curating proposals' }],
+    'run-done': [{ seq: 1, summary: 'Completed cleanly' }],
+    'run-failed': [{ seq: 1, summary: 'Exited with status 1' }],
+    'run-cancelled': [{ seq: 1, summary: 'Cancelled by operator' }]
+  }
+
+  let nextActionFails = false
+  let runsFetches = 0
+  const runLogFetches: string[] = []
+  const surfaceRequests: { input: Record<string, unknown>; opts?: { timeoutMs?: number } }[] = []
+
+  const dash = mountUiHarness('dashboard', (method, input, opts) => {
+    if (method === 'fleet.snapshot') {
+      const base = makeUiSnapshot({ updatedAt: 1000 })
+      return {
+        ...base,
+        webUrl: 'https://board.example.test',
+        snapshot: {
+          ...base.snapshot,
+          runs: runsState.map((r) => ({ ...r }))
+        }
+      }
+    }
+    if (method === 'fleet.runs') {
+      runsFetches += 1
+      return { runs: runsState.map((r) => ({ ...r })), error: null } satisfies RunsListPayload
+    }
+    if (method === 'fleet.runLogs') {
+      const runId = String(input.runId)
+      runLogFetches.push(runId)
+      const events = (logEventsByRun[runId] ?? []).map((ev) => ({
+        seq: ev.seq,
+        runId,
+        kind: 'phase',
+        at: '2026-12-30T10:02:00Z',
+        summary: ev.summary,
+        meta: {}
+      }))
+      return { runId, events, error: null } satisfies RunLogsPayload
+    }
+    if (method === 'fleet.surface') {
+      surfaceRequests.push({ input, opts })
+      return { ok: true, message: 'Opened chat' } satisfies ActionResult
+    }
+    if (method === 'fleet.steer') {
+      if (nextActionFails) {
+        nextActionFails = false
+        return { ok: false, message: 'Steer rejected' } satisfies ActionResult
+      }
+      const runId = String(input.runId)
+      logEventsByRun[runId] = [
+        ...(logEventsByRun[runId] ?? []),
+        { seq: 2, summary: `Steered: ${String(input.message)}` }
+      ]
+      return { ok: true, message: 'Sent steer' } satisfies ActionResult
+    }
+    if (method === 'fleet.cancel') {
+      const runId = String(input.runId)
+      const target = runsState.find((r) => r.id === runId)
+      if (target) target.state = 'cancelled'
+      logEventsByRun[runId] = [
+        ...(logEventsByRun[runId] ?? []),
+        { seq: 3, summary: 'Run cancelled from drawer' }
+      ]
+      return { ok: true, message: 'Cancelled run' } satisfies ActionResult
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const openRunsView = async (): Promise<void> => {
+      const navBtn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+        .find((el) => el.textContent.includes('Runs & Logs'))
+      assert.ok(navBtn, 'expected Runs & Logs nav item')
+      navBtn.click()
+      await flushMicrotasks()
+    }
+
+    const openRunFromList = async (title: string): Promise<void> => {
+      const row = dash.doc.root
+        .findAll((el) => el.className.includes('compact-row'))
+        .find((el) => el.textContent.includes(title))
+      assert.ok(row, `expected run row for ${title}`)
+      const logsBtn = row
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === 'Logs')
+      assert.ok(logsBtn, `expected Logs button on row ${title}`)
+      logsBtn.click()
+      await flushMicrotasks()
+    }
+
+    const overlayButtons = () => {
+      const overlay = dash.doc.root.querySelector('.detail-overlay')
+      assert.ok(overlay, 'expected Run Log Drawer overlay')
+      return overlay.findAll((el) => el.tagName === 'BUTTON')
+    }
+
+    const closeDrawer = async (): Promise<void> => {
+      const closeBtn = overlayButtons().find((el) => el.textContent.trim() === '✕')
+      assert.ok(closeBtn, 'expected drawer close button')
+      closeBtn.click()
+      await flushMicrotasks()
+    }
+
+    await openRunsView()
+    assert.equal(runsFetches, 1)
+
+    // 1. All four live states (running/queued/starting/leased) with taskId render Open Chat, Steer, Stop, Open Run in Web
+    for (const title of ['Live task run', 'Queued task run', 'Starting task run', 'Leased task run']) {
+      await openRunFromList(title)
+      const labels = overlayButtons().map((b) => b.textContent.trim())
+      assert.ok(labels.includes('Open Chat'), `${title}: expected Open Chat button`)
+      assert.ok(labels.includes('Steer'), `${title}: expected Steer button`)
+      assert.ok(labels.includes('Stop'), `${title}: expected Stop button`)
+      assert.ok(labels.includes('Open Run in Web ↗'), `${title}: expected Open Run in Web button`)
+      await closeDrawer()
+    }
+
+    // 2. Live task run: Open Chat dispatches fleet.surface with timeoutMs=90000 and refreshes runs + logs
+    await openRunFromList('Live task run')
+    const runsBeforeOpenChat = runsFetches
+    const logsBeforeOpenChat = runLogFetches.length
+    const openChatBtn = overlayButtons().find((b) => b.textContent.trim() === 'Open Chat')
+    assert.ok(openChatBtn)
+    openChatBtn.click()
+    await flushMicrotasks()
+    assert.equal(surfaceRequests.length, 1)
+    assert.deepEqual(surfaceRequests[0]?.input, { taskId: 'agent-board-1' })
+    assert.equal(surfaceRequests[0]?.opts?.timeoutMs, 90000)
+    assert.equal(runsFetches, runsBeforeOpenChat + 1, 'Open Chat should refresh fleet.runs in Runs & Logs scope')
+    assert.equal(runLogFetches.length, logsBeforeOpenChat + 1, 'Open Chat should refresh open fleet.runLogs')
+    assert.equal(runLogFetches[runLogFetches.length - 1], 'run-live-task')
+    await closeDrawer()
+
+    // 3. Taskless live run (opened by clicking the row directly) shows Steer + Stop + Open Run in Web, omits Open Chat
+    const tasklessRow = dash.doc.root
+      .findAll((el) => el.className.includes('compact-row'))
+      .find((el) => el.textContent.includes('Curating board queue'))
+    assert.ok(tasklessRow)
+    tasklessRow.click()
+    await flushMicrotasks()
+
+    const tasklessLabels = overlayButtons().map((b) => b.textContent.trim())
+    assert.ok(!tasklessLabels.includes('Open Chat'), 'taskless run must omit Open Chat')
+    assert.ok(tasklessLabels.includes('Steer'), 'taskless live run must render Steer')
+    assert.ok(tasklessLabels.includes('Stop'), 'taskless live run must render Stop')
+    assert.ok(tasklessLabels.includes('Open Run in Web ↗'), 'taskless live run must preserve Open Run in Web')
+
+    // 4. Steer failure does NOT refresh fleet.runs or fleet.runLogs and shows error toast inside drawer
+    const steerToggle = overlayButtons().find((b) => b.textContent.trim() === 'Steer')
+    assert.ok(steerToggle)
+    steerToggle.click()
+    await flushMicrotasks()
+    assert.ok(
+      overlayButtons().some((b) => b.textContent.trim() === 'Close steer'),
+      'clicking Steer should toggle label to Close steer'
+    )
+    const steerInputFail = dash.doc.root.querySelector('.detail-overlay')!.findAll((el) => el.tagName === 'INPUT')[0]
+    assert.ok(steerInputFail, 'expected steer text input inside Run Log Drawer')
+    steerInputFail.value = 'Check queue priority'
+    steerInputFail.dispatchEvent('input')
+    nextActionFails = true
+    const runsBeforeFail = runsFetches
+    const logsBeforeFail = runLogFetches.length
+    overlayButtons()
+      .find((b) => b.textContent.trim() === 'Send')!
+      .click()
+    await flushMicrotasks()
+    assert.equal(runsFetches, runsBeforeFail, 'failed action must not refresh fleet.runs')
+    assert.equal(runLogFetches.length, logsBeforeFail, 'failed action must not refresh fleet.runLogs')
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Steer rejected'))
+
+    // 5. Steer success dispatches fleet.steer, closes steer drawer, and refreshes fleet.runs + fleet.runLogs
+    const runsBeforeSteer = runsFetches
+    const logsBeforeSteer = runLogFetches.length
+    overlayButtons()
+      .find((b) => b.textContent.trim() === 'Send')!
+      .click()
+    await flushMicrotasks()
+    assert.ok(
+      dash.requests.some(
+        (r) => r.method === 'fleet.steer' && r.input.runId === 'run-live-taskless' && r.input.message === 'Check queue priority'
+      ),
+      'expected fleet.steer RPC with runId and message'
+    )
+    assert.equal(runsFetches, runsBeforeSteer + 1, 'successful steer in Runs & Logs should refresh fleet.runs')
+    assert.equal(runLogFetches.length, logsBeforeSteer + 1, 'successful steer in open Run Log Drawer should refresh fleet.runLogs')
+    assert.equal(runLogFetches[runLogFetches.length - 1], 'run-live-taskless')
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Steered: Check queue priority'),
+      'refreshed log event should render in Run Log Drawer'
+    )
+    assert.equal(
+      dash.doc.root.querySelector('.detail-overlay')!.findAll((el) => el.tagName === 'INPUT').length,
+      0,
+      'steer drawer should close after successful steer'
+    )
+
+    // 6. Two-click Stop dispatches fleet.cancel, refreshes fleet.runs + fleet.runLogs, and hides live controls once cancelled
+    const runsBeforeCancel = runsFetches
+    const logsBeforeCancel = runLogFetches.length
+    const stopBtn = overlayButtons().find((b) => b.textContent.trim() === 'Stop')
+    assert.ok(stopBtn)
+    stopBtn.click()
+    await flushMicrotasks()
+    assert.equal(
+      dash.requests.filter((r) => r.method === 'fleet.cancel').length,
+      0,
+      'first click on Stop must require confirmation'
+    )
+    const confirmBtn = overlayButtons().find((b) => b.textContent.trim() === 'Confirm stop?')
+    assert.ok(confirmBtn, 'first click on Stop should reveal Confirm stop?')
+    confirmBtn.click()
+    await flushMicrotasks()
+
+    assert.ok(
+      dash.requests.some(
+        (r) =>
+          r.method === 'fleet.cancel' &&
+          r.input.runId === 'run-live-taskless' &&
+          r.input.reason === 'Cancelled from Orca Agent Fleet'
+      ),
+      'second click on Confirm stop? must dispatch fleet.cancel'
+    )
+    assert.equal(runsFetches, runsBeforeCancel + 1, 'successful stop in Runs & Logs should refresh fleet.runs')
+    assert.equal(runLogFetches.length, logsBeforeCancel + 1, 'successful stop in open Run Log Drawer should refresh fleet.runLogs')
+    const afterCancelLabels = overlayButtons().map((b) => b.textContent.trim())
+    assert.ok(!afterCancelLabels.includes('Steer'), 'cancelled run must hide Steer after refresh')
+    assert.ok(!afterCancelLabels.includes('Stop'), 'cancelled run must hide Stop after refresh')
+    assert.ok(!afterCancelLabels.includes('Open Chat'), 'cancelled run must hide Open Chat after refresh')
+    assert.ok(afterCancelLabels.includes('Open Run in Web ↗'), 'cancelled run keeps Open Run in Web')
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Run cancelled from drawer'))
+    await closeDrawer()
+
+    // 7. Terminal runs (succeeded, failed, cancelled) hide Steer, Stop, and Open Chat while keeping Open Run in Web
+    for (const title of ['Finished run', 'Failed run', 'Cancelled goal run']) {
+      await openRunFromList(title)
+      const labels = overlayButtons().map((b) => b.textContent.trim())
+      assert.ok(!labels.includes('Steer'), `${title}: terminal run must hide Steer`)
+      assert.ok(!labels.includes('Stop'), `${title}: terminal run must hide Stop`)
+      assert.ok(!labels.includes('Open Chat'), `${title}: terminal run must hide Open Chat`)
+      assert.ok(labels.includes('Open Run in Web ↗'), `${title}: terminal run should still show Open Run in Web`)
+      await closeDrawer()
+    }
+
+    // 8. Outside Runs & Logs scope (All Fleet), steering in Run Log Drawer refreshes fleet.runLogs without calling fleet.runs
+    const allFleetNav = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+      .find((el) => el.textContent.includes('All Fleet'))
+    assert.ok(allFleetNav)
+    allFleetNav.click()
+    await flushMicrotasks()
+
+    const liveCardLogsBtn = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Logs')
+    assert.ok(liveCardLogsBtn, 'expected Logs button on Live Work card')
+    liveCardLogsBtn.click()
+    await flushMicrotasks()
+
+    const runsBeforeAllFleetSteer = runsFetches
+    const logsBeforeAllFleetSteer = runLogFetches.length
+    overlayButtons()
+      .find((b) => b.textContent.trim() === 'Steer')!
+      .click()
+    await flushMicrotasks()
+    const steerInputAll = dash.doc.root.querySelector('.detail-overlay')!.findAll((el) => el.tagName === 'INPUT')[0]
+    assert.ok(steerInputAll)
+    steerInputAll.value = 'Focus on tests'
+    steerInputAll.dispatchEvent('input')
+    overlayButtons()
+      .find((b) => b.textContent.trim() === 'Send')!
+      .click()
+    await flushMicrotasks()
+
+    assert.equal(runsFetches, runsBeforeAllFleetSteer, 'must not call fleet.runs when not in Runs & Logs scope')
+    assert.equal(runLogFetches.length, logsBeforeAllFleetSteer + 1, 'must still refresh open fleet.runLogs outside Runs & Logs scope')
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Steered: Focus on tests'))
+  } finally {
+    dash.cleanup()
+  }
+
+  // 9. Sidebar Run Log Drawer also renders live controls (Open Chat, Steer, Stop) and refreshes fleet.runLogs on action
+  const sbLogFetches: string[] = []
+  let sbRunsFetches = 0
+  const sb = mountUiHarness('sidebar', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      const base = makeUiSnapshot({ updatedAt: 1000 })
+      return {
+        ...base,
+        webUrl: 'https://board.example.test',
+        snapshot: {
+          ...base.snapshot,
+          runs: [makeRun('run-sb-live', 'running', { taskId: 'agent-board-1', title: 'Sidebar live run' })]
+        }
+      }
+    }
+    if (method === 'fleet.runs') {
+      sbRunsFetches += 1
+      return { runs: [], error: null } satisfies RunsListPayload
+    }
+    if (method === 'fleet.runLogs') {
+      const runId = String(input.runId)
+      sbLogFetches.push(runId)
+      return {
+        runId,
+        events: [{ seq: sbLogFetches.length, runId, kind: 'phase', at: '2026-12-30T10:02:00Z', summary: `SB log #${sbLogFetches.length}`, meta: {} }],
+        error: null
+      } satisfies RunLogsPayload
+    }
+    if (method === 'fleet.steer') return { ok: true, message: 'Sent steer' } satisfies ActionResult
+    return {}
+  })
+  try {
+    await flushMicrotasks()
+    const logsBtn = sb.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Logs')
+    assert.ok(logsBtn, 'expected Logs button in sidebar')
+    logsBtn.click()
+    await flushMicrotasks()
+
+    const sbLabels = sb.doc.root.findAll((el) => el.tagName === 'BUTTON').map((b) => b.textContent.trim())
+    assert.ok(sbLabels.includes('Open Chat'), 'sidebar live Run Log Drawer should show Open Chat')
+    assert.ok(sbLabels.includes('Steer'), 'sidebar live Run Log Drawer should show Steer')
+    assert.ok(sbLabels.includes('Stop'), 'sidebar live Run Log Drawer should show Stop')
+    assert.ok(sbLabels.includes('Open Run in Web ↗'), 'sidebar live Run Log Drawer should show Open Run in Web')
+
+    sb.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((b) => b.textContent.trim() === 'Steer')!
+      .click()
+    await flushMicrotasks()
+    const sbInput = sb.doc.root.findAll((el) => el.tagName === 'INPUT')[0]
+    assert.ok(sbInput)
+    sbInput.value = 'Check sidebar'
+    sbInput.dispatchEvent('input')
+    sb.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((b) => b.textContent.trim() === 'Send')!
+      .click()
+    await flushMicrotasks()
+
+    assert.equal(sbRunsFetches, 0, 'sidebar action must not call fleet.runs')
+    assert.equal(sbLogFetches.length, 2, 'sidebar steer must refresh fleet.runLogs')
+    assert.ok(sb.doc.root.textContent.includes('SB log #2'))
+  } finally {
+    sb.cleanup()
   }
 })

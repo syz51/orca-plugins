@@ -37,6 +37,8 @@ export type CliRunner = (
 export const DEFAULT_CLI_TIMEOUT_MS = 30000
 export const SNAPSHOT_CLI_CONCURRENCY = 2
 export const SNAPSHOT_HTTP_CONCURRENCY = 2
+export const ACTIVE_RUNS_LIMIT = 100
+export const DEFAULT_RUN_LOGS_LIMIT = 200
 export const STATUS_BAR_STALE_FAILURES = 2
 export const STATUS_BAR_OFFLINE_FAILURES = 3
 
@@ -843,6 +845,41 @@ export function parseRuns(raw: unknown): FleetRun[] {
   })
 }
 
+export function mergeRuns(
+  recent: readonly FleetRun[],
+  active: readonly FleetRun[]
+): FleetRun[] {
+  const merged: FleetRun[] = []
+  const indexById = new Map<string, number>()
+
+  for (const run of recent) {
+    if (run.id) {
+      if (indexById.has(run.id)) continue
+      indexById.set(run.id, merged.length)
+    }
+    merged.push(run)
+  }
+
+  for (const run of active) {
+    if (run.id) {
+      const existingIdx = indexById.get(run.id)
+      if (existingIdx !== undefined) {
+        const existing = merged[existingIdx]
+        const existingTs = existing.updatedAt ?? existing.startedAt ?? ''
+        const nextTs = run.updatedAt ?? run.startedAt ?? ''
+        if (nextTs > existingTs) {
+          merged[existingIdx] = run
+        }
+        continue
+      }
+      indexById.set(run.id, merged.length)
+    }
+    merged.push(run)
+  }
+
+  return merged
+}
+
 export function parseAsks(raw: unknown): FleetAsk[] {
   if (!Array.isArray(raw)) return []
   return raw
@@ -896,15 +933,22 @@ function parseSingleBoard(item: unknown): FleetBoard {
   }
 }
 
+function boardStatusRank(status: string): number {
+  if (status === 'active') return 0
+  if (status === 'paused') return 1
+  if (status === 'closed') return 2
+  return 3
+}
+
 export function parseBoards(raw: unknown): FleetBoard[] {
   if (!Array.isArray(raw)) return []
   return raw
     .map(parseSingleBoard)
     .filter((b) => b.slug.length > 0 && b.slug !== 'board-feedback')
     .sort((a, b) => {
-      const aActive = a.status === 'active' ? 0 : 1
-      const bActive = b.status === 'active' ? 0 : 1
-      if (aActive !== bActive) return aActive - bActive
+      const aRank = boardStatusRank(a.status)
+      const bRank = boardStatusRank(b.status)
+      if (aRank !== bRank) return aRank - bRank
       const aHot = a.counts.doing + a.counts.review + a.openAsks
       const bHot = b.counts.doing + b.counts.review + b.openAsks
       if (aHot !== bHot) return bHot - aHot
@@ -1474,26 +1518,35 @@ export class BoardClient {
     }
 
     try {
-      const [runsRaw, asksRaw, boardsRaw, activeTasksRaw, leasesRaw, usageRaw, devicesRaw] =
-        await runBounded<unknown>(
-          [
-            () => requiredGet('/v1/runs?limit=40'),
-            () => requiredGet('/v1/asks?status=open&limit=40'),
-            () => requiredGet('/v1/boards'),
-            () => optionalGet('/v1/tasks?status=doing,review&limit=40', []),
-            () => optionalGet('/v1/leases', []),
-            () =>
-              pollController.signal.aborted
-                ? Promise.resolve(null)
-                : this.fetchUsageViaHttp(httpGet, config, pollController.signal).catch(() => null),
-            () => optionalGet('/v1/devices', [])
-          ],
-          this.httpConcurrency,
-          () => pollController.abort()
-        )
+      const [
+        runsRaw,
+        asksRaw,
+        boardsRaw,
+        activeRunsRaw,
+        activeTasksRaw,
+        leasesRaw,
+        usageRaw,
+        devicesRaw
+      ] = await runBounded<unknown>(
+        [
+          () => requiredGet('/v1/runs?limit=40'),
+          () => requiredGet('/v1/asks?status=open&limit=40'),
+          () => requiredGet('/v1/boards'),
+          () => optionalGet(`/v1/runs?active=true&limit=${ACTIVE_RUNS_LIMIT}`, []),
+          () => optionalGet('/v1/tasks?status=doing,review&limit=40', []),
+          () => optionalGet('/v1/leases', []),
+          () =>
+            pollController.signal.aborted
+              ? Promise.resolve(null)
+              : this.fetchUsageViaHttp(httpGet, config, pollController.signal).catch(() => null),
+          () => optionalGet('/v1/devices', [])
+        ],
+        this.httpConcurrency,
+        () => pollController.abort()
+      )
 
       return {
-        runs: parseRuns(runsRaw),
+        runs: mergeRuns(parseRuns(runsRaw), parseRuns(activeRunsRaw)),
         asks: parseAsks(asksRaw),
         secrets: [],
         boards: parseBoards(boardsRaw),
@@ -1524,23 +1577,32 @@ export class BoardClient {
     }
 
     try {
-      const [runsRaw, asksRaw, boardsRaw, activeTasksRaw, leasesRaw, usageRaw, devicesRaw] =
-        await runBounded<unknown>(
-          [
-            () => requiredCli(['runs', '--limit', '40']),
-            () => requiredCli(['asks', '--status', 'open', '--limit', '40']),
-            () => requiredCli(['boards']),
-            () => optionalCli(['ls', '--status', 'doing,review', '--limit', '40'], []),
-            () => optionalCli(['leases'], []),
-            () => optionalCli(['usage'], null),
-            () => optionalCli(['devices'], [])
-          ],
-          this.cliConcurrency,
-          () => pollController.abort()
-        )
+      const [
+        runsRaw,
+        asksRaw,
+        boardsRaw,
+        activeRunsRaw,
+        activeTasksRaw,
+        leasesRaw,
+        usageRaw,
+        devicesRaw
+      ] = await runBounded<unknown>(
+        [
+          () => requiredCli(['runs', '--limit', '40']),
+          () => requiredCli(['asks', '--status', 'open', '--limit', '40']),
+          () => requiredCli(['boards']),
+          () => optionalCli(['runs', '--active', '--limit', String(ACTIVE_RUNS_LIMIT)], []),
+          () => optionalCli(['ls', '--status', 'doing,review', '--limit', '40'], []),
+          () => optionalCli(['leases'], []),
+          () => optionalCli(['usage'], null),
+          () => optionalCli(['devices'], [])
+        ],
+        this.cliConcurrency,
+        () => pollController.abort()
+      )
 
       return {
-        runs: parseRuns(runsRaw),
+        runs: mergeRuns(parseRuns(runsRaw), parseRuns(activeRunsRaw)),
         asks: parseAsks(asksRaw),
         secrets: [],
         boards: parseBoards(boardsRaw),
@@ -1874,38 +1936,119 @@ export class BoardClient {
     return parseAsks(raw)
   }
 
+  private async fetchRunsViaHttp(
+    httpGet: HttpJsonGetter,
+    config: BoardHttpConfig,
+    opts: { board?: string; taskId?: string; limit: string },
+    signal?: AbortSignal
+  ): Promise<[unknown, unknown]> {
+    const { controller, cleanup } = this.linkAbortController(signal)
+    const reqOpts = {
+      token: config.token,
+      timeoutMs: this.defaultTimeoutMs,
+      signal: controller.signal
+    }
+    const recentParams = new URLSearchParams({ limit: opts.limit })
+    const activeParams = new URLSearchParams({ active: 'true', limit: String(ACTIVE_RUNS_LIMIT) })
+    if (opts.board) {
+      recentParams.set('board', opts.board)
+      activeParams.set('board', opts.board)
+    }
+    if (opts.taskId) {
+      recentParams.set('task', opts.taskId)
+      activeParams.set('task', opts.taskId)
+    }
+
+    try {
+      const [recentRaw, activeRaw] = await runBounded<unknown>(
+        [
+          () => httpGet(`${config.baseUrl}/v1/runs?${recentParams.toString()}`, reqOpts),
+          async () => {
+            if (controller.signal.aborted) return []
+            try {
+              return await httpGet(`${config.baseUrl}/v1/runs?${activeParams.toString()}`, reqOpts)
+            } catch {
+              return []
+            }
+          }
+        ],
+        this.httpConcurrency,
+        () => controller.abort()
+      )
+      return [recentRaw, activeRaw]
+    } finally {
+      cleanup()
+    }
+  }
+
+  private async fetchRunsViaCli(
+    binPath: string,
+    opts: { board?: string; taskId?: string; limit: string },
+    signal?: AbortSignal
+  ): Promise<[unknown, unknown]> {
+    const recentArgs = ['runs', '--limit', opts.limit]
+    const activeArgs = ['runs', '--active', '--limit', String(ACTIVE_RUNS_LIMIT)]
+    if (opts.board) {
+      recentArgs.push('--board', opts.board)
+      activeArgs.push('--board', opts.board)
+    }
+    if (opts.taskId) {
+      recentArgs.push('--task', opts.taskId)
+      activeArgs.push('--task', opts.taskId)
+    }
+    const { controller, cleanup } = this.linkAbortController(signal)
+
+    try {
+      const [recentRaw, activeRaw] = await runBounded<unknown>(
+        [
+          () => this.runJson(binPath, recentArgs, { signal: controller.signal }),
+          async () => {
+            if (controller.signal.aborted) return []
+            try {
+              return await this.runJson(binPath, activeArgs, { signal: controller.signal })
+            } catch {
+              return []
+            }
+          }
+        ],
+        this.cliConcurrency,
+        () => controller.abort()
+      )
+      return [recentRaw, activeRaw]
+    } finally {
+      cleanup()
+    }
+  }
+
   async fetchRuns(
     binPath: string,
     opts: { board?: string; taskId?: string; limit?: number } = {},
     signal?: AbortSignal
   ): Promise<FleetRun[]> {
     const limit = String(opts.limit ?? 100)
-    const raw = await this.withHttpFallback(
-      (httpGet, config) => {
-        const params = new URLSearchParams({ limit })
-        if (opts.board) params.set('board', opts.board)
-        if (opts.taskId) params.set('task', opts.taskId)
-        return httpGet(`${config.baseUrl}/v1/runs?${params.toString()}`, {
-          token: config.token,
-          timeoutMs: this.defaultTimeoutMs,
+    const [recentRaw, activeRaw] = await this.withHttpFallback(
+      (httpGet, config) =>
+        this.fetchRunsViaHttp(
+          httpGet,
+          config,
+          { board: opts.board, taskId: opts.taskId, limit },
           signal
-        })
-      },
-      () => {
-        const args = ['runs', '--limit', limit]
-        if (opts.board) args.push('--board', opts.board)
-        if (opts.taskId) args.push('--task', opts.taskId)
-        return this.runJson(binPath, args, { signal })
-      },
+        ),
+      () =>
+        this.fetchRunsViaCli(
+          binPath,
+          { board: opts.board, taskId: opts.taskId, limit },
+          signal
+        ),
       signal
     )
-    return parseRuns(raw)
+    return mergeRuns(parseRuns(recentRaw), parseRuns(activeRaw))
   }
 
   async fetchRunLogs(
     binPath: string,
     runId: string,
-    limit = 120,
+    limit = DEFAULT_RUN_LOGS_LIMIT,
     signal?: AbortSignal
   ): Promise<FleetRunLogEvent[]> {
     const raw = await this.withHttpFallback(

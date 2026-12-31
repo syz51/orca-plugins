@@ -349,6 +349,45 @@ export function cleanAskQuestion(
   }
 }
 
+export function resolveBoardActiveTasks(
+  board: Pick<FleetBoard, 'slug' | 'counts'>,
+  snapActiveTasks: readonly FleetTask[],
+  detailTasks: readonly FleetTask[] | null | undefined,
+  detailHasError = false
+): FleetTask[] {
+  const expectedActive = board.counts.doing + board.counts.review
+  if (expectedActive <= 0) return []
+
+  const snapBoardActive: FleetTask[] = []
+  const seen = new Set<string>()
+  for (const task of snapActiveTasks) {
+    if (task.board !== board.slug) continue
+    if (task.status !== 'doing' && task.status !== 'review') continue
+    if (seen.has(task.id)) continue
+    seen.add(task.id)
+    snapBoardActive.push(task)
+  }
+
+  if (
+    snapBoardActive.length >= expectedActive ||
+    detailHasError ||
+    !detailTasks ||
+    detailTasks.length === 0
+  ) {
+    return snapBoardActive
+  }
+
+  const merged = [...snapBoardActive]
+  for (const task of detailTasks) {
+    if (task.board !== board.slug) continue
+    if (task.status !== 'doing' && task.status !== 'review') continue
+    if (seen.has(task.id)) continue
+    seen.add(task.id)
+    merged.push(task)
+  }
+  return merged
+}
+
 export function partitionFleetWork(
   runs: FleetRun[],
   activeTasks: FleetTask[],
@@ -445,7 +484,7 @@ export function reorderBoardGroup(
 ): string[] | null {
   if (!fromSlug || !toSlug || fromSlug === toSlug) return null
   const groupBoards = orderBoards(
-    allBoards.filter((b) => (group === 'active' ? b.status === 'active' : b.status !== 'active')),
+    allBoards.filter((b) => (group === 'active' ? b.status === 'active' : b.status === 'paused')),
     currentOrder
   )
   const currentSlugs = groupBoards.map((b) => b.slug)
@@ -472,7 +511,7 @@ export function moveBoardInGroup(
   delta: -1 | 1
 ): string[] | null {
   const groupBoards = orderBoards(
-    allBoards.filter((b) => (group === 'active' ? b.status === 'active' : b.status !== 'active')),
+    allBoards.filter((b) => (group === 'active' ? b.status === 'active' : b.status === 'paused')),
     currentOrder
   )
   const idx = groupBoards.findIndex((b) => b.slug === slug)
