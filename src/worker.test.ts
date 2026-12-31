@@ -13322,3 +13322,858 @@ test('Run Log Drawer renders Steer, two-click Stop, and Open Chat only for live 
     sb.cleanup()
   }
 })
+
+test('Run Log Drawer silently polls live runs on fleet.updated, coalesces in-flight fetches, runs one final fetch on terminal transition, skips already-terminal runs, and defers render while typing', async () => {
+  let snapUpdatedAt = 1000
+  const makeRun = (id: string, state: string, title: string) => ({
+    id,
+    kind: 'worker',
+    origin: 'daemon',
+    board: 'agent-board',
+    taskId: 'agent-board-1',
+    state,
+    device: 'mac-pro',
+    runner: 'antigravity',
+    title,
+    startedAt: '2026-12-30T10:00:00Z',
+    updatedAt: '2026-12-30T10:01:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  })
+
+  let runsState = [
+    makeRun('run-live', 'running', 'Live polling run'),
+    makeRun('run-terminal', 'succeeded', 'Already finished run'),
+    makeRun('run-err-retry', 'succeeded', 'Terminal run with initial error')
+  ]
+
+  const runLogResolvers: Record<string, Array<(payload: RunLogsPayload) => void>> = {}
+  const runLogCalls: string[] = []
+  let deferNextLiveRunLog = false
+  let errRetryCount = 0
+
+  const makeLogEvent = (runId: string, seq: number, summary: string) => ({
+    seq,
+    runId,
+    kind: 'phase',
+    at: '2026-12-30T10:02:00Z',
+    summary,
+    meta: {}
+  })
+
+  const snapshotPayload = () => {
+    const base = makeUiSnapshot({ updatedAt: snapUpdatedAt })
+    return {
+      ...base,
+      snapshot: {
+        ...base.snapshot,
+        runs: runsState.map((r) => ({ ...r }))
+      }
+    }
+  }
+
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return snapshotPayload()
+    if (method === 'fleet.runs') {
+      return { runs: runsState.map((r) => ({ ...r })), error: null } satisfies RunsListPayload
+    }
+    if (method === 'fleet.runLogs') {
+      const runId = String(input.runId)
+      runLogCalls.push(runId)
+      if (runId === 'run-live' && deferNextLiveRunLog) {
+        return new Promise<RunLogsPayload>((resolve) => {
+          ;(runLogResolvers[runId] ??= []).push(resolve)
+        })
+      }
+      if (runId === 'run-err-retry') {
+        errRetryCount += 1
+        if (errRetryCount === 1) {
+          return { runId, events: [], error: 'transient log fetch failure' } satisfies RunLogsPayload
+        }
+        return {
+          runId,
+          events: [makeLogEvent(runId, 1, 'Recovered terminal log')],
+          error: null
+        } satisfies RunLogsPayload
+      }
+      const n = runLogCalls.filter((id) => id === runId).length
+      return {
+        runId,
+        events: [makeLogEvent(runId, n, `${runId} log #${n}`)],
+        error: null
+      } satisfies RunLogsPayload
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    // Navigate to Runs & Logs so all runs (live + terminal) are accessible
+    const runsNav = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+      .find((el) => el.textContent.includes('Runs & Logs'))
+    assert.ok(runsNav)
+    runsNav.click()
+    await flushMicrotasks()
+
+    const openRun = async (title: string): Promise<void> => {
+      const row = dash.doc.root
+        .findAll((el) => el.className.includes('compact-row'))
+        .find((el) => el.textContent.includes(title))
+      assert.ok(row, `expected row for ${title}`)
+      const logsBtn = row
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === 'Logs')
+      assert.ok(logsBtn)
+      logsBtn.click()
+      await flushMicrotasks()
+    }
+
+    const closeDrawer = async (): Promise<void> => {
+      const closeBtn = dash.doc.root
+        .querySelector('.detail-overlay')!
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === '✕')
+      assert.ok(closeBtn)
+      closeBtn.click()
+      await flushMicrotasks()
+    }
+
+    const emitPoll = async (): Promise<void> => {
+      snapUpdatedAt += 1000
+      dash.emit('fleet.updated', snapshotPayload())
+      await flushMicrotasks()
+    }
+
+    // 1. Live run: open -> initial fetch #1; fleet.updated -> silent fetch #2
+    await openRun('Live polling run')
+    assert.equal(runLogCalls.filter((id) => id === 'run-live').length, 1)
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('run-live log #1'))
+
+    await emitPoll()
+    assert.equal(runLogCalls.filter((id) => id === 'run-live').length, 2)
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('run-live log #2'))
+
+    // 2. Coalescing + typing deferral while silent fetch is in flight
+    deferNextLiveRunLog = true
+    await emitPoll()
+    assert.equal(runLogCalls.filter((id) => id === 'run-live').length, 3)
+    assert.equal(runLogResolvers['run-live']?.length, 1)
+
+    // Another poll while still live and fetch #3 is in flight must coalesce (still 3 calls)
+    await emitPoll()
+    assert.equal(runLogCalls.filter((id) => id === 'run-live').length, 3, 'in-flight silent runLogs fetch must coalesce')
+
+    // Focus Steer input while fetch #3 resolves -> render must defer until focusout
+    const steerBtn = dash.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Steer')
+    assert.ok(steerBtn)
+    steerBtn.click()
+    await flushMicrotasks()
+    const steerInput = dash.doc.root.querySelector('.detail-overlay')!.findAll((el) => el.tagName === 'INPUT')[0]
+    assert.ok(steerInput)
+    steerInput.focus()
+    steerInput.value = 'Draft steer text'
+    steerInput.dispatchEvent('input')
+
+    runLogResolvers['run-live']!.shift()!({
+      runId: 'run-live',
+      events: [makeLogEvent('run-live', 3, 'Deferred live log #3')],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.equal(dash.doc.activeElement, steerInput)
+    assert.ok(dash.doc.root.contains(steerInput), 'steer input must stay mounted while typing')
+    assert.ok(!dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Deferred live log #3'))
+
+    dash.doc.activeElement = null
+    dash.doc.dispatchEvent('focusout')
+    await new Promise((r) => setTimeout(r, 70))
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Deferred live log #3'))
+
+    // 3. Live -> terminal transition while an older live fetch (#4) is still in flight:
+    //    forces ONE fresh closing fetch (#5), ignores stale #4 via runLogsSeq, and stops on subsequent polls
+    await emitPoll()
+    assert.equal(runLogCalls.filter((id) => id === 'run-live').length, 4)
+    assert.equal(runLogResolvers['run-live']?.length, 1)
+
+    runsState = runsState.map((r) => (r.id === 'run-live' ? { ...r, state: 'succeeded' } : r))
+    await emitPoll()
+    assert.equal(
+      runLogCalls.filter((id) => id === 'run-live').length,
+      5,
+      'live-to-terminal transition must trigger one final closing fleet.runLogs fetch'
+    )
+    assert.equal(runLogResolvers['run-live']?.length, 2)
+
+    // Newer closing fetch (#5) resolves first, then older pre-terminal fetch (#4) resolves after -> #4 ignored
+    const stalePreTerminalResolve = runLogResolvers['run-live']!.shift()!
+    const closingResolve = runLogResolvers['run-live']!.shift()!
+    closingResolve({
+      runId: 'run-live',
+      events: [makeLogEvent('run-live', 5, 'Final closing event #5')],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Final closing event #5'))
+
+    stalePreTerminalResolve({
+      runId: 'run-live',
+      events: [makeLogEvent('run-live', 4, 'Stale pre-terminal event #4')],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Final closing event #5'))
+    assert.ok(!dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Stale pre-terminal event #4'))
+
+    // Subsequent polls after terminal transition must NOT re-fetch fleet.runLogs
+    deferNextLiveRunLog = false
+    await emitPoll()
+    await emitPoll()
+    assert.equal(
+      runLogCalls.filter((id) => id === 'run-live').length,
+      5,
+      'subsequent fleet.updated polls must not re-fetch a terminal run'
+    )
+    await closeDrawer()
+
+    // 4. Already-terminal run: initial fetch on open, zero re-fetches on subsequent fleet.updated polls
+    await openRun('Already finished run')
+    assert.equal(runLogCalls.filter((id) => id === 'run-terminal').length, 1)
+    await emitPoll()
+    await emitPoll()
+    assert.equal(
+      runLogCalls.filter((id) => id === 'run-terminal').length,
+      1,
+      'already-terminal run must not be polled on background fleet.updated ticks'
+    )
+    await closeDrawer()
+
+    // 5. Already-terminal run with cached error retries silently once, then stops after success
+    await openRun('Terminal run with initial error')
+    assert.equal(runLogCalls.filter((id) => id === 'run-err-retry').length, 1)
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('transient log fetch failure'))
+
+    await emitPoll()
+    assert.equal(runLogCalls.filter((id) => id === 'run-err-retry').length, 2)
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Recovered terminal log'))
+
+    await emitPoll()
+    assert.equal(
+      runLogCalls.filter((id) => id === 'run-err-retry').length,
+      2,
+      'recovered terminal run must not continue polling'
+    )
+  } finally {
+    dash.cleanup()
+  }
+})
+
+test('Task Detail Drawer silently polls active/non-terminal tasks on fleet.updated, stops after terminal transition, skips done/dropped tasks, and coalesces in-flight polls', async () => {
+  let snapUpdatedAt = 1000
+  const makeRun = (id: string, taskId: string, state: string) => ({
+    id,
+    kind: 'worker',
+    origin: 'daemon',
+    board: 'agent-board',
+    taskId,
+    state,
+    device: 'mac-pro',
+    runner: 'antigravity',
+    title: `Run ${id}`,
+    startedAt: '2026-12-30T10:00:00Z',
+    updatedAt: '2026-12-30T10:01:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  })
+
+  let liveRuns = [
+    makeRun('run-active-task', 'agent-board-10', 'running'),
+    makeRun('run-postdone', 'agent-board-14', 'running')
+  ]
+  let activeTasks = [{ ...makeUiTask('agent-board-10', 'Active doing task'), status: 'doing' }]
+
+  const taskStatusById: Record<string, string> = {
+    'agent-board-10': 'doing',
+    'agent-board-11': 'done',
+    'agent-board-12': 'dropped',
+    'agent-board-13': 'open',
+    'agent-board-14': 'done'
+  }
+  const taskNoteById: Record<string, string> = {
+    'agent-board-10': 'Doing note v1',
+    'agent-board-11': 'Done note v1',
+    'agent-board-12': 'Dropped note v1',
+    'agent-board-13': 'Open note v1',
+    'agent-board-14': 'Post-done note v1'
+  }
+
+  const detailCalls: string[] = []
+  const taskRunCalls: string[] = []
+  let deferTaskDetailId: string | null = null
+  const deferredTaskDetailResolvers: Array<(payload: TaskDetailPayload) => void> = []
+
+  const snapshotPayload = () => {
+    const base = makeUiSnapshot({ updatedAt: snapUpdatedAt })
+    return {
+      ...base,
+      snapshot: {
+        ...base.snapshot,
+        runs: liveRuns.map((r) => ({ ...r })),
+        activeTasks: activeTasks.map((t) => ({ ...t }))
+      }
+    }
+  }
+
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return snapshotPayload()
+    if (method === 'fleet.boardDetail') {
+      return {
+        board: 'agent-board',
+        tasks: [
+          { ...makeUiTask('agent-board-10', 'Active doing task'), status: taskStatusById['agent-board-10'] },
+          { ...makeUiTask('agent-board-13', 'Non-terminal open task'), status: taskStatusById['agent-board-13'], auto: true, ready: true }
+        ],
+        iceboxTasks: [],
+        recentDone: [
+          { ...makeUiTask('agent-board-11', 'Already done task'), status: 'done' },
+          { ...makeUiTask('agent-board-14', 'Done task with live run'), status: 'done' }
+        ],
+        recentDropped: [{ ...makeUiTask('agent-board-12', 'Already dropped task'), status: 'dropped' }],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    if (method === 'fleet.taskDetail') {
+      const taskId = String(input.taskId)
+      detailCalls.push(taskId)
+      if (deferTaskDetailId === taskId) {
+        return new Promise<TaskDetailPayload>((resolve) => {
+          deferredTaskDetailResolvers.push(resolve)
+        })
+      }
+      const payload = makeUiTaskDetail(taskId, `Task ${taskId}`, [
+        { id: detailCalls.length, text: taskNoteById[taskId] ?? 'note' }
+      ])
+      payload.detail!.status = taskStatusById[taskId] ?? 'open'
+      return payload
+    }
+    if (method === 'fleet.runs') {
+      const taskId = typeof input.taskId === 'string' ? input.taskId : ''
+      if (taskId) taskRunCalls.push(taskId)
+      return {
+        runs: liveRuns.filter((r) => !taskId || r.taskId === taskId).map((r) => ({ ...r })),
+        error: null
+      } satisfies RunsListPayload
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const emitPoll = async (): Promise<void> => {
+      snapUpdatedAt += 1000
+      dash.emit('fleet.updated', snapshotPayload())
+      await flushMicrotasks()
+    }
+
+    const closeDrawer = async (): Promise<void> => {
+      const closeBtn = dash.doc.root
+        .querySelector('.detail-overlay')!
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === '✕')
+      assert.ok(closeBtn)
+      closeBtn.click()
+      await flushMicrotasks()
+    }
+
+    // Open tasks by typing task ID into topbar quick-open search input
+    const openTaskById = async (taskId: string): Promise<void> => {
+      const quickInput = dash.doc.getElementById('af-global-search')
+      assert.ok(quickInput, 'expected quick search input')
+      quickInput.value = taskId
+      quickInput.dispatchEvent('input')
+      quickInput.dispatchEvent('keydown', { key: 'Enter', metaKey: true, isComposing: false })
+      await flushMicrotasks()
+    }
+
+    // 1. Active doing task with live run: polls fleet.taskDetail + task fleet.runs on fleet.updated
+    await openTaskById('agent-board-10')
+    assert.equal(detailCalls.filter((id) => id === 'agent-board-10').length, 1)
+    assert.equal(taskRunCalls.filter((id) => id === 'agent-board-10').length, 1)
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Doing note v1'))
+
+    taskNoteById['agent-board-10'] = 'Doing note v2 from worker'
+    await emitPoll()
+    assert.equal(detailCalls.filter((id) => id === 'agent-board-10').length, 2)
+    assert.equal(taskRunCalls.filter((id) => id === 'agent-board-10').length, 2)
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Doing note v2 from worker'))
+
+    // 2. Coalescing: second fleet.updated while silent fetch is in flight does not issue duplicate RPCs
+    deferTaskDetailId = 'agent-board-10'
+    await emitPoll()
+    assert.equal(detailCalls.filter((id) => id === 'agent-board-10').length, 3)
+    assert.equal(taskRunCalls.filter((id) => id === 'agent-board-10').length, 3)
+
+    await emitPoll()
+    assert.equal(
+      detailCalls.filter((id) => id === 'agent-board-10').length,
+      3,
+      'in-flight silent taskDetail fetch must coalesce'
+    )
+    assert.equal(taskRunCalls.filter((id) => id === 'agent-board-10').length, 3)
+
+    // Typing deferral: focus Note input before silent fetch resolves -> DOM update waits until focusout
+    const noteInput = dash.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.getAttribute('placeholder') ?? '').includes('Add a note to agent-board-10'))
+    assert.ok(noteInput)
+    noteInput.focus()
+    noteInput.value = 'User note draft'
+    noteInput.dispatchEvent('input')
+
+    const deferredPayload = makeUiTaskDetail('agent-board-10', 'Task agent-board-10', [
+      { id: 3, text: 'Deferred note v3' }
+    ])
+    deferredPayload.detail!.status = 'doing'
+    deferredTaskDetailResolvers.shift()!(deferredPayload)
+    await flushMicrotasks()
+    assert.equal(dash.doc.activeElement, noteInput)
+    assert.ok(!dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Deferred note v3'))
+
+    dash.doc.activeElement = null
+    dash.doc.dispatchEvent('focusout')
+    await new Promise((r) => setTimeout(r, 70))
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Deferred note v3'))
+
+    // 3. Transition to done: next poll fetches done detail + runs, then subsequent polls stop
+    deferTaskDetailId = null
+    taskStatusById['agent-board-10'] = 'done'
+    taskNoteById['agent-board-10'] = 'Final done note v4'
+    liveRuns = liveRuns.map((r) => (r.id === 'run-active-task' ? { ...r, state: 'succeeded' } : r))
+    activeTasks = []
+
+    await emitPoll()
+    assert.equal(detailCalls.filter((id) => id === 'agent-board-10').length, 4)
+    assert.equal(taskRunCalls.filter((id) => id === 'agent-board-10').length, 4)
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Final done note v4'))
+
+    await emitPoll()
+    await emitPoll()
+    assert.equal(
+      detailCalls.filter((id) => id === 'agent-board-10').length,
+      4,
+      'once task detail reports done with no live run, subsequent polls must stop'
+    )
+    assert.equal(taskRunCalls.filter((id) => id === 'agent-board-10').length, 4)
+    await closeDrawer()
+
+    // 4. Non-terminal task without live run (open) still silently polls until dropped
+    await openTaskById('agent-board-13')
+    assert.equal(detailCalls.filter((id) => id === 'agent-board-13').length, 1)
+    taskNoteById['agent-board-13'] = 'Open updated note'
+    await emitPoll()
+    assert.equal(detailCalls.filter((id) => id === 'agent-board-13').length, 2)
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Open updated note'))
+
+    taskStatusById['agent-board-13'] = 'dropped'
+    taskNoteById['agent-board-13'] = 'Dropped closing note'
+    await emitPoll()
+    assert.equal(detailCalls.filter((id) => id === 'agent-board-13').length, 3)
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Dropped closing note'))
+
+    await emitPoll()
+    assert.equal(
+      detailCalls.filter((id) => id === 'agent-board-13').length,
+      3,
+      'dropped task must stop polling after terminal fetch'
+    )
+    await closeDrawer()
+
+    // 5. Done task with an active live run polls while run is live, does one final fetch on run completion, then stops
+    await openTaskById('agent-board-14')
+    assert.equal(detailCalls.filter((id) => id === 'agent-board-14').length, 1)
+    await emitPoll()
+    assert.equal(detailCalls.filter((id) => id === 'agent-board-14').length, 2)
+
+    liveRuns = liveRuns.map((r) => (r.id === 'run-postdone' ? { ...r, state: 'succeeded' } : r))
+    taskNoteById['agent-board-14'] = 'Closing post-done note'
+    await emitPoll()
+    assert.equal(
+      detailCalls.filter((id) => id === 'agent-board-14').length,
+      3,
+      'post-done live run transition must trigger one final taskDetail fetch'
+    )
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Closing post-done note'))
+
+    await emitPoll()
+    assert.equal(
+      detailCalls.filter((id) => id === 'agent-board-14').length,
+      3,
+      'subsequent polls after post-done run finishes must not re-fetch'
+    )
+    await closeDrawer()
+
+    // 6. Already-terminal tasks (done and dropped) are NOT re-polled on background fleet.updated ticks
+    for (const terminalId of ['agent-board-11', 'agent-board-12']) {
+      await openTaskById(terminalId)
+      assert.equal(detailCalls.filter((id) => id === terminalId).length, 1)
+      assert.equal(taskRunCalls.filter((id) => id === terminalId).length, 1)
+
+      await emitPoll()
+      await emitPoll()
+      assert.equal(
+        detailCalls.filter((id) => id === terminalId).length,
+        1,
+        `already-terminal task ${terminalId} must not be polled on fleet.updated`
+      )
+      assert.equal(taskRunCalls.filter((id) => id === terminalId).length, 1)
+      await closeDrawer()
+    }
+  } finally {
+    dash.cleanup()
+  }
+})
+
+test('top-level manual Refresh (refreshCurrentView) force-refreshes underlying view plus open Run Log and Task Detail drawers (including terminal items) without coalescing', async () => {
+  let snapUpdatedAt = 1000
+  const makeRun = (id: string, taskId: string, state: string, title: string) => ({
+    id,
+    kind: 'worker',
+    origin: 'daemon',
+    board: 'agent-board',
+    taskId,
+    state,
+    device: 'mac-pro',
+    runner: 'antigravity',
+    title,
+    startedAt: '2026-12-30T10:00:00Z',
+    updatedAt: '2026-12-30T10:01:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  })
+
+  const runsState = [
+    makeRun('run-done-1', 'agent-board-50', 'succeeded', 'Terminal run for manual refresh'),
+    makeRun('run-live-2', 'agent-board-51', 'running', 'Live run opened from task detail')
+  ]
+
+  let boardDetailCalls = 0
+  let runsListCalls = 0
+  let runLogCalls = 0
+  let taskDetailCalls = 0
+  let taskRunsCalls = 0
+  let deferFetches = false
+  const boardResolvers: Array<(payload: BoardDetailPayload) => void> = []
+  const runsResolvers: Array<(payload: RunsListPayload) => void> = []
+  const runLogResolvers: Array<(payload: RunLogsPayload) => void> = []
+  const taskDetailResolvers: Array<(payload: TaskDetailPayload) => void> = []
+
+  const snapshotPayload = () => {
+    const base = makeUiSnapshot({ updatedAt: snapUpdatedAt })
+    return {
+      ...base,
+      snapshot: {
+        ...base.snapshot,
+        runs: runsState.map((r) => ({ ...r })),
+        activeTasks: [{ ...makeUiTask('agent-board-51', 'Active dual-drawer task'), status: 'doing' }]
+      }
+    }
+  }
+
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return snapshotPayload()
+    if (method === 'fleet.refresh') {
+      snapUpdatedAt += 1000
+      const payload = snapshotPayload()
+      dash.emit('fleet.updated', payload)
+      return payload
+    }
+    if (method === 'fleet.boardDetail') {
+      boardDetailCalls += 1
+      if (deferFetches) {
+        return new Promise<BoardDetailPayload>((resolve) => {
+          boardResolvers.push(resolve)
+        })
+      }
+      return {
+        board: String(input.board),
+        tasks: [makeUiTask('agent-board-51', `Board task v${boardDetailCalls}`)],
+        iceboxTasks: [],
+        recentDone: [{ ...makeUiTask('agent-board-50', 'Terminal board task'), status: 'done' }],
+        recentDropped: [],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    if (method === 'fleet.runs') {
+      if (typeof input.taskId === 'string' && input.taskId) {
+        taskRunsCalls += 1
+        return {
+          runs: runsState.filter((r) => r.taskId === input.taskId).map((r) => ({ ...r })),
+          error: null
+        } satisfies RunsListPayload
+      }
+      runsListCalls += 1
+      if (deferFetches) {
+        return new Promise<RunsListPayload>((resolve) => {
+          runsResolvers.push(resolve)
+        })
+      }
+      return { runs: runsState.map((r) => ({ ...r })), error: null } satisfies RunsListPayload
+    }
+    if (method === 'fleet.runLogs') {
+      runLogCalls += 1
+      const runId = String(input.runId)
+      if (deferFetches) {
+        return new Promise<RunLogsPayload>((resolve) => {
+          runLogResolvers.push(resolve)
+        })
+      }
+      return {
+        runId,
+        events: [
+          {
+            seq: runLogCalls,
+            runId,
+            kind: 'phase',
+            at: '2026-12-30T10:02:00Z',
+            summary: `Run log v${runLogCalls}`,
+            meta: {}
+          }
+        ],
+        error: null
+      } satisfies RunLogsPayload
+    }
+    if (method === 'fleet.taskDetail') {
+      taskDetailCalls += 1
+      const taskId = String(input.taskId)
+      if (deferFetches) {
+        return new Promise<TaskDetailPayload>((resolve) => {
+          taskDetailResolvers.push(resolve)
+        })
+      }
+      const payload = makeUiTaskDetail(taskId, `Task ${taskId} v${taskDetailCalls}`, [
+        { id: taskDetailCalls, text: `Detail note v${taskDetailCalls}` }
+      ])
+      payload.detail!.status = taskId === 'agent-board-50' ? 'done' : 'doing'
+      return payload
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const clickMainRefresh = async (): Promise<void> => {
+      const btn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.getAttribute('title') === 'Refresh now' && el.textContent.trim() === '↻')
+      assert.ok(btn, 'expected top-level manual Refresh button')
+      btn.click()
+      await flushMicrotasks()
+    }
+
+    const closeDrawer = async (): Promise<void> => {
+      const closeBtn = dash.doc.root
+        .querySelector('.detail-overlay')!
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === '✕')
+      assert.ok(closeBtn)
+      closeBtn.click()
+      await flushMicrotasks()
+    }
+
+    // 1. Board Zoom + terminal Task Detail Drawer: manual Refresh force-refreshes BOTH without coalescing
+    const boardBtn = dash.doc.root.findAll(
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('data-board-slug') === 'agent-board'
+    )[0]
+    assert.ok(boardBtn)
+    boardBtn.click()
+    await flushMicrotasks()
+    assert.equal(boardDetailCalls, 1)
+
+    const quickInput = dash.doc.getElementById('af-global-search')
+    assert.ok(quickInput)
+    quickInput.value = 'agent-board-50'
+    quickInput.dispatchEvent('input')
+    quickInput.dispatchEvent('keydown', { key: 'Enter', metaKey: true, isComposing: false })
+    await flushMicrotasks()
+    assert.equal(taskDetailCalls, 1)
+    assert.equal(taskRunsCalls, 1)
+
+    // Start an in-flight manual/drawer refresh first, then click topbar manual Refresh while it's in flight
+    deferFetches = true
+    const drawerRefreshBtn = dash.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === '↻')
+    assert.ok(drawerRefreshBtn)
+    drawerRefreshBtn.click()
+    await flushMicrotasks()
+    assert.equal(taskDetailCalls, 2)
+    assert.equal(taskDetailResolvers.length, 1)
+
+    dash.requests.length = 0
+    await clickMainRefresh()
+    assert.equal(boardDetailCalls, 2, 'manual Refresh must refresh underlying Board Zoom')
+    assert.equal(taskDetailCalls, 3, 'manual Refresh must force-refresh open terminal Task Detail without coalescing')
+    assert.equal(taskRunsCalls, 3, 'manual Refresh must refresh task runs alongside taskDetail')
+    assert.ok(dash.requests.some((r) => r.method === 'fleet.refresh'))
+    assert.equal(taskDetailResolvers.length, 2)
+
+    // Newer manual response (#3) resolves first; stale in-flight (#2) resolves after and is ignored
+    const staleDetailResolve = taskDetailResolvers.shift()!
+    const freshDetailResolve = taskDetailResolvers.shift()!
+    const freshDetail = makeUiTaskDetail('agent-board-50', 'Fresh Manual Terminal Detail', [
+      { id: 3, text: 'Fresh manual terminal note' }
+    ])
+    freshDetail.detail!.status = 'done'
+    freshDetailResolve(freshDetail)
+    boardResolvers.shift()!({
+      board: 'agent-board',
+      tasks: [makeUiTask('agent-board-51', 'Fresh Board Zoom v2')],
+      iceboxTasks: [],
+      recentDone: [{ ...makeUiTask('agent-board-50', 'Terminal board task'), status: 'done' }],
+      recentDropped: [],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Fresh manual terminal note'))
+
+    const staleDetail = makeUiTaskDetail('agent-board-50', 'Stale In-Flight Detail', [
+      { id: 2, text: 'Stale in-flight note' }
+    ])
+    staleDetail.detail!.status = 'done'
+    staleDetailResolve(staleDetail)
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Fresh manual terminal note'))
+    assert.ok(!dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Stale in-flight note'))
+    await closeDrawer()
+
+    // 2. Runs & Logs + terminal Run Log Drawer: manual Refresh force-refreshes BOTH without coalescing
+    deferFetches = false
+    const runsNav = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+      .find((el) => el.textContent.includes('Runs & Logs'))
+    assert.ok(runsNav)
+    runsNav.click()
+    await flushMicrotasks()
+    assert.equal(runsListCalls, 1)
+
+    const terminalRunRow = dash.doc.root
+      .findAll((el) => el.className.includes('compact-row'))
+      .find((el) => el.textContent.includes('Terminal run for manual refresh'))
+    assert.ok(terminalRunRow)
+    terminalRunRow
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Logs')!
+      .click()
+    await flushMicrotasks()
+    assert.equal(runLogCalls, 1)
+
+    deferFetches = true
+    dash.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === '↻')!
+      .click()
+    await flushMicrotasks()
+    assert.equal(runLogCalls, 2)
+    assert.equal(runLogResolvers.length, 1)
+
+    dash.requests.length = 0
+    await clickMainRefresh()
+    assert.equal(runsListCalls, 2, 'manual Refresh must refresh underlying Runs & Logs view')
+    assert.equal(runLogCalls, 3, 'manual Refresh must force-refresh open terminal Run Log Drawer without coalescing')
+    assert.ok(dash.requests.some((r) => r.method === 'fleet.refresh'))
+    assert.equal(runLogResolvers.length, 2)
+
+    const staleLogResolve = runLogResolvers.shift()!
+    const freshLogResolve = runLogResolvers.shift()!
+    freshLogResolve({
+      runId: 'run-done-1',
+      events: [
+        {
+          seq: 3,
+          runId: 'run-done-1',
+          kind: 'phase',
+          at: '2026-12-30T10:03:00Z',
+          summary: 'Fresh manual terminal run log',
+          meta: {}
+        }
+      ],
+      error: null
+    })
+    runsResolvers.shift()!({ runs: runsState.map((r) => ({ ...r })), error: null })
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Fresh manual terminal run log'))
+
+    staleLogResolve({
+      runId: 'run-done-1',
+      events: [
+        {
+          seq: 2,
+          runId: 'run-done-1',
+          kind: 'phase',
+          at: '2026-12-30T10:02:00Z',
+          summary: 'Stale in-flight run log',
+          meta: {}
+        }
+      ],
+      error: null
+    })
+    await flushMicrotasks()
+    assert.ok(dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Fresh manual terminal run log'))
+    assert.ok(!dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Stale in-flight run log'))
+    await closeDrawer()
+
+    // 3. Board Zoom + BOTH Task Detail Drawer and Run Log Drawer open simultaneously (via "View Logs"):
+    //    manual Refresh refreshes Board Zoom, Run Log Drawer, Task Detail Drawer, and snapshot together
+    deferFetches = false
+    const boardBtnAgain = dash.doc.root.findAll(
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('data-board-slug') === 'agent-board'
+    )[0]
+    assert.ok(boardBtnAgain)
+    boardBtnAgain.click()
+    await flushMicrotasks()
+
+    const quickInput2 = dash.doc.getElementById('af-global-search')
+    assert.ok(quickInput2)
+    quickInput2.value = 'agent-board-51'
+    quickInput2.dispatchEvent('input')
+    quickInput2.dispatchEvent('keydown', { key: 'Enter', metaKey: true, isComposing: false })
+    await flushMicrotasks()
+
+    const viewLogsBtn = dash.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'View Logs')
+    assert.ok(viewLogsBtn, 'expected View Logs button inside live Task Detail Drawer')
+    viewLogsBtn.click()
+    await flushMicrotasks()
+
+    const boardBefore = boardDetailCalls
+    const logsBefore = runLogCalls
+    const taskBefore = taskDetailCalls
+    const taskRunsBefore = taskRunsCalls
+
+    dash.requests.length = 0
+    await clickMainRefresh()
+    assert.equal(boardDetailCalls, boardBefore + 1, 'expected Board Zoom refresh')
+    assert.equal(runLogCalls, logsBefore + 1, 'expected open Run Log Drawer refresh')
+    assert.equal(taskDetailCalls, taskBefore + 1, 'expected open Task Detail Drawer refresh')
+    assert.equal(taskRunsCalls, taskRunsBefore + 1, 'expected open Task Detail runs refresh')
+    assert.ok(dash.requests.some((r) => r.method === 'fleet.refresh'))
+  } finally {
+    dash.cleanup()
+  }
+})

@@ -333,8 +333,12 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   const asksLoadSeq = new Map<AskFilterStatus, number>()
   let inFlightRunsLoad: Promise<void> | null = null
   let runsLoadSeq = 0
+  const inFlightTaskDetails = new Map<string, Promise<void>>()
   const taskDetailSeq = new Map<string, number>()
+  const taskDetailWasActive = new Map<string, boolean>()
+  const inFlightRunLogs = new Map<string, Promise<void>>()
   const runLogsSeq = new Map<string, number>()
+  const runLogWasLive = new Map<string, boolean>()
   let boardOrderSaveSeq = 0
   let boardOrderAckedSeq = 0
   let confirmedBoardOrder: string[] = []
@@ -826,7 +830,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       if (res.ok && state.activeTaskId) {
         const cached = state.taskDetails[state.activeTaskId]
         void fetchTaskDetail(state.activeTaskId, {
-          silent: Boolean(cached?.detail && !cached.error)
+          silent: Boolean(cached?.detail && !cached.error),
+          force: true
         })
       }
       if (res.ok && isViewingNonOpenAsks()) {
@@ -844,7 +849,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       if (res.ok && state.activeRunLogId) {
         const cached = state.runLogsCache[state.activeRunLogId]
         void fetchRunLogs(state.activeRunLogId, {
-          silent: Boolean(cached && !cached.error)
+          silent: Boolean(cached && !cached.error),
+          force: true
         })
       }
     } catch (err) {
@@ -1060,26 +1066,107 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     return task
   }
 
+  function isRunCurrentlyLive(runId: string): boolean {
+    const snapRuns = state.data?.snapshot.runs
+    if (snapRuns) {
+      const snapRun = snapRuns.find((r) => r.id === runId)
+      return snapRun ? isLiveRunState(snapRun.state) : false
+    }
+    const fallbackRun =
+      (state.runsList?.runs ?? []).find((r) => r.id === runId) ??
+      Object.values(state.taskRunsCache)
+        .flat()
+        .find((r) => r.id === runId)
+    return fallbackRun ? isLiveRunState(fallbackRun.state) : false
+  }
+
+  function isTerminalTaskStatus(status: string | null | undefined): boolean {
+    return status === 'done' || status === 'dropped'
+  }
+
+  function isTaskCurrentlyActive(taskId: string): boolean {
+    const snap = state.data?.snapshot
+    if (snap) {
+      if (snap.runs.some((r) => r.taskId === taskId && isLiveRunState(r.state))) {
+        return true
+      }
+      const activeSnapTask = snap.activeTasks.find((t) => t.id === taskId)
+      if (activeSnapTask && !isTerminalTaskStatus(activeSnapTask.status)) {
+        return true
+      }
+    }
+    const cachedDetail = state.taskDetails[taskId]?.detail
+    if (cachedDetail) {
+      return !isTerminalTaskStatus(cachedDetail.status)
+    }
+    return false
+  }
+
   function refreshActiveDetailView(opts: { silent?: boolean; force?: boolean } = {}): Promise<void> | null {
+    const tasks: Promise<void>[] = []
+
     if (!STATIC_SCOPES.has(state.scope)) {
-      return loadBoardDetail(state.scope, {
-        silent: opts.silent ?? Boolean(state.boardDetail[state.scope]),
-        force: opts.force
-      })
+      tasks.push(
+        loadBoardDetail(state.scope, {
+          silent: opts.silent ?? Boolean(state.boardDetail[state.scope]),
+          force: opts.force
+        })
+      )
+    } else if (state.surface === 'dashboard' && state.scope === 'runs') {
+      tasks.push(
+        loadRuns({
+          silent: opts.silent ?? Boolean(state.runsList),
+          force: opts.force
+        })
+      )
+    } else if (isViewingNonOpenAsks()) {
+      tasks.push(
+        loadAsks(state.asksFilter, {
+          silent: opts.silent ?? Boolean(state.asksCache[state.asksFilter]),
+          force: opts.force
+        })
+      )
     }
-    if (state.surface === 'dashboard' && state.scope === 'runs') {
-      return loadRuns({
-        silent: opts.silent ?? Boolean(state.runsList),
-        force: opts.force
-      })
+
+    if (state.activeRunLogId) {
+      const runId = state.activeRunLogId
+      const cached = state.runLogsCache[runId]
+      const hasValidCache = Boolean(cached && !cached.error)
+      const isLive = isRunCurrentlyLive(runId)
+      const wasLive = runLogWasLive.get(runId) ?? false
+      const transitionedToTerminal = wasLive && !isLive
+      runLogWasLive.set(runId, isLive)
+      if (opts.force || isLive || transitionedToTerminal || !hasValidCache) {
+        tasks.push(
+          fetchRunLogs(runId, {
+            silent: opts.silent ?? hasValidCache,
+            force: Boolean(opts.force || transitionedToTerminal)
+          })
+        )
+      }
     }
-    if (isViewingNonOpenAsks()) {
-      return loadAsks(state.asksFilter, {
-        silent: opts.silent ?? Boolean(state.asksCache[state.asksFilter]),
-        force: opts.force
-      })
+
+    if (state.activeTaskId) {
+      const taskId = state.activeTaskId
+      const cached = state.taskDetails[taskId]
+      const hasValidCache = Boolean(cached?.detail && !cached.error)
+      const isActive = isTaskCurrentlyActive(taskId)
+      const wasActive = taskDetailWasActive.get(taskId) ?? false
+      const transitionedToTerminal = wasActive && !isActive
+      taskDetailWasActive.set(taskId, isActive)
+      if (opts.force || isActive || transitionedToTerminal || !hasValidCache) {
+        tasks.push(
+          fetchTaskDetail(taskId, {
+            silent: opts.silent ?? hasValidCache,
+            force: Boolean(opts.force || transitionedToTerminal)
+          })
+        )
+      }
     }
-    return null
+
+    if (tasks.length === 0) return null
+    if (tasks.length === 1) return tasks[0]
+    return Promise.all(tasks).then(() => undefined)
   }
 
   async function refreshCurrentView(): Promise<void> {
@@ -1114,7 +1201,13 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     await Promise.all(detailPromise ? [snapshotPromise, detailPromise] : [snapshotPromise])
   }
 
-  async function fetchRunLogs(runId: string, opts: { silent?: boolean } = {}): Promise<void> {
+  async function fetchRunLogs(
+    runId: string,
+    opts: { silent?: boolean; force?: boolean } = {}
+  ): Promise<void> {
+    const existing = inFlightRunLogs.get(runId)
+    if (existing && !opts.force) return existing
+
     const seq = (runLogsSeq.get(runId) ?? 0) + 1
     runLogsSeq.set(runId, seq)
     const silent = Boolean(opts.silent)
@@ -1122,47 +1215,70 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       state.loadingRunLogId = runId
       render()
     }
-    try {
-      const res = (await orca.plugin.request('fleet.runLogs', {
-        runId,
-        limit: 200
-      })) as RunLogsPayload
-      if (runLogsSeq.get(runId) !== seq) return
-      const prev = state.runLogsCache[runId]
-      if (!silent || !res.error || !prev || prev.error) {
-        state.runLogsCache[runId] = res
-      }
-    } catch (err) {
-      if (runLogsSeq.get(runId) !== seq) return
-      const prev = state.runLogsCache[runId]
-      if (!silent || !prev || prev.error) {
-        state.runLogsCache[runId] = {
+
+    let task: Promise<void> | undefined
+    task = (async () => {
+      try {
+        const res = (await orca.plugin.request('fleet.runLogs', {
           runId,
-          events: [],
-          error: err instanceof Error ? err.message : String(err)
+          limit: 200
+        })) as RunLogsPayload
+        if (runLogsSeq.get(runId) !== seq) return
+        const prev = state.runLogsCache[runId]
+        if (!silent || !res.error || !prev || prev.error) {
+          state.runLogsCache[runId] = res
+        }
+      } catch (err) {
+        if (runLogsSeq.get(runId) !== seq) return
+        const prev = state.runLogsCache[runId]
+        if (!silent || !prev || prev.error) {
+          state.runLogsCache[runId] = {
+            runId,
+            events: [],
+            error: err instanceof Error ? err.message : String(err)
+          }
+        }
+      } finally {
+        if (inFlightRunLogs.get(runId) === task) {
+          inFlightRunLogs.delete(runId)
+        }
+        if (runLogsSeq.get(runId) === seq) {
+          if (state.loadingRunLogId === runId) state.loadingRunLogId = null
+          renderAfterFetch(silent)
         }
       }
-    } finally {
-      if (runLogsSeq.get(runId) === seq) {
-        if (state.loadingRunLogId === runId) state.loadingRunLogId = null
-        renderAfterFetch(silent)
-      }
-    }
+    })()
+
+    inFlightRunLogs.set(runId, task)
+    return task
   }
 
   function openRunLogs(runId: string): void {
+    if (state.activeRunLogId && state.activeRunLogId !== runId) {
+      runLogWasLive.delete(state.activeRunLogId)
+    }
     state.activeRunLogId = runId
+    runLogWasLive.set(runId, isRunCurrentlyLive(runId))
     const cached = state.runLogsCache[runId]
     void fetchRunLogs(runId, { silent: Boolean(cached && !cached.error) })
     render()
   }
 
   function closeRunLogs(): void {
+    if (state.activeRunLogId) {
+      runLogWasLive.delete(state.activeRunLogId)
+    }
     state.activeRunLogId = null
     render()
   }
 
-  async function fetchTaskDetail(taskId: string, opts: { silent?: boolean } = {}): Promise<void> {
+  async function fetchTaskDetail(
+    taskId: string,
+    opts: { silent?: boolean; force?: boolean } = {}
+  ): Promise<void> {
+    const existing = inFlightTaskDetails.get(taskId)
+    if (existing && !opts.force) return existing
+
     const seq = (taskDetailSeq.get(taskId) ?? 0) + 1
     taskDetailSeq.set(taskId, seq)
     const silent = Boolean(opts.silent)
@@ -1170,50 +1286,68 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       state.loadingTaskId = taskId
       render()
     }
-    try {
-      const [res, runsRes] = await Promise.all([
-        orca.plugin.request('fleet.taskDetail', { taskId }) as Promise<TaskDetailPayload>,
-        (orca.plugin.request('fleet.runs', { taskId, limit: 15 }) as Promise<RunsListPayload>).catch(
-          () => ({ runs: [], error: 'runs request failed' })
-        )
-      ])
-      if (taskDetailSeq.get(taskId) !== seq) return
-      const prev = state.taskDetails[taskId]
-      if (!silent || (Boolean(res.detail) && !res.error) || !prev || !prev.detail || prev.error) {
-        state.taskDetails[taskId] = res
-      }
-      if (Array.isArray(runsRes?.runs) && !runsRes.error) {
-        state.taskRunsCache[taskId] = runsRes.runs
-      }
-    } catch (err) {
-      if (taskDetailSeq.get(taskId) !== seq) return
-      const prev = state.taskDetails[taskId]
-      if (!silent || !prev || !prev.detail || prev.error) {
-        state.taskDetails[taskId] = {
-          taskId,
-          detail: null,
-          error: err instanceof Error ? err.message : String(err)
+
+    let task: Promise<void> | undefined
+    task = (async () => {
+      try {
+        const [res, runsRes] = await Promise.all([
+          orca.plugin.request('fleet.taskDetail', { taskId }) as Promise<TaskDetailPayload>,
+          (orca.plugin.request('fleet.runs', { taskId, limit: 15 }) as Promise<RunsListPayload>).catch(
+            () => ({ runs: [], error: 'runs request failed' })
+          )
+        ])
+        if (taskDetailSeq.get(taskId) !== seq) return
+        const prev = state.taskDetails[taskId]
+        if (!silent || (Boolean(res.detail) && !res.error) || !prev || !prev.detail || prev.error) {
+          state.taskDetails[taskId] = res
+        }
+        if (Array.isArray(runsRes?.runs) && !runsRes.error) {
+          state.taskRunsCache[taskId] = runsRes.runs
+        }
+        if (state.activeTaskId === taskId) {
+          taskDetailWasActive.set(taskId, isTaskCurrentlyActive(taskId))
+        }
+      } catch (err) {
+        if (taskDetailSeq.get(taskId) !== seq) return
+        const prev = state.taskDetails[taskId]
+        if (!silent || !prev || !prev.detail || prev.error) {
+          state.taskDetails[taskId] = {
+            taskId,
+            detail: null,
+            error: err instanceof Error ? err.message : String(err)
+          }
+        }
+      } finally {
+        if (inFlightTaskDetails.get(taskId) === task) {
+          inFlightTaskDetails.delete(taskId)
+        }
+        if (taskDetailSeq.get(taskId) === seq) {
+          if (state.loadingTaskId === taskId) state.loadingTaskId = null
+          renderAfterFetch(silent)
         }
       }
-    } finally {
-      if (taskDetailSeq.get(taskId) === seq) {
-        if (state.loadingTaskId === taskId) state.loadingTaskId = null
-        renderAfterFetch(silent)
-      }
-    }
+    })()
+
+    inFlightTaskDetails.set(taskId, task)
+    return task
   }
 
   function openTaskDetail(taskId: string): void {
     if (state.activeTaskId && state.activeTaskId !== taskId) {
+      taskDetailWasActive.delete(state.activeTaskId)
       state.taskHistory.push(state.activeTaskId)
     }
     state.activeTaskId = taskId
+    taskDetailWasActive.set(taskId, isTaskCurrentlyActive(taskId))
     const cached = state.taskDetails[taskId]
     void fetchTaskDetail(taskId, { silent: Boolean(cached?.detail && !cached.error) })
     render()
   }
 
   function closeTaskDetail(): void {
+    if (state.activeTaskId) {
+      taskDetailWasActive.delete(state.activeTaskId)
+    }
     state.activeTaskId = null
     state.taskHistory = []
     render()
@@ -1222,7 +1356,11 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   function backTaskDetail(): void {
     const prev = state.taskHistory.pop()
     if (prev) {
+      if (state.activeTaskId) {
+        taskDetailWasActive.delete(state.activeTaskId)
+      }
       state.activeTaskId = prev
+      taskDetailWasActive.set(prev, isTaskCurrentlyActive(prev))
       if (!state.taskDetails[prev]) void fetchTaskDetail(prev)
       render()
     } else {
@@ -1237,6 +1375,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     state.queueFilter = ''
     state.queuePriority = ''
     if (state.surface === 'sidebar') {
+      if (state.activeTaskId) taskDetailWasActive.delete(state.activeTaskId)
+      if (state.activeRunLogId) runLogWasLive.delete(state.activeRunLogId)
       state.activeTaskId = null
       state.activeRunLogId = null
       state.taskHistory = []
@@ -2285,7 +2425,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         'div',
         { className: 'btn-group' },
         el('button', { className: 'btn', type: 'button', onClick: () => void copyText(runId, 'run ID') }, 'Copy ID'),
-        el('button', { className: 'btn mono', type: 'button', onClick: () => void fetchRunLogs(runId) }, '↻'),
+        el('button', { className: 'btn mono', type: 'button', onClick: () => void fetchRunLogs(runId, { force: true }) }, '↻'),
         state.surface === 'dashboard'
           ? el('button', { className: 'btn', type: 'button', onClick: closeRunLogs }, '✕')
           : null
@@ -2476,7 +2616,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       'div',
       { className: 'btn-group' },
       el('button', { className: 'btn', type: 'button', onClick: () => void copyText(taskId, taskId) }, 'Copy ID'),
-      el('button', { className: 'btn mono', type: 'button', onClick: () => void fetchTaskDetail(taskId) }, '↻'),
+      el('button', { className: 'btn mono', type: 'button', onClick: () => void fetchTaskDetail(taskId, { force: true }) }, '↻'),
       state.surface === 'dashboard'
         ? el('button', { className: 'btn', type: 'button', onClick: closeTaskDetail }, '✕')
         : null
