@@ -4754,12 +4754,39 @@ test('BoardClient uses keep-alive HTTP transport with socket reuse, quota bucket
     // Config helpers match quota provider, proxy bypass, and missing-token fallback
     const cfg = resolveBoardHttpConfig(tmp, {})
     assert.deepEqual(cfg, { baseUrl, token: 'test-device-token', quotaProvider: 'antigravity' })
+    const noConfigCfg = resolveBoardHttpConfig(join(tmp, 'empty-home'), {
+      BOARD_SERVER: baseUrl,
+      BOARD_TOKEN: 'env-token'
+    })
+    assert.deepEqual(noConfigCfg, { baseUrl, token: 'env-token', quotaProvider: 'antigravity' })
     assert.equal(resolveBoardHttpConfig(tmp, { HTTP_PROXY: 'http://proxy.local:8080' }), null)
     assert.ok(
       resolveBoardHttpConfig(tmp, { HTTP_PROXY: 'http://proxy.local:8080', NO_PROXY: '127.0.0.1' })
     )
+    assert.equal(detectBoardQuotaProvider(''), 'antigravity')
+    assert.equal(detectBoardQuotaProvider('[thread_model]\nprovider = "antigravity"\n'), 'antigravity')
+    assert.equal(detectBoardQuotaProvider('[thread_model]\nprovider = "unknown-provider"\n'), 'antigravity')
     assert.equal(detectBoardQuotaProvider('[thread_model]\nprovider = "codex"\n'), 'openai')
-    assert.equal(detectBoardQuotaProvider('[acp_runner]\nmodel = "claude-sonnet"\n'), 'anthropic')
+    assert.equal(detectBoardQuotaProvider('[acp_runner]\nmodel = "gpt-5"\n'), 'openai')
+    assert.equal(detectBoardQuotaProvider('[acp_runner]\nmodel = "gemini-3"\n'), 'antigravity')
+    assert.equal(detectBoardQuotaProvider('[acp_runner]\nmodel = "other-model"\n'), 'antigravity')
+
+    // Empty matched bucket in /v1/usage/buckets returns null without falling back to legacy /v1/usage
+    const emptyBucketUrls: string[] = []
+    const emptyBucketClient = new BoardClient(defaultCliRunner, tmp, {
+      httpConfig: { baseUrl, token: 'test-device-token', quotaProvider: 'antigravity' },
+      httpGet: async (url) => {
+        emptyBucketUrls.push(url)
+        if (url.endsWith('/v1/usage/buckets')) {
+          return [{ provider: 'antigravity', account: 'default', device: 'dev-workstation' }]
+        }
+        return []
+      }
+    })
+    const emptyBucketSnap = await emptyBucketClient.fetchSnapshot('/nonexistent/board-should-not-run')
+    assert.equal(emptyBucketSnap.usage, null)
+    assert.ok(emptyBucketUrls.some((u) => u.endsWith('/v1/usage/buckets')))
+    assert.ok(!emptyBucketUrls.some((u) => u.endsWith('/v1/usage')))
 
     // Run two full snapshots over default keep-alive HTTP transport (16 HTTP requests total)
     client = new BoardClient(defaultCliRunner, tmp, { env: {} })
