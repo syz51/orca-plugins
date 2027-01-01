@@ -172,12 +172,12 @@ function liveTimeEl(
   prefix = ''
 ): HTMLElement {
   const attrs: Record<string, string | undefined> = { className }
-  if (iso) {
+  const formatted = iso ? formatLiveTime(kind, iso) : ''
+  if (iso && formatted) {
     attrs['data-live-kind'] = kind
     attrs['data-live-iso'] = iso
     if (prefix) attrs['data-live-prefix'] = prefix
   }
-  const formatted = iso ? formatLiveTime(kind, iso) : ''
   return el('span', attrs, formatted ? `${prefix}${formatted}` : '')
 }
 
@@ -603,7 +603,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       const kind = node.getAttribute('data-live-kind') as LiveTimeKind | null
       if (!iso || !kind) return
       const prefix = node.getAttribute('data-live-prefix') ?? ''
-      const next = `${prefix}${formatLiveTime(kind, iso, nowMs)}`
+      const formatted = formatLiveTime(kind, iso, nowMs)
+      const next = formatted ? `${prefix}${formatted}` : ''
       if (node.textContent !== next) {
         node.textContent = next
       }
@@ -2265,6 +2266,13 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         )
         .join(' · ') || 'No runners'
 
+    const renderQuotaValue = (pct: number | null, resetsAt: string | null | undefined): HTMLElement => {
+      if (pct === null) return el('span', { className: 'mono' }, '--')
+      return formatLiveTime('countdown', resetsAt)
+        ? liveTimeEl('countdown', resetsAt, 'mono', `${pct}% · `)
+        : el('span', { className: 'mono' }, `${pct}%`)
+    }
+
     return el(
       'button',
       {
@@ -2285,9 +2293,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
             style: `display:block;width:${Math.max(fhPct ? 6 : 0, Math.min(100, fhPct ?? 0))}%`
           })
         ),
-        fhPct !== null
-          ? liveTimeEl('countdown', fh?.resetsAt, 'mono', `${fhPct}% · `)
-          : el('span', { className: 'mono' }, '--')
+        renderQuotaValue(fhPct, fh?.resetsAt)
       ),
       el('span', { className: 'tele-sep' }),
       el(
@@ -2302,9 +2308,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
             style: `display:block;width:${Math.max(sdPct ? 6 : 0, Math.min(100, sdPct ?? 0))}%`
           })
         ),
-        sdPct !== null
-          ? liveTimeEl('countdown', sd?.resetsAt, 'mono', `${sdPct}% · `)
-          : el('span', { className: 'mono' }, '--')
+        renderQuotaValue(sdPct, sd?.resetsAt)
       ),
       el('span', { className: 'tele-sep' }),
       el('span', { className: 'tele-item mono' }, runnerText)
