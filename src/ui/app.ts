@@ -1413,12 +1413,12 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     state.scope = nextScope
     state.queueFilter = ''
     state.queuePriority = ''
+    if (state.activeTaskId) taskDetailWasActive.delete(state.activeTaskId)
+    if (state.activeRunLogId) runLogWasLive.delete(state.activeRunLogId)
+    state.activeTaskId = null
+    state.activeRunLogId = null
+    state.taskHistory = []
     if (state.surface === 'sidebar') {
-      if (state.activeTaskId) taskDetailWasActive.delete(state.activeTaskId)
-      if (state.activeRunLogId) runLogWasLive.delete(state.activeRunLogId)
-      state.activeTaskId = null
-      state.activeRunLogId = null
-      state.taskHistory = []
       if (nextScope === 'asks') state.sidebarTab = 'asks'
       else if (nextScope === 'fleet') state.sidebarTab = 'fleet'
       else if (nextScope === 'all') state.sidebarTab = 'now'

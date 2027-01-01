@@ -15174,3 +15174,335 @@ test('clicking a run row inside Task Detail Drawer opens Run Logs without re-fet
     sb.cleanup()
   }
 })
+
+test('selectScope via fleet.focusScope closes open Dashboard and Sidebar drawers, clears taskHistory, and renders the target scope', async () => {
+  const taskDetailCalls: string[] = []
+  const runLogCalls: string[] = []
+  const boardDetailCalls: string[] = []
+
+  const liveRun = {
+    id: 'run-live-scope-1',
+    board: 'agent-board',
+    taskId: 'agent-board-90',
+    title: 'work agent-board-90 Live drawer task',
+    kind: 'worker',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'dev-workstation',
+    state: 'running',
+    startedAt: '2026-12-30T10:00:00Z',
+    updatedAt: '2026-12-30T10:01:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  }
+
+  const tasklessLiveRun = {
+    id: 'run-taskless-scope-2',
+    board: 'agent-board',
+    taskId: null,
+    title: 'goal review agent-board Routine check',
+    kind: 'review',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'dev-workstation',
+    state: 'succeeded',
+    startedAt: '2026-12-30T09:50:00Z',
+    updatedAt: '2026-12-30T09:55:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  }
+
+  const makeSnap = (runState: string, updatedAt: number): FleetStatePayload =>
+    makeUiSnapshot({
+      updatedAt,
+      snapshot: {
+        ...makeUiSnapshot().snapshot,
+        runs: [{ ...liveRun, state: runState }, tasklessLiveRun],
+        asks: [
+          {
+            id: 901,
+            board: 'agent-board',
+            task: 'agent-board-90',
+            kind: 'action',
+            status: 'open',
+            question: 'Confirm scope switch ask',
+            options: ['Approve'],
+            agent: 'worker:90',
+            answer: null,
+            answeredAt: null,
+            answeredVia: null,
+            createdAt: '2026-12-30T10:00:00Z'
+          }
+        ],
+        activeTasks: [
+          {
+            ...makeUiTask('agent-board-90', 'Live drawer task'),
+            status: runState === 'running' ? 'doing' : 'done'
+          }
+        ],
+        devices: [
+          {
+            name: 'dev-workstation',
+            role: 'runner',
+            status: 'online',
+            preference: 10,
+            runners: ['acp'],
+            capabilities: ['orca'],
+            repos: [],
+            freeUnits: 8,
+            totalUnits: 12,
+            telemetryAt: null,
+            taints: []
+          }
+        ]
+      }
+    })
+
+  const makeHandler = () => (method: string, input: Record<string, unknown>) => {
+    if (method === 'fleet.snapshot') return makeSnap('running', 1000)
+    if (method === 'fleet.taskDetail') {
+      const taskId = String(input.taskId)
+      taskDetailCalls.push(taskId)
+      const base = makeUiTaskDetail(taskId, `Detail for ${taskId}`)
+      if (taskId === 'agent-board-90' && base.detail) {
+        base.detail.parent = 'agent-board-parent'
+      }
+      return base
+    }
+    if (method === 'fleet.runs') {
+      if (input.taskId === 'agent-board-90') {
+        return { runs: [liveRun], error: null } satisfies RunsListPayload
+      }
+      return { runs: [liveRun, tasklessLiveRun], error: null } satisfies RunsListPayload
+    }
+    if (method === 'fleet.runLogs') {
+      const runId = String(input.runId)
+      runLogCalls.push(runId)
+      return {
+        runId,
+        events: [
+          {
+            seq: 1,
+            runId,
+            kind: 'phase',
+            at: '2026-12-30T10:01:00Z',
+            summary: `Log event for ${runId}`,
+            meta: {}
+          }
+        ],
+        error: null
+      } satisfies RunLogsPayload
+    }
+    if (method === 'fleet.boardDetail') {
+      const board = String(input.board)
+      boardDetailCalls.push(board)
+      return {
+        board,
+        tasks: [makeUiTask('agent-board-91', 'Board zoom target task', board)],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    return {}
+  }
+
+  // 1. Dashboard: Task Detail Drawer with populated taskHistory is dismissed by fleet.focusScope -> fleet
+  const dash = mountUiHarness('dashboard', makeHandler())
+  try {
+    await flushMicrotasks()
+
+    const openTaskFromLiveRow = async () => {
+      const taskBtn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.includes('agent-board-90'))
+      assert.ok(taskBtn, 'expected button to open agent-board-90 Task Detail')
+      taskBtn.click()
+      await flushMicrotasks()
+    }
+
+    await openTaskFromLiveRow()
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Detail for agent-board-90'),
+      'expected Task Detail Drawer open for agent-board-90'
+    )
+
+    // Navigate to linked parent task so taskHistory = ['agent-board-90']
+    const parentLink = dash.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('agent-board-parent'))
+    assert.ok(parentLink, 'expected parent task link inside Task Detail Drawer')
+    parentLink.click()
+    await flushMicrotasks()
+
+    const overlayBeforeFocus = dash.doc.root.querySelector('.detail-overlay')!
+    assert.ok(overlayBeforeFocus.textContent.includes('Detail for agent-board-parent'))
+    assert.ok(
+      overlayBeforeFocus
+        .findAll((el) => el.tagName === 'BUTTON')
+        .some((el) => el.textContent.includes('← Back')),
+      'expected ← Back button when taskHistory is non-empty'
+    )
+
+    // External navigation (e.g. Quota status-bar pill -> fleet)
+    dash.emit('fleet.focusScope', { scope: 'fleet', surface: 'dashboard' })
+    await flushMicrotasks()
+
+    assert.equal(
+      dash.doc.root.querySelector('.detail-overlay'),
+      null,
+      'fleet.focusScope must dismiss open Dashboard Task Detail Drawer'
+    )
+    assert.ok(
+      dash.doc.root.textContent.includes('Fleet Devices'),
+      'Dashboard must render target fleet scope'
+    )
+
+    // Switch back to all and open agent-board-90 again: taskHistory must have been cleared (no ← Back)
+    dash.emit('fleet.focusScope', { scope: 'all', surface: 'dashboard' })
+    await flushMicrotasks()
+    await openTaskFromLiveRow()
+
+    const reopenedOverlay = dash.doc.root.querySelector('.detail-overlay')!
+    assert.ok(reopenedOverlay.textContent.includes('Detail for agent-board-90'))
+    assert.equal(
+      reopenedOverlay
+        .findAll((el) => el.tagName === 'BUTTON')
+        .some((el) => el.textContent.includes('← Back')),
+      false,
+      'taskHistory must be cleared by selectScope so reopened Task Detail has no stale ← Back button'
+    )
+
+    // 2. Dashboard: Run Log Drawer opened on top of Task Detail Drawer (both activeTaskId & activeRunLogId set)
+    //    must both be cleared by fleet.focusScope -> asks
+    const drawerRunRow = reopenedOverlay
+      .findAll((el) => el.tagName === 'DIV' && el.className.includes('compact-row'))
+      .find((el) => el.textContent.includes('Live drawer task'))
+    assert.ok(drawerRunRow, 'expected run row inside Task Detail Drawer')
+    drawerRunRow.click()
+    await flushMicrotasks()
+
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Log event for run-live-scope-1'),
+      'expected Run Log Drawer open on top of Task Detail Drawer'
+    )
+
+    const taskDetailCallsBeforeAsks = taskDetailCalls.length
+    const runLogCallsBeforeAsks = runLogCalls.length
+
+    // External navigation (e.g. Sidebar Full -> asks)
+    dash.emit('fleet.focusScope', { scope: 'asks', surface: 'dashboard' })
+    await flushMicrotasks()
+
+    assert.equal(
+      dash.doc.root.querySelector('.detail-overlay'),
+      null,
+      'fleet.focusScope must clear both activeRunLogId and activeTaskId so no stale .detail-overlay remains'
+    )
+    assert.ok(
+      dash.doc.root.textContent.includes('Confirm scope switch ask'),
+      'Dashboard must render target asks scope'
+    )
+
+    // Transitioning the previously-open run/task to terminal via fleet.updated must not re-fetch closed drawers
+    dash.emit('fleet.updated', makeSnap('succeeded', 2000))
+    await flushMicrotasks()
+    assert.equal(
+      taskDetailCalls.length,
+      taskDetailCallsBeforeAsks,
+      'closed Task Detail Drawer must not refresh on subsequent fleet.updated'
+    )
+    assert.equal(
+      runLogCalls.length,
+      runLogCallsBeforeAsks,
+      'closed Run Log Drawer must not refresh on subsequent fleet.updated'
+    )
+
+    // 3. Dashboard: standalone Run Log Drawer dismissed by fleet.focusScope -> board zoom
+    dash.emit('fleet.focusScope', { scope: 'all', surface: 'dashboard' })
+    await flushMicrotasks()
+
+    const tasklessRow = dash.doc.root
+      .findAll((el) => el.tagName === 'DIV' && el.className.includes('compact-row'))
+      .find((el) => el.textContent.includes('Routine check'))
+    assert.ok(tasklessRow, 'expected taskless run row in All Fleet')
+    tasklessRow.click()
+    await flushMicrotasks()
+
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Log event for run-taskless-scope-2'),
+      'expected standalone Run Log Drawer open'
+    )
+
+    dash.emit('fleet.focusScope', { scope: 'agent-board', surface: 'dashboard' })
+    await flushMicrotasks()
+
+    assert.equal(
+      dash.doc.root.querySelector('.detail-overlay'),
+      null,
+      'fleet.focusScope to board scope must dismiss open Run Log Drawer'
+    )
+    assert.deepEqual(boardDetailCalls, ['agent-board'])
+    assert.ok(
+      dash.doc.root.textContent.includes('Board zoom target task'),
+      'Dashboard must render target board zoom scope'
+    )
+  } finally {
+    dash.cleanup()
+  }
+
+  // 4. Sidebar: drawer closing and taskHistory reset on selectScope remain intact
+  const sb = mountUiHarness('sidebar', makeHandler())
+  try {
+    await flushMicrotasks()
+
+    const openSbTask = async () => {
+      const card = sb.doc.root
+        .findAll((el) => el.tagName === 'DIV' && el.className.includes('card-clickable'))
+        .find((el) => el.textContent.includes('Live drawer task'))
+      assert.ok(card, 'expected live work card in Sidebar')
+      card.click()
+      await flushMicrotasks()
+    }
+
+    await openSbTask()
+    assert.ok(sb.doc.root.textContent.includes('Detail for agent-board-90'))
+
+    const sbParent = sb.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('agent-board-parent'))
+    assert.ok(sbParent, 'expected parent link in Sidebar Task Detail')
+    sbParent.click()
+    await flushMicrotasks()
+    assert.ok(sb.doc.root.textContent.includes('Detail for agent-board-parent'))
+
+    sb.emit('fleet.focusScope', { scope: 'asks', surface: 'sidebar' })
+    await flushMicrotasks()
+
+    assert.ok(
+      !sb.doc.root.textContent.includes('Detail for agent-board-parent'),
+      'Sidebar fleet.focusScope must dismiss open Task Detail view'
+    )
+    assert.ok(
+      sb.doc.root.textContent.includes('Confirm scope switch ask'),
+      'Sidebar must switch to asks tab'
+    )
+
+    sb.emit('fleet.focusScope', { scope: 'all', surface: 'sidebar' })
+    await flushMicrotasks()
+    await openSbTask()
+    assert.equal(
+      sb.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .some((el) => el.textContent.includes('← Back')),
+      false,
+      'Sidebar selectScope must clear taskHistory'
+    )
+  } finally {
+    sb.cleanup()
+  }
+})
