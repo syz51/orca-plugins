@@ -15761,3 +15761,261 @@ test('Runs & Logs falls back to snapshot runs on runsList error and omits empty-
     dashEmpty.cleanup()
   }
 })
+
+test('onDocumentKeyDown ignores IME-composing Escape, /, and Ctrl+Space while preserving non-composing behavior', async () => {
+  const liveRun = {
+    id: 'run-ime-esc-1',
+    board: 'agent-board',
+    taskId: 'agent-board-95',
+    title: 'work agent-board-95 IME Escape test task',
+    kind: 'worker',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'dev-workstation',
+    state: 'running',
+    startedAt: '2026-12-30T10:00:00Z',
+    updatedAt: '2026-12-30T10:01:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  }
+
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          runs: [liveRun],
+          activeTasks: [{ ...makeUiTask('agent-board-95', 'IME Escape test task'), status: 'doing' }]
+        }
+      })
+    }
+    if (method === 'fleet.search') {
+      return {
+        query: String(input.query),
+        board: input.board ? String(input.board) : null,
+        tasks: [makeUiTask('agent-board-95', 'IME Escape test task')],
+        error: null
+      } satisfies SearchResultPayload
+    }
+    if (method === 'fleet.taskDetail') {
+      return makeUiTaskDetail(String(input.taskId), `Detail for ${String(input.taskId)}`)
+    }
+    if (method === 'fleet.runs') {
+      return { runs: [liveRun], error: null } satisfies RunsListPayload
+    }
+    if (method === 'fleet.runLogs') {
+      const runId = String(input.runId)
+      return {
+        runId,
+        events: [
+          {
+            seq: 1,
+            runId,
+            kind: 'phase',
+            at: '2026-12-30T10:01:00Z',
+            summary: `Log event for ${runId}`,
+            meta: {}
+          }
+        ],
+        error: null
+      } satisfies RunLogsPayload
+    }
+    if (method === 'fleet.toggleDashboard') {
+      return { ok: true, message: 'toggled' } satisfies ActionResult
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    // 1. Global / shortcut: IME-composing events must not preventDefault or focus #af-global-search
+    dash.doc.activeElement = null
+    let slashPrevented = false
+    dash.doc.dispatchEvent('keydown', {
+      key: '/',
+      isComposing: true,
+      preventDefault: () => {
+        slashPrevented = true
+      }
+    })
+    dash.doc.dispatchEvent('keydown', {
+      key: '/',
+      isComposing: false,
+      keyCode: 229,
+      preventDefault: () => {
+        slashPrevented = true
+      }
+    })
+    assert.equal(slashPrevented, false, 'IME-composing / must not call preventDefault')
+    assert.equal(dash.doc.activeElement, null, 'IME-composing / must not focus #af-global-search')
+
+    // Non-composing / still focuses #af-global-search
+    dash.doc.dispatchEvent('keydown', {
+      key: '/',
+      isComposing: false,
+      keyCode: 191,
+      preventDefault: () => {
+        slashPrevented = true
+      }
+    })
+    const quickSearch = dash.doc.getElementById('af-global-search')
+    assert.ok(quickSearch, 'expected topbar quick search input')
+    assert.equal(slashPrevented, true, 'non-composing / should call preventDefault')
+    assert.equal(dash.doc.activeElement, quickSearch, 'non-composing / should focus #af-global-search')
+
+    // Enter Search scope, then open Task Detail Drawer, then open Run Log Drawer on top
+    quickSearch.value = 'IME Escape'
+    quickSearch.dispatchEvent('input')
+    quickSearch.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+    assert.ok(dash.doc.getElementById('af-search-page-input'), 'expected Search scope open')
+
+    const searchResultRow = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.split(/\s+/).includes('compact-row'))
+      .find((el) => el.textContent.includes('agent-board-95'))
+    assert.ok(searchResultRow, 'expected search result row for agent-board-95')
+    searchResultRow.click()
+    await flushMicrotasks()
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Detail for agent-board-95'),
+      'expected Task Detail Drawer open on top of Search scope'
+    )
+
+    const drawerRunRow = dash.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'DIV' && el.className.includes('compact-row'))
+      .find((el) => el.textContent.includes('IME Escape test task'))
+    assert.ok(drawerRunRow, 'expected run row inside Task Detail Drawer')
+    drawerRunRow.click()
+    await flushMicrotasks()
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Log event for run-ime-esc-1'),
+      'expected Run Log Drawer open on top of Task Detail Drawer'
+    )
+
+    // 2. Run Log Drawer: IME-composing Escape must not close Run Log Drawer (while focused in steer input)
+    const steerBtn = dash.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Steer')
+    assert.ok(steerBtn, 'expected Steer button in Run Log Drawer')
+    steerBtn.click()
+    await flushMicrotasks()
+
+    const runLogSteerInput = dash.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.attributes.get('placeholder') ?? '').startsWith('Send instruction to '))
+    assert.ok(runLogSteerInput, 'expected Steer input in Run Log Drawer')
+    runLogSteerInput.focus()
+
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: true })
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 229 })
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Log event for run-ime-esc-1'),
+      'IME-composing Escape must not close Run Log Drawer'
+    )
+
+    // Non-composing Escape closes Run Log Drawer, revealing Task Detail Drawer underneath
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 27 })
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Detail for agent-board-95'),
+      'non-composing Escape should close Run Log Drawer and reveal Task Detail Drawer'
+    )
+
+    // 3. Task Detail Drawer: IME-composing Escape must not close Task Detail Drawer (while focused in note input)
+    const noteInput = dash.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'INPUT')
+      .find((el) => (el.attributes.get('placeholder') ?? '').startsWith('Add a note to agent-board-95'))
+    assert.ok(noteInput, 'expected Task Detail note input')
+    noteInput.focus()
+
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: true })
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 229 })
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Detail for agent-board-95'),
+      'IME-composing Escape must not close Task Detail Drawer'
+    )
+
+    // Non-composing Escape closes Task Detail Drawer, revealing Search scope underneath
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 27 })
+    assert.equal(
+      dash.doc.root.querySelector('.detail-overlay'),
+      null,
+      'non-composing Escape should close Task Detail Drawer'
+    )
+    assert.ok(
+      dash.doc.getElementById('af-search-page-input'),
+      'Search scope should remain open after closing Task Detail Drawer'
+    )
+
+    // 4. Search scope: IME-composing Escape must not close Search scope
+    dash.doc.activeElement = null
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: true })
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 229 })
+    assert.ok(
+      dash.doc.getElementById('af-search-page-input'),
+      'IME-composing Escape must not close Search scope'
+    )
+
+    // Non-composing Escape closes Search scope back to previous scope (all)
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 27 })
+    assert.equal(
+      dash.doc.getElementById('af-search-page-input'),
+      null,
+      'non-composing Escape should close Search scope'
+    )
+
+    // 5. Ctrl+Space remains guarded against IME composition and still toggles when non-composing
+    let togglePrevented = false
+    dash.doc.dispatchEvent('keydown', {
+      key: ' ',
+      code: 'Space',
+      ctrlKey: true,
+      isComposing: true,
+      preventDefault: () => {
+        togglePrevented = true
+      }
+    })
+    dash.doc.dispatchEvent('keydown', {
+      key: ' ',
+      code: 'Space',
+      ctrlKey: true,
+      isComposing: false,
+      keyCode: 229,
+      preventDefault: () => {
+        togglePrevented = true
+      }
+    })
+    await flushMicrotasks()
+    assert.equal(togglePrevented, false, 'IME-composing Ctrl+Space must not call preventDefault')
+    assert.deepEqual(
+      dash.requests.filter((r) => r.method === 'fleet.toggleDashboard'),
+      [],
+      'IME-composing Ctrl+Space must not request fleet.toggleDashboard'
+    )
+
+    dash.doc.dispatchEvent('keydown', {
+      key: ' ',
+      code: 'Space',
+      ctrlKey: true,
+      isComposing: false,
+      keyCode: 32,
+      preventDefault: () => {
+        togglePrevented = true
+      }
+    })
+    await flushMicrotasks()
+    assert.equal(togglePrevented, true, 'non-composing Ctrl+Space should call preventDefault')
+    assert.equal(
+      dash.requests.filter((r) => r.method === 'fleet.toggleDashboard').length,
+      1,
+      'non-composing Ctrl+Space should request fleet.toggleDashboard'
+    )
+  } finally {
+    dash.cleanup()
+  }
+})

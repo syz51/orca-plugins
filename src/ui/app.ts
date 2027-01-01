@@ -630,9 +630,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   }
 
   const onDocumentKeyDown = (ev: KeyboardEvent): void => {
-    if (disposed) return
+    if (disposed || isImeComposingKeyEvent(ev)) return
     if (
-      !isImeComposingKeyEvent(ev) &&
       !ev.repeat &&
       ev.ctrlKey &&
       !ev.metaKey &&
