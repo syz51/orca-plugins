@@ -16316,3 +16316,468 @@ test('openExternal refuses non-http(s) URLs with an error toast and opens valid 
     validDash.cleanup()
   }
 })
+
+test('onDocumentKeyDown ignores / shortcut while Task Detail or Run Log drawer is open and focuses/selects #af-global-search when closed', async () => {
+  const liveRun = {
+    id: 'run-slash-drawer-1',
+    board: 'agent-board',
+    taskId: 'agent-board-96',
+    title: 'work agent-board-96 Slash shortcut drawer task',
+    kind: 'worker',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'dev-workstation',
+    state: 'running',
+    startedAt: '2026-12-30T10:00:00Z',
+    updatedAt: '2026-12-30T10:01:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  }
+
+  const tasklessLiveRun = {
+    ...liveRun,
+    id: 'run-slash-taskless-2',
+    taskId: null,
+    title: 'Standalone slash run'
+  }
+
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          runs: [liveRun, tasklessLiveRun],
+          activeTasks: [{ ...makeUiTask('agent-board-96', 'Slash shortcut drawer task'), status: 'doing' }]
+        }
+      })
+    }
+    if (method === 'fleet.taskDetail') {
+      return makeUiTaskDetail(String(input.taskId), `Detail for ${String(input.taskId)}`)
+    }
+    if (method === 'fleet.runs') {
+      if (input.taskId === 'agent-board-96') {
+        return { runs: [liveRun], error: null } satisfies RunsListPayload
+      }
+      return { runs: [liveRun, tasklessLiveRun], error: null } satisfies RunsListPayload
+    }
+    if (method === 'fleet.runLogs') {
+      const runId = String(input.runId)
+      return {
+        runId,
+        events: [
+          {
+            seq: 1,
+            runId,
+            kind: 'phase',
+            at: '2026-12-30T10:01:00Z',
+            summary: `Log event for ${runId}`,
+            meta: {}
+          }
+        ],
+        error: null
+      } satisfies RunLogsPayload
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const dispatchSlash = () => {
+      const input = dash.doc.getElementById('af-global-search')
+      assert.ok(input, 'expected #af-global-search mounted in Dashboard topbar')
+      let selected = false
+      const origSelect = input.select.bind(input)
+      input.select = () => {
+        selected = true
+        origSelect()
+      }
+      let prevented = false
+      dash.doc.dispatchEvent('keydown', {
+        key: '/',
+        isComposing: false,
+        keyCode: 191,
+        preventDefault: () => {
+          prevented = true
+        }
+      })
+      return { input, prevented, selected }
+    }
+
+    // 1. No drawer open: / focuses and selects #af-global-search and calls preventDefault()
+    dash.doc.activeElement = null
+    const closedBefore = dispatchSlash()
+    assert.equal(closedBefore.prevented, true, '/ with no drawer open should call preventDefault()')
+    assert.equal(
+      dash.doc.activeElement,
+      closedBefore.input,
+      '/ with no drawer open should focus #af-global-search'
+    )
+    assert.equal(closedBefore.selected, true, '/ with no drawer open should select #af-global-search')
+
+    // 2. Task Detail Drawer open (activeTaskId set): / is ignored
+    const taskCard = dash.doc.root
+      .findAll((el) => el.tagName === 'DIV' && el.className.includes('card'))
+      .find((el) => el.textContent.includes('Slash shortcut drawer task'))
+    assert.ok(taskCard, 'expected live work card to open agent-board-96 Task Detail Drawer')
+    taskCard.click()
+    await flushMicrotasks()
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Detail for agent-board-96'),
+      'expected Task Detail Drawer open'
+    )
+
+    dash.doc.activeElement = null
+    const withTaskDrawer = dispatchSlash()
+    assert.equal(
+      withTaskDrawer.prevented,
+      false,
+      '/ while Task Detail Drawer is open must not call preventDefault()'
+    )
+    assert.equal(
+      dash.doc.activeElement,
+      null,
+      '/ while Task Detail Drawer is open must not focus #af-global-search'
+    )
+    assert.equal(
+      withTaskDrawer.selected,
+      false,
+      '/ while Task Detail Drawer is open must not select #af-global-search'
+    )
+
+    // 3. Run Log Drawer opened on top of Task Detail Drawer (both activeRunLogId & activeTaskId set): / is ignored
+    const drawerRunRow = dash.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'DIV' && el.className.includes('compact-row'))
+      .find((el) => el.textContent.includes('Slash shortcut drawer task'))
+    assert.ok(drawerRunRow, 'expected run row inside Task Detail Drawer')
+    drawerRunRow.click()
+    await flushMicrotasks()
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Log event for run-slash-drawer-1'),
+      'expected Run Log Drawer open on top of Task Detail Drawer'
+    )
+
+    dash.doc.activeElement = null
+    const withStackedDrawers = dispatchSlash()
+    assert.equal(
+      withStackedDrawers.prevented,
+      false,
+      '/ while stacked Run Log Drawer is open must not call preventDefault()'
+    )
+    assert.equal(
+      dash.doc.activeElement,
+      null,
+      '/ while stacked Run Log Drawer is open must not focus #af-global-search'
+    )
+    assert.equal(withStackedDrawers.selected, false)
+
+    // Close both drawers via Escape
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 27 })
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 27 })
+    assert.equal(dash.doc.root.querySelector('.detail-overlay'), null)
+
+    // 4. Standalone Run Log Drawer open (only activeRunLogId set): / is ignored
+    const tasklessCard = dash.doc.root
+      .findAll((el) => el.tagName === 'DIV' && el.className.includes('card'))
+      .find((el) => el.textContent.includes('Standalone slash run'))
+    assert.ok(tasklessCard, 'expected taskless live run card in Dashboard')
+    tasklessCard.click()
+    await flushMicrotasks()
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Log event for run-slash-taskless-2'),
+      'expected standalone Run Log Drawer open'
+    )
+
+    dash.doc.activeElement = null
+    const withStandaloneRunLog = dispatchSlash()
+    assert.equal(
+      withStandaloneRunLog.prevented,
+      false,
+      '/ while standalone Run Log Drawer is open must not call preventDefault()'
+    )
+    assert.equal(
+      dash.doc.activeElement,
+      null,
+      '/ while standalone Run Log Drawer is open must not focus #af-global-search'
+    )
+    assert.equal(withStandaloneRunLog.selected, false)
+
+    // 5. Close standalone Run Log Drawer: / works again
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 27 })
+    assert.equal(dash.doc.root.querySelector('.detail-overlay'), null)
+
+    dash.doc.activeElement = null
+    const closedAfter = dispatchSlash()
+    assert.equal(closedAfter.prevented, true, '/ after closing drawers should call preventDefault()')
+    assert.equal(
+      dash.doc.activeElement,
+      closedAfter.input,
+      '/ after closing drawers should focus #af-global-search'
+    )
+    assert.equal(closedAfter.selected, true, '/ after closing drawers should select #af-global-search')
+  } finally {
+    dash.cleanup()
+  }
+})
+
+test('runGlobalSearch dismisses open Task Detail and Run Log drawers and clears taskHistory and live-tracking maps', async () => {
+  const liveRun = {
+    id: 'run-search-dismiss-1',
+    board: 'agent-board',
+    taskId: 'agent-board-97',
+    title: 'work agent-board-97 Search drawer dismiss task',
+    kind: 'worker',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'dev-workstation',
+    state: 'running',
+    startedAt: '2026-12-30T10:00:00Z',
+    updatedAt: '2026-12-30T10:01:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  }
+
+  const tasklessLiveRun = {
+    ...liveRun,
+    id: 'run-search-taskless-2',
+    taskId: null,
+    title: 'Standalone search dismiss run'
+  }
+
+  const taskDetailCalls: string[] = []
+  const runLogCalls: string[] = []
+  const searchQueries: string[] = []
+
+  const makeSnap = (runState: 'running' | 'succeeded', updatedAt: number): FleetStatePayload =>
+    makeUiSnapshot({
+      updatedAt,
+      snapshot: {
+        ...makeUiSnapshot().snapshot,
+        runs: [
+          { ...liveRun, state: runState },
+          { ...tasklessLiveRun, state: runState }
+        ],
+        activeTasks:
+          runState === 'running'
+            ? [
+                { ...makeUiTask('agent-board-97', 'Search drawer dismiss task'), status: 'doing' },
+                { ...makeUiTask('agent-board-parent-97', 'Search parent task'), status: 'doing' }
+              ]
+            : []
+      }
+    })
+
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return makeSnap('running', 1000)
+    if (method === 'fleet.taskDetail') {
+      const taskId = String(input.taskId)
+      taskDetailCalls.push(taskId)
+      const base = makeUiTaskDetail(taskId, `Detail for ${taskId}`)
+      if (taskId === 'agent-board-97' && base.detail) {
+        base.detail.parent = 'agent-board-parent-97'
+      }
+      return base
+    }
+    if (method === 'fleet.runs') {
+      if (input.taskId === 'agent-board-97' || input.taskId === 'agent-board-parent-97') {
+        return { runs: [liveRun], error: null } satisfies RunsListPayload
+      }
+      return { runs: [liveRun, tasklessLiveRun], error: null } satisfies RunsListPayload
+    }
+    if (method === 'fleet.runLogs') {
+      const runId = String(input.runId)
+      runLogCalls.push(runId)
+      return {
+        runId,
+        events: [
+          {
+            seq: 1,
+            runId,
+            kind: 'phase',
+            at: '2026-12-30T10:01:00Z',
+            summary: `Log event for ${runId}`,
+            meta: {}
+          }
+        ],
+        error: null
+      } satisfies RunLogsPayload
+    }
+    if (method === 'fleet.search') {
+      const query = String(input.query)
+      searchQueries.push(query)
+      return {
+        query,
+        board: input.board ? String(input.board) : null,
+        tasks: [makeUiTask('agent-board-97', 'Search drawer dismiss task')],
+        error: null
+      } satisfies SearchResultPayload
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    // 1. Open Task Detail Drawer -> navigate to parent (populates taskHistory) -> open Run Log Drawer on top
+    const taskCard = dash.doc.root
+      .findAll((el) => el.tagName === 'DIV' && el.className.includes('card'))
+      .find((el) => el.textContent.includes('Search drawer dismiss task'))
+    assert.ok(taskCard, 'expected live work card to open agent-board-97 Task Detail')
+    taskCard.click()
+    await flushMicrotasks()
+
+    const parentLink = dash.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('agent-board-parent-97'))
+    assert.ok(parentLink, 'expected parent link inside Task Detail Drawer')
+    parentLink.click()
+    await flushMicrotasks()
+
+    assert.ok(
+      dash.doc.root
+        .querySelector('.detail-overlay')!
+        .findAll((el) => el.tagName === 'BUTTON')
+        .some((el) => el.textContent.includes('← Back')),
+      'expected ← Back button while taskHistory is non-empty'
+    )
+
+    const drawerRunRow = dash.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'DIV' && el.className.includes('compact-row'))
+      .find((el) => el.textContent.includes('Search drawer dismiss task'))
+    assert.ok(drawerRunRow, 'expected run row inside Task Detail Drawer')
+    drawerRunRow.click()
+    await flushMicrotasks()
+
+    assert.ok(
+      dash.doc.root
+        .querySelector('.detail-overlay')!
+        .textContent.includes('Log event for run-search-dismiss-1'),
+      'expected Run Log Drawer open on top of Task Detail Drawer'
+    )
+
+    const taskDetailCallsBeforeSearch = taskDetailCalls.length
+    const runLogCallsBeforeSearch = runLogCalls.length
+
+    // Submit global search from topbar #af-global-search while both drawers are open
+    const quickSearch = dash.doc.getElementById('af-global-search')
+    assert.ok(quickSearch, 'expected #af-global-search in Dashboard topbar')
+    quickSearch.value = 'dismiss task'
+    quickSearch.dispatchEvent('input')
+    quickSearch.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+
+    assert.deepEqual(searchQueries, ['dismiss task'])
+    assert.equal(
+      dash.doc.root.querySelector('.detail-overlay'),
+      null,
+      'runGlobalSearch must dismiss both open Run Log and Task Detail drawers'
+    )
+    assert.ok(dash.doc.getElementById('af-search-page-input'), 'Dashboard must render Search scope')
+
+    // Transitioning previously-open task/run to terminal via fleet.updated must not re-fetch closed drawers
+    dash.emit('fleet.updated', makeSnap('succeeded', 2000))
+    await flushMicrotasks()
+    assert.equal(
+      taskDetailCalls.length,
+      taskDetailCallsBeforeSearch,
+      'closed Task Detail Drawer must not refresh on subsequent fleet.updated'
+    )
+    assert.equal(
+      runLogCalls.length,
+      runLogCallsBeforeSearch,
+      'closed Run Log Drawer must not refresh on subsequent fleet.updated'
+    )
+
+    // Re-opening agent-board-97 from Search results must not have a stale ← Back button (taskHistory cleared)
+    const searchResultRow = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.split(/\s+/).includes('compact-row'))
+      .find((el) => el.textContent.includes('agent-board-97'))
+    assert.ok(searchResultRow, 'expected search result row for agent-board-97')
+    searchResultRow.click()
+    await flushMicrotasks()
+
+    const reopenedOverlay = dash.doc.root.querySelector('.detail-overlay')!
+    assert.ok(reopenedOverlay.textContent.includes('Detail for agent-board-97'))
+    assert.equal(
+      reopenedOverlay
+        .findAll((el) => el.tagName === 'BUTTON')
+        .some((el) => el.textContent.includes('← Back')),
+      false,
+      'runGlobalSearch must clear taskHistory so reopened Task Detail has no stale ← Back button'
+    )
+
+    // 2. Submitting search while already in search scope with a drawer open still dismisses the drawer
+    //    and preserves prevScopeBeforeSearch ('all')
+    const searchPageInput = dash.doc.getElementById('af-search-page-input')
+    assert.ok(searchPageInput, 'expected #af-search-page-input behind open drawer in search scope')
+    searchPageInput.value = 'second query'
+    searchPageInput.dispatchEvent('input')
+    searchPageInput.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+
+    assert.deepEqual(searchQueries, ['dismiss task', 'second query'])
+    assert.equal(
+      dash.doc.root.querySelector('.detail-overlay'),
+      null,
+      'runGlobalSearch must dismiss open drawer even when already in search scope'
+    )
+    assert.ok(dash.doc.getElementById('af-search-page-input'), 'should remain in search scope')
+
+    // Escape exits search scope back to prevScopeBeforeSearch ('all'), not stuck in 'search'
+    dash.doc.activeElement = null
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 27 })
+    assert.equal(
+      dash.doc.getElementById('af-search-page-input'),
+      null,
+      'Escape from search scope should return to prior non-search scope'
+    )
+
+    // 3. Standalone Run Log Drawer (activeRunLogId only) dismissed by runGlobalSearch
+    dash.emit('fleet.updated', makeSnap('running', 3000))
+    await flushMicrotasks()
+
+    const tasklessCard = dash.doc.root
+      .findAll((el) => el.tagName === 'DIV' && el.className.includes('card'))
+      .find((el) => el.textContent.includes('Standalone search dismiss run'))
+    assert.ok(tasklessCard, 'expected standalone live run card in All Fleet')
+    tasklessCard.click()
+    await flushMicrotasks()
+
+    assert.ok(
+      dash.doc.root
+        .querySelector('.detail-overlay')!
+        .textContent.includes('Log event for run-search-taskless-2'),
+      'expected standalone Run Log Drawer open'
+    )
+
+    const runLogCallsBeforeStandaloneSearch = runLogCalls.length
+    const topSearch = dash.doc.getElementById('af-global-search')
+    assert.ok(topSearch, 'expected #af-global-search in Dashboard topbar')
+    topSearch.value = 'third query'
+    topSearch.dispatchEvent('input')
+    topSearch.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+
+    assert.equal(
+      dash.doc.root.querySelector('.detail-overlay'),
+      null,
+      'runGlobalSearch must dismiss standalone Run Log Drawer'
+    )
+    assert.ok(dash.doc.getElementById('af-search-page-input'))
+
+    dash.emit('fleet.updated', makeSnap('succeeded', 4000))
+    await flushMicrotasks()
+    assert.equal(
+      runLogCalls.length,
+      runLogCallsBeforeStandaloneSearch,
+      'closed standalone Run Log Drawer must not refresh on subsequent fleet.updated'
+    )
+  } finally {
+    dash.cleanup()
+  }
+})
