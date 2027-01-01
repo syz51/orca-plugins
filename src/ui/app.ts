@@ -3036,7 +3036,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   function renderBoardZoomView(board: FleetBoard): HTMLElement {
     const snap = state.data!.snapshot
     const detail = state.boardDetail[board.slug]
-    const isLoading = state.loadingBoard === board.slug && (!detail || Boolean(detail.error))
+    const hasDetail = Boolean(detail && !detail.error)
+    const isLoading = state.loadingBoard === board.slug && !hasDetail
     const boardAsks = snap.asks.filter((a) => a.board === board.slug)
     const mergedActive = resolveBoardActiveTasks(
       board,
@@ -3080,13 +3081,13 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-blue' }), el('strong', {}, String(liveItems.length)), ' running'),
       el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-mauve' }), el('strong', {}, String(board.counts.review)), ' review'),
       el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-green' }), el('strong', {}, String(board.counts.ready)), ' ready'),
-      detail
+      hasDetail
         ? el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-peach' }), el('strong', {}, String(tiers.proposals.length)), ' proposals')
         : null,
-      detail
+      hasDetail
         ? el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-muted' }), el('strong', {}, String(backlogCount)), ' backlog')
         : null,
-      detail
+      hasDetail
         ? el('span', { className: 'health-stat' }, el('span', { className: 'dot dot-muted' }), el('strong', {}, String(tiers.icebox.length)), ' icebox')
         : null,
       board.counts.blocked > 0
@@ -3149,7 +3150,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
             }
           },
           tab.label,
-          detail
+          hasDetail
             ? el('span', { className: 'pill pill-muted mono' }, String(tab.count))
             : null
         )
@@ -3665,7 +3666,10 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
 
   function renderRunsView(): HTMLElement {
     const stack = el('div', { className: 'col-stack' })
-    const runs = state.runsList?.runs ?? state.data?.snapshot.runs ?? []
+    const runs =
+      state.runsList && !state.runsList.error
+        ? state.runsList.runs
+        : state.data?.snapshot.runs ?? []
 
     const textInput = el('input', {
       className: 'text-input',
@@ -3753,6 +3757,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     }
     if (state.runsList?.error) {
       stack.appendChild(el('div', { className: 'banner banner-err' }, state.runsList.error))
+      if (runs.length === 0) return stack
     }
 
     const q = state.runFilterText.trim().toLowerCase()
