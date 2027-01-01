@@ -3267,7 +3267,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     }
     if (detail?.error) {
       bodyStack.appendChild(el('div', { className: 'banner banner-err' }, detail.error))
-      return bodyStack
+      if (activeTab !== 'up-next') return bodyStack
     }
 
     if (activeTab === 'up-next') {
@@ -3292,37 +3292,39 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       }
       leftCol.appendChild(activeSection)
 
-      const queueSection = el('div', { className: 'section-block' })
-      queueSection.appendChild(
-        el(
-          'div',
-          { className: 'sec-hdr' },
-          el('span', {}, `Up Next Frontier (${upNextFiltered.length})`),
-          el(
-            'span',
-            { className: 'mono' },
-            tiers.totalReadyAuto > tiers.upNext.length
-              ? `top ${tiers.upNext.length} of ${tiers.totalReadyAuto} ready auto`
-              : 'dispatch order'
-          )
-        )
-      )
-      if (upNextFiltered.length === 0) {
+      if (hasDetail) {
+        const queueSection = el('div', { className: 'section-block' })
         queueSection.appendChild(
           el(
             'div',
-            { className: 'calm-empty' },
-            tiers.proposals.length > 0
-              ? `No ready autopilot tasks — ${tiers.proposals.length} pending in Proposals tab.`
-              : 'No ready autopilot tasks match filter.'
+            { className: 'sec-hdr' },
+            el('span', {}, `Up Next Frontier (${upNextFiltered.length})`),
+            el(
+              'span',
+              { className: 'mono' },
+              tiers.totalReadyAuto > tiers.upNext.length
+                ? `top ${tiers.upNext.length} of ${tiers.totalReadyAuto} ready auto`
+                : 'dispatch order'
+            )
           )
         )
-      } else {
-        queueSection.appendChild(
-          el('div', { className: 'compact-list' }, ...upNextFiltered.map((t) => renderCompactTaskRow(t)))
-        )
+        if (upNextFiltered.length === 0) {
+          queueSection.appendChild(
+            el(
+              'div',
+              { className: 'calm-empty' },
+              tiers.proposals.length > 0
+                ? `No ready autopilot tasks — ${tiers.proposals.length} pending in Proposals tab.`
+                : 'No ready autopilot tasks match filter.'
+            )
+          )
+        } else {
+          queueSection.appendChild(
+            el('div', { className: 'compact-list' }, ...upNextFiltered.map((t) => renderCompactTaskRow(t)))
+          )
+        }
+        leftCol.appendChild(queueSection)
       }
-      leftCol.appendChild(queueSection)
 
       const rightCol = el('div', { className: 'col-stack' })
       if (boardAsks.length > 0) {
@@ -3334,46 +3336,50 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         rightCol.appendChild(asksSec)
       }
 
-      if (tiers.blocked.length > 0) {
-        const blkSec = el('div', { className: 'section-block' })
-        blkSec.appendChild(
-          el('div', { className: 'sec-hdr' }, el('span', {}, 'Blocked'), el('span', { className: 'mono' }, String(tiers.blocked.length)))
-        )
-        blkSec.appendChild(
-          el(
-            'div',
-            { className: 'compact-list' },
-            ...tiers.blocked.slice(0, 15).map((t) =>
-              renderCompactTaskRow(t, { subtitle: t.blockedReason ?? undefined })
+      if (hasDetail) {
+        if (tiers.blocked.length > 0) {
+          const blkSec = el('div', { className: 'section-block' })
+          blkSec.appendChild(
+            el('div', { className: 'sec-hdr' }, el('span', {}, 'Blocked'), el('span', { className: 'mono' }, String(tiers.blocked.length)))
+          )
+          blkSec.appendChild(
+            el(
+              'div',
+              { className: 'compact-list' },
+              ...tiers.blocked.slice(0, 15).map((t) =>
+                renderCompactTaskRow(t, { subtitle: t.blockedReason ?? undefined })
+              )
             )
           )
+          rightCol.appendChild(blkSec)
+        }
+
+        const doneKey = `shipped:${board.slug}`
+        const doneOpen = state.openDetails[doneKey] ?? (boardAsks.length === 0 && tiers.blocked.length === 0)
+        rightCol.appendChild(
+          el(
+            'details',
+            {
+              className: 'collapsible',
+              open: doneOpen,
+              onToggle: (ev) => {
+                state.openDetails[doneKey] = (ev.currentTarget as HTMLDetailsElement).open
+              }
+            },
+            el('summary', {}, el('span', {}, `Recent Shipped (${Math.min(10, tiers.done.length)})`), el('span', { className: 'mono' }, '▾')),
+            tiers.done.length > 0
+              ? el('div', { className: 'compact-list', style: 'margin-top:6px;' }, ...tiers.done.slice(0, 10).map((t) => renderCompactTaskRow(t)))
+              : el('div', { className: 'calm-empty', style: 'margin-top:6px;' }, 'No recently completed tasks.')
+          )
         )
-        rightCol.appendChild(blkSec)
       }
 
-      const doneKey = `shipped:${board.slug}`
-      const doneOpen = state.openDetails[doneKey] ?? (boardAsks.length === 0 && tiers.blocked.length === 0)
-      rightCol.appendChild(
-        el(
-          'details',
-          {
-            className: 'collapsible',
-            open: doneOpen,
-            onToggle: (ev) => {
-              state.openDetails[doneKey] = (ev.currentTarget as HTMLDetailsElement).open
-            }
-          },
-          el('summary', {}, el('span', {}, `Recent Shipped (${Math.min(10, tiers.done.length)})`), el('span', { className: 'mono' }, '▾')),
-          tiers.done.length > 0
-            ? el('div', { className: 'compact-list', style: 'margin-top:6px;' }, ...tiers.done.slice(0, 10).map((t) => renderCompactTaskRow(t)))
-            : el('div', { className: 'calm-empty', style: 'margin-top:6px;' }, 'No recently completed tasks.')
-        )
-      )
-
-      const grid =
-        state.surface === 'dashboard'
+      const hasRightCol = boardAsks.length > 0 || hasDetail
+      const grid = hasRightCol
+        ? state.surface === 'dashboard'
           ? el('div', { className: 'cols-2' }, leftCol, rightCol)
           : el('div', { className: 'col-stack' }, leftCol, rightCol)
+        : leftCol
       bodyStack.appendChild(grid)
     } else if (activeTab === 'proposals') {
       const sec = el('div', { className: 'section-block' })

@@ -17498,3 +17498,251 @@ test('unknown or removed board scopes fall back to All Fleet without polling boa
     }
   }
 })
+
+test('Board Zoom keeps snapshot-backed Active Now and Needs You visible on Up Next when boardDetail errors, while detail-only tabs show only the error banner', async () => {
+  let detailResponse: BoardDetailPayload = {
+    board: 'agent-board',
+    tasks: [
+      { ...makeUiTask('agent-board-stale-upnext', 'Stale Up Next Task', 'agent-board'), status: 'open', auto: true, ready: true },
+      { ...makeUiTask('agent-board-stale-blocked', 'Stale Blocked Task', 'agent-board'), status: 'blocked', blockedReason: 'Stale reason' }
+    ],
+    iceboxTasks: [],
+    recentDone: [{ ...makeUiTask('agent-board-stale-done', 'Stale Done Task', 'agent-board'), status: 'done' }],
+    recentDropped: [],
+    error: 'board detail RPC timed out'
+  }
+
+  const baseSnap = makeUiSnapshot()
+  let currentSnap: FleetStatePayload = {
+    ...baseSnap,
+    snapshot: {
+      ...baseSnap.snapshot,
+      boards: [
+        {
+          ...baseSnap.snapshot.boards[0],
+          openAsks: 1,
+          counts: { open: 3, doing: 1, review: 1, blocked: 1, done: 5, dropped: 0, ready: 2, readyAuto: 2 }
+        },
+        {
+          ...baseSnap.snapshot.boards[0],
+          slug: 'other-board',
+          title: 'other-board',
+          openAsks: 1,
+          counts: { open: 1, doing: 0, review: 0, blocked: 0, done: 0, dropped: 0, ready: 1, readyAuto: 1 }
+        }
+      ],
+      runs: [
+        {
+          id: 'run-live-zoom-1',
+          board: 'agent-board',
+          taskId: 'agent-board-10',
+          title: 'work agent-board-10 Live worker during detail error',
+          kind: 'worker',
+          origin: 'managed',
+          runner: 'acp',
+          device: 'dev-workstation',
+          state: 'running',
+          startedAt: '2026-12-26T12:00:00Z',
+          updatedAt: '2026-12-26T12:02:00Z',
+          cwd: null,
+          attachHint: null,
+          locks: []
+        }
+      ],
+      activeTasks: [
+        { ...makeUiTask('agent-board-10', 'Live worker during detail error', 'agent-board'), status: 'doing', auto: true, ready: false },
+        {
+          ...makeUiTask('agent-board-11', 'Waiting review task during detail error', 'agent-board'),
+          status: 'review',
+          auto: true,
+          ready: false,
+          prUrl: 'https://github.com/syz51/agent-board/pull/911'
+        }
+      ],
+      asks: [
+        {
+          id: 501,
+          board: 'agent-board',
+          task: 'agent-board-10',
+          kind: 'question',
+          status: 'open',
+          question: 'Approve schema migration for zoomed board?',
+          options: ['Approve', 'Defer'],
+          agent: 'antigravity:1234',
+          createdAt: '2026-12-26T12:01:00Z',
+          answer: null,
+          answeredAt: null,
+          answeredVia: null
+        },
+        {
+          id: 502,
+          board: 'other-board',
+          task: 'other-board-1',
+          kind: 'question',
+          status: 'open',
+          question: 'Unrelated other board ask',
+          options: ['Yes'],
+          agent: 'antigravity:5678',
+          createdAt: '2026-12-26T12:01:00Z',
+          answer: null,
+          answeredAt: null,
+          answeredVia: null
+        }
+      ]
+    }
+  }
+
+  const dash = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot' || method === 'fleet.refresh') {
+      return currentSnap
+    }
+    if (method === 'fleet.boardDetail') {
+      return detailResponse
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const boardBtn = dash.doc.root.findAll(
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('data-board-slug') === 'agent-board'
+    )[0]
+    assert.ok(boardBtn, 'expected agent-board nav button')
+    boardBtn.click()
+    await flushMicrotasks()
+
+    const getCanvas = () => {
+      const canvas = dash.doc.root.querySelector('.main-canvas')
+      assert.ok(canvas, 'expected .main-canvas container')
+      return canvas
+    }
+
+    // 1. Up Next tab on boardDetail error: shows error banner + Active Now (live run + waiting task) + Needs You (board ask only)
+    const canvas = getCanvas()
+    const banner = canvas.querySelector('.banner-err')
+    assert.ok(banner && banner.textContent.includes('board detail RPC timed out'), 'expected error banner on Up Next tab')
+
+    const text = canvas.textContent
+    assert.ok(text.includes('Active Now'), 'expected Active Now section on Up Next during boardDetail error')
+    assert.ok(text.includes('1 running · 1 waiting'), 'expected snapshot-backed running and waiting counts')
+    assert.ok(text.includes('Live worker during detail error'), 'expected live run card in Active Now')
+    assert.ok(text.includes('Waiting review task during detail error'), 'expected waiting task card in Active Now')
+    assert.ok(text.includes('Needs You'), 'expected Needs You section for open board asks')
+    assert.ok(text.includes('Approve schema migration for zoomed board?'), 'expected zoomed board ask card')
+    assert.ok(!text.includes('Unrelated other board ask'), 'must not show asks from other boards')
+    assert.ok(
+      canvas
+        .findAll((el) => el.tagName === 'BUTTON')
+        .some((el) => el.textContent.trim() === 'Steer'),
+      'expected live worker Steer control to remain accessible'
+    )
+    assert.ok(
+      canvas
+        .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('opt-btn'))
+        .some((el) => el.textContent.includes('Approve')),
+      'expected inline ask reply option button to remain accessible'
+    )
+    assert.ok(canvas.querySelector('.cols-2'), 'expected 2-column grid when Needs You is present on dashboard')
+
+    // Detail-only sections must be omitted on error (no empty placeholders or stale detail items)
+    assert.ok(!text.includes('Up Next Frontier'), 'must omit Up Next Frontier on boardDetail error')
+    assert.ok(!text.includes('Recent Shipped'), 'must omit Recent Shipped on boardDetail error')
+    assert.ok(!text.includes('Stale Up Next Task'), 'must not render stale detail upNext tasks')
+    assert.ok(!text.includes('Stale Blocked Task'), 'must not render stale detail blocked tasks')
+    assert.ok(!text.includes('Stale Done Task'), 'must not render stale detail done tasks')
+
+    // 2. Detail-only tabs (Proposals, Backlog, Icebox, Closed) return early with only the error banner
+    for (const tabLabel of ['Proposals', 'Backlog', 'Icebox', 'Closed']) {
+      const tabBtn = getCanvas()
+        .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('tier-tab'))
+        .find((el) => el.textContent.includes(tabLabel))
+      assert.ok(tabBtn, `expected ${tabLabel} tier tab button`)
+      tabBtn.click()
+      await flushMicrotasks()
+
+      const tabCanvas = getCanvas()
+      const tabText = tabCanvas.textContent
+      const tabBanner = tabCanvas.querySelector('.banner-err')
+      assert.ok(tabBanner && tabBanner.textContent.includes('board detail RPC timed out'), `${tabLabel}: expected error banner`)
+      assert.ok(!tabText.includes('Active Now'), `${tabLabel}: must not render Active Now`)
+      assert.ok(!tabText.includes('Needs You'), `${tabLabel}: must not render Needs You`)
+      assert.ok(!tabText.includes('Proposals & Manual Queue'), `${tabLabel}: must not render empty Proposals section`)
+      assert.ok(!tabText.includes('Ready Beyond Top 20'), `${tabLabel}: must not render empty Backlog section`)
+      assert.ok(!tabText.includes('Waiting on Blockers'), `${tabLabel}: must not render empty Waiting section`)
+      assert.ok(!tabText.includes('Icebox ('), `${tabLabel}: must not render empty Icebox section`)
+      assert.ok(!tabText.includes('Shipped ('), `${tabLabel}: must not render empty Shipped section`)
+      assert.ok(!tabText.includes('Dropped ('), `${tabLabel}: must not render empty Dropped section`)
+    }
+
+    // 3. Return to Up Next with no open board asks and no active work: omits empty .cols-2 right column and shows calm Active Now state
+    const upNextBtn = getCanvas()
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('tier-tab'))
+      .find((el) => el.textContent.includes('Up Next'))
+    assert.ok(upNextBtn, 'expected Up Next tier tab button')
+    upNextBtn.click()
+    await flushMicrotasks()
+
+    currentSnap = {
+      ...currentSnap,
+      updatedAt: 2000,
+      snapshot: {
+        ...currentSnap.snapshot,
+        runs: [],
+        activeTasks: [],
+        asks: [],
+        boards: currentSnap.snapshot.boards.map((b) =>
+          b.slug === 'agent-board'
+            ? { ...b, openAsks: 0, counts: { ...b.counts, doing: 0, review: 0 } }
+            : b
+        )
+      }
+    }
+    dash.emit('fleet.updated', currentSnap)
+    await flushMicrotasks()
+
+    const noAsksCanvas = getCanvas()
+    const noAsksText = noAsksCanvas.textContent
+    assert.ok(noAsksText.includes('board detail RPC timed out'), 'expected error banner to remain after snapshot update')
+    assert.ok(noAsksText.includes('Active Now'), 'expected Active Now section')
+    assert.ok(noAsksText.includes('No active runs on agent-board.'), 'expected calm empty Active Now message')
+    assert.ok(!noAsksText.includes('Needs You'), 'must omit Needs You when no board asks exist')
+    assert.ok(!noAsksText.includes('Up Next Frontier'), 'must omit Up Next Frontier while detail error persists')
+    assert.ok(!noAsksText.includes('Recent Shipped'), 'must omit Recent Shipped while detail error persists')
+    assert.equal(
+      noAsksCanvas.querySelector('.cols-2'),
+      null,
+      'must not render empty 2-column grid when Needs You and detail sections are absent'
+    )
+
+    // 4. Recovery restores Up Next Frontier, Blocked, and Recent Shipped
+    detailResponse = {
+      board: 'agent-board',
+      tasks: [
+        { ...makeUiTask('agent-board-90', 'Recovered Up Next Task', 'agent-board'), status: 'open', auto: true, ready: true },
+        { ...makeUiTask('agent-board-91', 'Recovered Blocked Task', 'agent-board'), status: 'blocked', blockedReason: 'Waiting on API' }
+      ],
+      iceboxTasks: [],
+      recentDone: [{ ...makeUiTask('agent-board-92', 'Recovered Shipped Task', 'agent-board'), status: 'done' }],
+      recentDropped: [],
+      error: null
+    }
+    const refreshBtn = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.getAttribute('title') === 'Refresh now' && el.textContent.trim() === '↻')
+    assert.ok(refreshBtn, 'expected Refresh now button')
+    refreshBtn.click()
+    await flushMicrotasks()
+
+    const recoveredCanvas = getCanvas()
+    const recoveredText = recoveredCanvas.textContent
+    assert.equal(recoveredCanvas.querySelector('.banner-err'), null, 'error banner should clear on recovery')
+    assert.ok(recoveredText.includes('Up Next Frontier (1)'), 'expected Up Next Frontier on recovery')
+    assert.ok(recoveredText.includes('Recovered Up Next Task'))
+    assert.ok(recoveredText.includes('Recovered Blocked Task'))
+    assert.ok(recoveredText.includes('Recent Shipped (1)'))
+    assert.ok(recoveredText.includes('Recovered Shipped Task'))
+  } finally {
+    dash.cleanup()
+  }
+})
