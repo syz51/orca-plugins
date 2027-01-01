@@ -16960,3 +16960,131 @@ test('Telemetry Strip preserves quota percent for empty/unparseable resetsAt, li
     validDash.cleanup()
   }
 })
+
+test('parseUsage returns null for empty/malformed/non-finite windows and fetchUsageViaHttp guards empty-window buckets', async () => {
+  assert.equal(parseUsage({ five_hour: {} }), null)
+  assert.equal(parseUsage({ five_hour: {}, seven_day: null }), null)
+  assert.equal(
+    parseUsage({ five_hour: { percent: Number.NaN, resets_at: '2026-12-26T14:00:00Z' } }),
+    null
+  )
+  assert.equal(
+    parseUsage({
+      five_hour: { percent: Number.POSITIVE_INFINITY, resets_at: '2026-12-26T14:00:00Z' },
+      seven_day: { percent: Number.NEGATIVE_INFINITY, resets_at: '2026-12-27T00:00:00Z' }
+    }),
+    null
+  )
+
+  const partial = parseUsage({
+    device: 'dev-workstation',
+    read_at: '2026-12-26T12:00:00Z',
+    five_hour: { percent: Number.NaN, resets_at: '2026-12-26T14:00:00Z' },
+    seven_day: { percent: 42.5, resets_at: '2026-12-27T00:00:00Z' }
+  })
+  assert.deepEqual(partial, {
+    device: 'dev-workstation',
+    readAt: '2026-12-26T12:00:00Z',
+    fiveHour: null,
+    sevenDay: { percent: 42.5, resetsAt: '2026-12-27T00:00:00Z' }
+  })
+
+  // Matched /v1/usage/buckets entry with empty window objects returns null without falling back to /v1/usage
+  for (const bucketPayload of [
+    {
+      provider: 'antigravity',
+      account: 'default',
+      device: 'dev-workstation',
+      five_hour: {},
+      seven_day: null
+    },
+    {
+      provider: 'antigravity',
+      account: 'default',
+      device: 'dev-workstation',
+      five_hour: { percent: Number.NaN, resets_at: '2026-12-26T14:00:00Z' },
+      seven_day: {}
+    }
+  ]) {
+    const seenUrls: string[] = []
+    const client = new BoardClient(defaultCliRunner, '/nonexistent-home', {
+      httpConfig: {
+        baseUrl: 'http://127.0.0.1:4321',
+        token: 'test-token',
+        quotaProvider: 'antigravity'
+      },
+      httpGet: async (url) => {
+        seenUrls.push(url)
+        if (url.endsWith('/v1/usage/buckets')) return [bucketPayload]
+        return []
+      }
+    })
+    const snap = await client.fetchSnapshot('/nonexistent/board-should-not-run')
+    assert.equal(snap.usage, null)
+    assert.ok(seenUrls.some((u) => u.endsWith('/v1/usage/buckets')))
+    assert.ok(!seenUrls.some((u) => u.endsWith('/v1/usage')))
+  }
+})
+
+test('computeStatusBar omits empty reset parenthetical in quota tooltip while preserving valid countdowns', () => {
+  const now = Date.parse('2026-12-26T12:00:00Z')
+  const makeSnap = (usageRaw: unknown) => ({
+    runs: [],
+    asks: [],
+    secrets: [],
+    boards: [],
+    feedbackBoard: null,
+    activeTasks: [],
+    leases: [],
+    usage: parseUsage(usageRaw),
+    devices: []
+  })
+
+  // Both resetsAt empty / unparseable
+  const bothInvalid = computeStatusBar(
+    makeSnap({
+      five_hour: { percent: 42.4, resets_at: '' },
+      seven_day: { percent: 78.6, resets_at: 'not-a-timestamp' }
+    }),
+    null,
+    now
+  )
+  assert.equal(bothInvalid.quota.text, '79% wk')
+  assert.equal(bothInvalid.quota.tooltip, '5h: 42% · 7d: 79%')
+
+  // Mixed: 5h empty resetsAt, 7d valid timestamp
+  const mixed = computeStatusBar(
+    makeSnap({
+      five_hour: { percent: 60, resets_at: '' },
+      seven_day: { percent: 40, resets_at: '2026-12-27T00:00:00Z' }
+    }),
+    null,
+    now
+  )
+  assert.equal(mixed.quota.text, '60% 5h')
+  assert.equal(mixed.quota.tooltip, '5h: 60% · 7d: 40% (resets 12h)')
+
+  // Both valid timestamps preserve "(resets <countdown>)"
+  const bothValid = computeStatusBar(
+    makeSnap({
+      five_hour: { percent: 15, resets_at: '2026-12-26T14:00:00Z' },
+      seven_day: { percent: 78, resets_at: '2026-12-27T00:00:00Z' }
+    }),
+    null,
+    now
+  )
+  assert.equal(bothValid.quota.text, '78% wk · 12h')
+  assert.equal(bothValid.quota.tooltip, '5h: 15% (resets 2h) · 7d: 78% (resets 12h)')
+
+  // Stale state with single unparseable window preserves " · stale" without dangling "(resets )"
+  const staleInvalid = computeStatusBar(
+    makeSnap({
+      five_hour: { percent: 25, resets_at: 'bad-iso' }
+    }),
+    'Transient error',
+    now,
+    { consecutiveFailures: STATUS_BAR_STALE_FAILURES }
+  )
+  assert.equal(staleInvalid.quota.text, '25% 5h')
+  assert.equal(staleInvalid.quota.tooltip, '5h: 25% · stale')
+})
