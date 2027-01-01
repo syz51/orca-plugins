@@ -191,11 +191,13 @@ function readTopLevelTomlString(raw: string, key: string): string | null {
   return null
 }
 
+const DEFAULT_QUOTA_PROVIDER = 'antigravity'
+
 function mapProviderToQuotaBucket(raw: string): string {
   const lower = raw.toLowerCase()
   if (lower.includes('antigravity') || lower.includes('gemini')) return 'antigravity'
   if (lower.includes('codex') || lower.includes('openai')) return 'openai'
-  return 'anthropic'
+  return DEFAULT_QUOTA_PROVIDER
 }
 
 export function detectBoardQuotaProvider(rawToml: string): string {
@@ -242,11 +244,10 @@ export function detectBoardQuotaProvider(rawToml: string): string {
   }
   if (hasAcpRunner) {
     const lower = acpModel.toLowerCase()
-    if (lower.includes('claude') || lower.includes('anthropic')) return 'anthropic'
     if (lower.includes('gpt') || lower.includes('codex') || lower.includes('openai')) return 'openai'
-    return 'antigravity'
+    return DEFAULT_QUOTA_PROVIDER
   }
-  return 'anthropic'
+  return DEFAULT_QUOTA_PROVIDER
 }
 
 function hasProxyForUrl(urlStr: string, env: NodeJS.ProcessEnv): boolean {
@@ -326,7 +327,7 @@ export function resolveBoardHttpConfig(
     return {
       baseUrl,
       token,
-      quotaProvider: cfgRaw ? detectBoardQuotaProvider(cfgRaw) : 'anthropic'
+      quotaProvider: cfgRaw ? detectBoardQuotaProvider(cfgRaw) : DEFAULT_QUOTA_PROVIDER
     }
   }
 
@@ -1480,7 +1481,7 @@ export class BoardClient {
         if (matched) {
           const parsed = parseUsage(matched)
           if (parsed) return matched
-          if (config.quotaProvider === 'anthropic') return null
+          return null
         }
       }
     } catch (err) {
