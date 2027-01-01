@@ -665,7 +665,15 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         return
       }
     }
-    if (ev.key === '/' && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !isTypingInField()) {
+    if (
+      ev.key === '/' &&
+      !ev.metaKey &&
+      !ev.ctrlKey &&
+      !ev.altKey &&
+      !state.activeRunLogId &&
+      !state.activeTaskId &&
+      !isTypingInField()
+    ) {
       const input = document.getElementById('af-global-search') as HTMLInputElement | null
       if (input) {
         ev.preventDefault()
@@ -932,10 +940,13 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     const trimmed = query.trim()
     state.searchQuery = query
     if (opts.board !== undefined) state.searchBoard = opts.board
-    if (opts.switchScope !== false && state.scope !== 'search') {
-      scopeSeq += 1
-      state.prevScopeBeforeSearch = state.scope
-      state.scope = 'search'
+    if (opts.switchScope !== false) {
+      clearOpenDrawers()
+      if (state.scope !== 'search') {
+        scopeSeq += 1
+        state.prevScopeBeforeSearch = state.scope
+        state.scope = 'search'
+      }
     }
     const reqId = ++searchSeq
     if (!trimmed) {
@@ -1406,17 +1417,21 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     }
   }
 
+  function clearOpenDrawers(): void {
+    if (state.activeTaskId) taskDetailWasActive.delete(state.activeTaskId)
+    if (state.activeRunLogId) runLogWasLive.delete(state.activeRunLogId)
+    state.activeTaskId = null
+    state.activeRunLogId = null
+    state.taskHistory = []
+  }
+
   function selectScope(nextScope: string): void {
     if (disposed) return
     scopeSeq += 1
     state.scope = nextScope
     state.queueFilter = ''
     state.queuePriority = ''
-    if (state.activeTaskId) taskDetailWasActive.delete(state.activeTaskId)
-    if (state.activeRunLogId) runLogWasLive.delete(state.activeRunLogId)
-    state.activeTaskId = null
-    state.activeRunLogId = null
-    state.taskHistory = []
+    clearOpenDrawers()
     if (state.surface === 'sidebar') {
       if (nextScope === 'asks') state.sidebarTab = 'asks'
       else if (nextScope === 'fleet') state.sidebarTab = 'fleet'
