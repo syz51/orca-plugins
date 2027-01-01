@@ -1435,8 +1435,13 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   }
 
   function openExternal(url: string): void {
+    const trimmed = url.trim()
+    if (!/^https?:\/\//i.test(trimmed)) {
+      showToast('err', 'Invalid external URL — only http(s) links are allowed')
+      return
+    }
     if (orca.shell?.openExternal) {
-      void orca.shell.openExternal(url).catch(() => undefined)
+      void orca.shell.openExternal(trimmed).catch(() => undefined)
     } else {
       showToast('err', 'Opening external URLs requires the Orca desktop app')
     }

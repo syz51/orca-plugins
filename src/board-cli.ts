@@ -990,7 +990,7 @@ export function parseTasks(raw: unknown): FleetTask[] {
       ownerHandle: asOptStr(o.owner_handle) ?? asOptStr(o.owner),
       blockers: asStrArr(o.blockers),
       blockedReason: asOptStr(o.blocked_reason),
-      prUrl: asOptStr(o.pr_url),
+      prUrl: asSafeHttpUrl(o.pr_url),
       snippet: asOptStr(o.snippet),
       createdAt: asStr(o.created_at),
       updatedAt: asStr(o.updated_at)
@@ -1072,7 +1072,7 @@ export function parseTaskDetail(raw: unknown): FleetTaskDetail | null {
     })
     .sort((a, b) => b.at.localeCompare(a.at))
 
-  const prEvidence = evidence.find((e) => e.kind === 'pr' && /^https?:\/\//i.test(e.value))
+  const prEvidence = evidence.find((e) => e.kind === 'pr' && asSafeHttpUrl(e.value) !== null)
   const fb = asObj(t.feedback)
   const reportCount = Math.max(asNum(t.report_count, 0), asNum(fb.reports, 0))
 
@@ -1102,7 +1102,7 @@ export function parseTaskDetail(raw: unknown): FleetTaskDetail | null {
     blocks: asStrArr(root.blocks),
     children: asStrArr(root.children),
     blockedReason: asOptStr(t.blocked_reason),
-    prUrl: asOptStr(t.pr_url) ?? prEvidence?.value ?? null,
+    prUrl: asSafeHttpUrl(t.pr_url) ?? (prEvidence ? asSafeHttpUrl(prEvidence.value) : null),
     createdAt: asStr(t.created_at),
     updatedAt: asStr(t.updated_at),
     notes,
