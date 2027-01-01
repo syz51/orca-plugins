@@ -15506,3 +15506,258 @@ test('selectScope via fleet.focusScope closes open Dashboard and Sidebar drawers
     sb.cleanup()
   }
 })
+
+test('Board Zoom omits detail-derived health stats and tier-tab count pills on cached error and during retry loading, then restores them on recovery', async () => {
+  let deferBoard = false
+  let boardResolver: ((payload: BoardDetailPayload) => void) | null = null
+
+  const dash = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot' || method === 'fleet.refresh') {
+      return makeUiSnapshot()
+    }
+    if (method === 'fleet.boardDetail') {
+      if (deferBoard) {
+        return new Promise<BoardDetailPayload>((resolve) => {
+          boardResolver = resolve
+        })
+      }
+      return {
+        board: 'agent-board',
+        tasks: [],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: 'board detail unavailable'
+      } satisfies BoardDetailPayload
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const boardBtn = dash.doc.root.findAll(
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('data-board-slug') === 'agent-board'
+    )[0]
+    assert.ok(boardBtn, 'expected agent-board nav button')
+    boardBtn.click()
+    await flushMicrotasks()
+
+    const assertDetailCountsHidden = (phase: string): void => {
+      const health = dash.doc.root.querySelector('.board-health')
+      assert.ok(health, `${phase}: expected .board-health strip`)
+      assert.ok(health.textContent.includes('running'), `${phase}: snapshot running stat should remain`)
+      assert.ok(health.textContent.includes('review'), `${phase}: snapshot review stat should remain`)
+      assert.ok(health.textContent.includes('ready'), `${phase}: snapshot ready stat should remain`)
+      assert.ok(!health.textContent.includes('proposals'), `${phase}: must omit proposals stat`)
+      assert.ok(!health.textContent.includes('backlog'), `${phase}: must omit backlog stat`)
+      assert.ok(!health.textContent.includes('icebox'), `${phase}: must omit icebox stat`)
+
+      const tabs = dash.doc.root.findAll(
+        (el) => el.tagName === 'BUTTON' && el.className.includes('tier-tab')
+      )
+      assert.equal(tabs.length, 5, `${phase}: expected 5 tier tabs`)
+      for (const tab of tabs) {
+        assert.equal(
+          tab.querySelector('.pill'),
+          null,
+          `${phase}: tier tab "${tab.textContent.trim()}" must omit count pill`
+        )
+      }
+    }
+
+    // 1. Cached error state: error banner shown, detail-derived stats and tier pills omitted
+    assert.ok(dash.doc.root.textContent.includes('board detail unavailable'))
+    assertDetailCountsHidden('cached error')
+
+    // 2. Retry loading state (while cached error payload is still stored): still omitted
+    deferBoard = true
+    const refreshBtn = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.getAttribute('title') === 'Refresh now' && el.textContent.trim() === '↻')
+    assert.ok(refreshBtn, 'expected Refresh now button')
+    refreshBtn.click()
+    await flushMicrotasks()
+
+    assert.ok(boardResolver, 'expected pending boardDetail retry')
+    assert.ok(dash.doc.root.textContent.includes('Loading agent-board tasks'))
+    assertDetailCountsHidden('retry loading')
+
+    // 3. Recovery: detail-derived health stats and all 5 tier-tab count pills appear with real counts
+    const resolveBoard = boardResolver as (payload: BoardDetailPayload) => void
+    resolveBoard({
+      board: 'agent-board',
+      tasks: [
+        { ...makeUiTask('agent-board-101', 'Ready task', 'agent-board'), status: 'open', auto: true, ready: true },
+        { ...makeUiTask('agent-board-102', 'Proposal task', 'agent-board'), status: 'open', auto: false, isProposal: true },
+        { ...makeUiTask('agent-board-103', 'Waiting task', 'agent-board'), status: 'open', auto: true, ready: false }
+      ],
+      iceboxTasks: [
+        { ...makeUiTask('agent-board-104', 'Icebox task', 'agent-board'), status: 'open', cooledAt: '2026-12-28T00:00:00Z' }
+      ],
+      recentDone: [
+        { ...makeUiTask('agent-board-105', 'Done task', 'agent-board'), status: 'done' }
+      ],
+      recentDropped: [],
+      error: null
+    })
+    await flushMicrotasks()
+
+    const healthAfter = dash.doc.root.querySelector('.board-health')!
+    assert.ok(healthAfter.textContent.includes('1 proposals'))
+    assert.ok(healthAfter.textContent.includes('1 backlog'))
+    assert.ok(healthAfter.textContent.includes('1 icebox'))
+
+    const tabPillsAfter = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('tier-tab'))
+      .map((tab) => ({
+        label: tab.textContent.trim(),
+        pill: tab.querySelector('.pill')?.textContent.trim() ?? null
+      }))
+    assert.deepEqual(
+      tabPillsAfter.map((t) => t.pill),
+      ['1', '1', '1', '1', '1']
+    )
+  } finally {
+    dash.cleanup()
+  }
+})
+
+test('Runs & Logs falls back to snapshot runs on runsList error and omits empty-filter state when no runs exist', async () => {
+  const snapshotRun = {
+    id: 'run-snap-fallback-1',
+    board: 'agent-board',
+    taskId: 'agent-board-77',
+    title: 'work agent-board-77 Snapshot fallback run',
+    kind: 'worker',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'dev-workstation',
+    state: 'running',
+    startedAt: '2026-12-30T10:00:00Z',
+    updatedAt: '2026-12-30T10:02:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  }
+
+  const fetchedRun = {
+    ...snapshotRun,
+    id: 'run-fetched-2',
+    taskId: 'agent-board-78',
+    title: 'work agent-board-78 Full history run',
+    state: 'succeeded'
+  }
+
+  // 1. With snapshot runs present: runsList error renders error banner + fallback snapshot runs
+  let runsResponse: RunsListPayload = { runs: [], error: 'runs history backend failed' }
+  const dashWithSnap = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot' || method === 'fleet.refresh') {
+      return makeUiSnapshot({
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          runs: [snapshotRun]
+        }
+      })
+    }
+    if (method === 'fleet.runs') return runsResponse
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const runsNav = dashWithSnap.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+      .find((el) => el.textContent.includes('Runs & Logs'))
+    assert.ok(runsNav, 'expected Runs & Logs nav item')
+    runsNav.click()
+    await flushMicrotasks()
+
+    assert.ok(
+      dashWithSnap.doc.root.textContent.includes('runs history backend failed'),
+      'expected error banner when fleet.runs fails'
+    )
+    assert.ok(
+      dashWithSnap.doc.root.textContent.includes('1 of 1'),
+      'expected Unified Fleet Runs count to reflect fallback snapshot runs'
+    )
+    assert.ok(
+      dashWithSnap.doc.root.textContent.includes('Snapshot fallback run'),
+      'expected fallback snapshot runs to render beneath error banner'
+    )
+    assert.ok(
+      !dashWithSnap.doc.root.textContent.includes('No runs match filter.'),
+      'must not show empty-filter message when fallback snapshot runs exist'
+    )
+
+    // Recovery switches cleanly to fetched runs and removes error banner
+    runsResponse = { runs: [fetchedRun], error: null }
+    const refreshBtn = dashWithSnap.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === '↻ Refresh')
+    assert.ok(refreshBtn, 'expected Runs & Logs Refresh button')
+    refreshBtn.click()
+    await flushMicrotasks()
+
+    assert.ok(!dashWithSnap.doc.root.textContent.includes('runs history backend failed'))
+    assert.ok(dashWithSnap.doc.root.textContent.includes('Full history run'))
+  } finally {
+    dashWithSnap.cleanup()
+  }
+
+  // 2. With no snapshot runs: runsList error renders banner only and omits '0 of 0' / 'No runs match filter.'
+  let emptyRunsResponse: RunsListPayload = { runs: [], error: 'runs history unreachable' }
+  const dashEmpty = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot' || method === 'fleet.refresh') {
+      return makeUiSnapshot({
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          runs: []
+        }
+      })
+    }
+    if (method === 'fleet.runs') return emptyRunsResponse
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const runsNav = dashEmpty.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.includes('nav-item'))
+      .find((el) => el.textContent.includes('Runs & Logs'))
+    assert.ok(runsNav, 'expected Runs & Logs nav item')
+    runsNav.click()
+    await flushMicrotasks()
+
+    assert.ok(
+      dashEmpty.doc.root.textContent.includes('runs history unreachable'),
+      'expected error banner when fleet.runs fails with no fallback runs'
+    )
+    assert.ok(
+      !dashEmpty.doc.root.textContent.includes('Unified Fleet Runs'),
+      'must omit Unified Fleet Runs 0 of 0 header when error has no fallback runs'
+    )
+    assert.ok(
+      !dashEmpty.doc.root.textContent.includes('No runs match filter.'),
+      'must omit misleading No runs match filter empty state on runsList error with no fallback runs'
+    )
+
+    // Legitimate empty success still renders Unified Fleet Runs + No runs match filter.
+    emptyRunsResponse = { runs: [], error: null }
+    const refreshBtn = dashEmpty.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === '↻ Refresh')
+    assert.ok(refreshBtn, 'expected Runs & Logs Refresh button')
+    refreshBtn.click()
+    await flushMicrotasks()
+
+    assert.ok(!dashEmpty.doc.root.textContent.includes('runs history unreachable'))
+    assert.ok(dashEmpty.doc.root.textContent.includes('Unified Fleet Runs'))
+    assert.ok(dashEmpty.doc.root.textContent.includes('0 of 0'))
+    assert.ok(dashEmpty.doc.root.textContent.includes('No runs match filter.'))
+  } finally {
+    dashEmpty.cleanup()
+  }
+})
