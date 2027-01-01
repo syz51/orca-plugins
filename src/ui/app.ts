@@ -8,6 +8,7 @@ import type {
   FleetLease,
   FleetRun,
   FleetSecretPrompt,
+  FleetSnapshot,
   FleetStatePayload,
   FleetTask,
   FleetTaskDetail,
@@ -595,6 +596,21 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     return allKnownBoards().find((b) => b.slug === slug) ?? null
   }
 
+  function snapshotHasBoard(snap: FleetSnapshot | undefined | null, slug: string): boolean {
+    if (!snap) return false
+    if (snap.feedbackBoard?.slug === slug) return true
+    return snap.boards.some((b) => b.slug === slug)
+  }
+
+  function isUnknownBoardInLoadedSnapshot(
+    slug: string,
+    payload: FleetStatePayload | null = state.data
+  ): boolean {
+    if (STATIC_SCOPES.has(slug)) return false
+    if (!payload || payload.error) return false
+    return !snapshotHasBoard(payload.snapshot, slug)
+  }
+
   function tickLiveTimes(): void {
     if (disposed || document.hidden) return
     const nowMs = Date.now()
@@ -829,7 +845,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       const res = await fn()
       if (disposed) return
       showToast(res.ok ? 'ok' : 'err', res.message)
-      if (res.ok && !STATIC_SCOPES.has(state.scope)) {
+      if (res.ok && !STATIC_SCOPES.has(state.scope) && !isUnknownBoardInLoadedSnapshot(state.scope)) {
         const cached = state.boardDetail[state.scope]
         void loadBoardDetail(state.scope, {
           silent: Boolean(cached && !cached.error),
@@ -1140,7 +1156,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
   function refreshActiveDetailView(opts: { silent?: boolean; force?: boolean } = {}): Promise<void> | null {
     const tasks: Promise<void>[] = []
 
-    if (!STATIC_SCOPES.has(state.scope)) {
+    if (!STATIC_SCOPES.has(state.scope) && !isUnknownBoardInLoadedSnapshot(state.scope)) {
       const cached = state.boardDetail[state.scope]
       tasks.push(
         loadBoardDetail(state.scope, {
@@ -1428,24 +1444,25 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
 
   function selectScope(nextScope: string): void {
     if (disposed) return
+    const resolvedScope = isUnknownBoardInLoadedSnapshot(nextScope) ? 'all' : nextScope
     scopeSeq += 1
-    state.scope = nextScope
+    state.scope = resolvedScope
     state.queueFilter = ''
     state.queuePriority = ''
     clearOpenDrawers()
     if (state.surface === 'sidebar') {
-      if (nextScope === 'asks') state.sidebarTab = 'asks'
-      else if (nextScope === 'fleet') state.sidebarTab = 'fleet'
-      else if (nextScope === 'all') state.sidebarTab = 'now'
+      if (resolvedScope === 'asks') state.sidebarTab = 'asks'
+      else if (resolvedScope === 'fleet') state.sidebarTab = 'fleet'
+      else if (resolvedScope === 'all') state.sidebarTab = 'now'
     }
-    if (nextScope === 'runs') {
+    if (resolvedScope === 'runs') {
       void loadRuns({ silent: Boolean(state.runsList && !state.runsList.error) })
-    } else if (nextScope === 'asks' && state.asksFilter !== 'open') {
+    } else if (resolvedScope === 'asks' && state.asksFilter !== 'open') {
       const cached = state.asksCache[state.asksFilter]
       void loadAsks(state.asksFilter, { silent: Boolean(cached && !cached.error) })
-    } else if (!STATIC_SCOPES.has(nextScope)) {
-      const cached = state.boardDetail[nextScope]
-      void loadBoardDetail(nextScope, { silent: Boolean(cached && !cached.error) })
+    } else if (!STATIC_SCOPES.has(resolvedScope)) {
+      const cached = state.boardDetail[resolvedScope]
+      void loadBoardDetail(resolvedScope, { silent: Boolean(cached && !cached.error) })
     }
     render()
   }
@@ -5000,6 +5017,15 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       state.scope = state.data.focusedBoard
       autoFollowed = true
     }
+    if (isUnknownBoardInLoadedSnapshot(state.scope)) {
+      state.scope = 'all'
+      state.queueFilter = ''
+      state.queuePriority = ''
+      autoFollowed = false
+    }
+    if (isUnknownBoardInLoadedSnapshot(state.prevScopeBeforeSearch)) {
+      state.prevScopeBeforeSearch = 'all'
+    }
     if (autoFollowed) {
       const cached = state.boardDetail[state.scope]
       const hasCached = Boolean(cached && !cached.error)
@@ -5102,9 +5128,13 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       if (disposed) return
       const outcome = acceptIncomingSnapshot(initial)
       const silentLoad = outcome === 'deferred' || isDeferringRender()
+      const bootSnapshot = state.pendingData ?? state.data ?? initial
       if (state.scope === 'runs') {
         void loadRuns({ silent: Boolean(state.runsList && !state.runsList.error) || silentLoad })
-      } else if (!STATIC_SCOPES.has(state.scope)) {
+      } else if (
+        !STATIC_SCOPES.has(state.scope) &&
+        !isUnknownBoardInLoadedSnapshot(state.scope, bootSnapshot)
+      ) {
         const cached = state.boardDetail[state.scope]
         void loadBoardDetail(state.scope, {
           silent: Boolean(cached && !cached.error) || silentLoad
