@@ -1446,6 +1446,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     if (disposed) return
     const resolvedScope = isUnknownBoardInLoadedSnapshot(nextScope) ? 'all' : nextScope
     scopeSeq += 1
+    if (resolvedScope === 'search' && state.scope !== 'search') {
+      state.prevScopeBeforeSearch = isUnknownBoardInLoadedSnapshot(state.scope) ? 'all' : state.scope
+    }
     state.scope = resolvedScope
     state.queueFilter = ''
     state.queuePriority = ''

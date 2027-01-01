@@ -17746,3 +17746,159 @@ test('Board Zoom keeps snapshot-backed Active Now and Needs You visible on Up Ne
     dash.cleanup()
   }
 })
+
+test('selectScope records prevScopeBeforeSearch when entering Search All and preserves it when re-selecting search', async () => {
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return makeUiSnapshot()
+    if (method === 'fleet.boardDetail') {
+      return {
+        board: String(input.board),
+        tasks: [],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    if (method === 'fleet.runs') {
+      return { runs: [], error: null } satisfies RunsListPayload
+    }
+    if (method === 'fleet.search') {
+      return {
+        query: String(input.query ?? ''),
+        board: input.board ? String(input.board) : null,
+        tasks: [],
+        error: null
+      } satisfies SearchResultPayload
+    }
+    return {}
+  })
+
+  const findNavButton = (label: string) =>
+    dash.doc.root
+      .querySelectorAll('.nav-item')
+      .find((btn) => btn.textContent.includes(label))
+  const isActiveNav = (btn: MockElement | undefined) =>
+    Boolean(btn && btn.className.split(/\s+/).includes('active'))
+  const clickBackButton = () => {
+    const backBtn = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('← Back'))
+    assert.ok(backBtn, 'expected ← Back button in Search Fleet topbar')
+    backBtn.click()
+  }
+  const pressEscape = () => {
+    dash.doc.activeElement = null
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 27 })
+  }
+
+  try {
+    await flushMicrotasks()
+
+    // 1. Zoomed board -> Search All via left rail -> re-select Search All (rail + focusScope) -> ← Back returns to zoomed board
+    const boardNav = findNavButton('agent-board')
+    assert.ok(boardNav, 'expected agent-board nav item')
+    boardNav.click()
+    await flushMicrotasks()
+    assert.equal(dash.doc.root.querySelector('.scope-heading')?.textContent, 'agent-board')
+    assert.equal(isActiveNav(findNavButton('agent-board')), true)
+
+    const searchNav1 = findNavButton('Search All')
+    assert.ok(searchNav1, 'expected Search All nav item')
+    searchNav1.click()
+    assert.equal(dash.doc.root.querySelector('.scope-heading')?.textContent, 'Search Fleet')
+    assert.equal(isActiveNav(findNavButton('Search All')), true)
+
+    // Re-selecting 'search' while already in 'search' must not overwrite prevScopeBeforeSearch with 'search'
+    findNavButton('Search All')!.click()
+    dash.emit('fleet.focusScope', { scope: 'search', surface: 'dashboard' })
+    assert.equal(dash.doc.root.querySelector('.scope-heading')?.textContent, 'Search Fleet')
+
+    clickBackButton()
+    await flushMicrotasks()
+    assert.equal(
+      dash.doc.root.querySelector('.scope-heading')?.textContent,
+      'agent-board',
+      '← Back from Search All should return to the zoomed board after re-selecting search'
+    )
+    assert.equal(isActiveNav(findNavButton('agent-board')), true)
+    assert.equal(dash.doc.getElementById('af-search-page-input'), null)
+
+    // 2. Zoomed board -> Search All -> submit search query -> Escape returns to zoomed board
+    findNavButton('Search All')!.click()
+    const searchInput = dash.doc.getElementById('af-search-page-input')
+    assert.ok(searchInput, 'expected #af-search-page-input in Search All scope')
+    searchInput.value = 'agent-board-1'
+    searchInput.dispatchEvent('input')
+    searchInput.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+
+    pressEscape()
+    await flushMicrotasks()
+    assert.equal(
+      dash.doc.root.querySelector('.scope-heading')?.textContent,
+      'agent-board',
+      'Escape from Search All should return to the zoomed board'
+    )
+    assert.equal(isActiveNav(findNavButton('agent-board')), true)
+
+    // 3. Static views (Runs & Logs, Needs You, Quota & Fleet, All Fleet) -> Search All -> Back / Escape
+    findNavButton('Runs & Logs')!.click()
+    await flushMicrotasks()
+    assert.equal(dash.doc.root.querySelector('.scope-heading')?.textContent, 'Runs & Logs')
+    findNavButton('Search All')!.click()
+    findNavButton('Search All')!.click()
+    clickBackButton()
+    await flushMicrotasks()
+    assert.equal(
+      dash.doc.root.querySelector('.scope-heading')?.textContent,
+      'Runs & Logs',
+      '← Back from Search All should return to Runs & Logs'
+    )
+    assert.equal(isActiveNav(findNavButton('Runs & Logs')), true)
+
+    findNavButton('Needs You')!.click()
+    await flushMicrotasks()
+    assert.equal(dash.doc.root.querySelector('.scope-heading')?.textContent, 'Needs You')
+    findNavButton('Search All')!.click()
+    pressEscape()
+    await flushMicrotasks()
+    assert.equal(
+      dash.doc.root.querySelector('.scope-heading')?.textContent,
+      'Needs You',
+      'Escape from Search All should return to Needs You'
+    )
+    assert.equal(isActiveNav(findNavButton('Needs You')), true)
+
+    findNavButton('Quota & Fleet')!.click()
+    await flushMicrotasks()
+    assert.equal(
+      dash.doc.root.querySelector('.scope-heading')?.textContent,
+      'Quota, Devices & Leases'
+    )
+    findNavButton('Search All')!.click()
+    clickBackButton()
+    await flushMicrotasks()
+    assert.equal(
+      dash.doc.root.querySelector('.scope-heading')?.textContent,
+      'Quota, Devices & Leases',
+      '← Back from Search All should return to Quota & Fleet'
+    )
+    assert.equal(isActiveNav(findNavButton('Quota & Fleet')), true)
+
+    findNavButton('All Fleet')!.click()
+    await flushMicrotasks()
+    assert.equal(dash.doc.root.querySelector('.scope-heading')?.textContent, 'All Fleet')
+    findNavButton('Search All')!.click()
+    pressEscape()
+    await flushMicrotasks()
+    assert.equal(
+      dash.doc.root.querySelector('.scope-heading')?.textContent,
+      'All Fleet',
+      'Escape from Search All should return to All Fleet instead of a stale prior scope'
+    )
+    assert.equal(isActiveNav(findNavButton('All Fleet')), true)
+  } finally {
+    dash.cleanup()
+  }
+})
