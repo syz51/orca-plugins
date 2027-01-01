@@ -16781,3 +16781,155 @@ test('runGlobalSearch dismisses open Task Detail and Run Log drawers and clears 
     dash.cleanup()
   }
 })
+
+test('Telemetry Strip preserves quota percent for empty/unparseable resetsAt, liveTimeEl omits data-live-* for invalid timestamps, and tickLiveTimes guards empty formatLiveTime', async () => {
+  const validFuture5h = new Date(Date.now() + 2 * 3600 * 1000 + 30 * 60 * 1000).toISOString()
+  const validFuture7d = new Date(Date.now() + 26 * 3600 * 1000).toISOString()
+
+  // 1. Empty and unparseable resetsAt preserve '<pct>%' without trailing bullet or data-live-* attributes
+  const invalidDash = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          usage: {
+            device: 'dev-workstation',
+            readAt: new Date().toISOString(),
+            fiveHour: { percent: 42.4, resetsAt: '' },
+            sevenDay: { percent: 78.6, resetsAt: 'not-a-timestamp' }
+          }
+        }
+      })
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const teleStrip = invalidDash.doc.root.querySelector('.tele-strip')
+    assert.ok(teleStrip, 'expected Dashboard Telemetry Strip')
+    const teleItems = teleStrip.querySelectorAll('.tele-item')
+    assert.ok(teleItems.length >= 2, 'expected 5h and 7d telemetry items')
+
+    const fhValue = teleItems[0].querySelector('.mono')
+    const sdValue = teleItems[1].querySelector('.mono')
+    assert.ok(fhValue, 'expected 5h mono value span')
+    assert.ok(sdValue, 'expected 7d mono value span')
+    assert.equal(fhValue.textContent, '42%', 'empty resetsAt must render "<pct>%" without trailing bullet')
+    assert.equal(sdValue.textContent, '79%', 'unparseable resetsAt must render "<pct>%" without trailing bullet')
+    assert.equal(fhValue.getAttribute('data-live-iso'), null)
+    assert.equal(fhValue.getAttribute('data-live-kind'), null)
+    assert.equal(fhValue.getAttribute('data-live-prefix'), null)
+    assert.equal(sdValue.getAttribute('data-live-iso'), null)
+    assert.equal(sdValue.getAttribute('data-live-kind'), null)
+    assert.equal(sdValue.getAttribute('data-live-prefix'), null)
+
+    // Trigger tickLiveTimes via visibilitychange and verify quota values stay intact
+    invalidDash.doc.hidden = false
+    invalidDash.doc.dispatchEvent('visibilitychange')
+    assert.equal(fhValue.textContent, '42%')
+    assert.equal(sdValue.textContent, '79%')
+
+    // Click Telemetry Strip to navigate to Quota & Fleet view where renderFullQuotaCards calls liveTimeEl with 'Resets in '
+    teleStrip.click()
+    await flushMicrotasks()
+    const quotaGrid = invalidDash.doc.root.querySelector('.quota-grid')
+    assert.ok(quotaGrid, 'expected Quota & Fleet grid')
+    assert.equal(
+      quotaGrid.querySelectorAll('[data-live-iso]').length,
+      0,
+      'liveTimeEl must omit data-live-* for invalid/unparseable resetsAt in quota cards'
+    )
+    const statTopSpans = quotaGrid.querySelectorAll('.meta-time')
+    for (const span of statTopSpans) {
+      assert.equal(span.getAttribute('data-live-iso'), null)
+      assert.equal(span.getAttribute('data-live-kind'), null)
+      assert.equal(span.getAttribute('data-live-prefix'), null)
+      assert.equal(span.textContent, '', 'unparseable resetsAt must not emit dangling "Resets in " prefix')
+    }
+    assert.ok(!quotaGrid.textContent.includes('Resets in'), 'quota grid must not show dangling "Resets in " prefix')
+
+    // Re-trigger tickLiveTimes to ensure no dangling prefix appears on clock ticks
+    invalidDash.doc.hidden = true
+    invalidDash.doc.dispatchEvent('visibilitychange')
+    invalidDash.doc.hidden = false
+    invalidDash.doc.dispatchEvent('visibilitychange')
+    assert.ok(!quotaGrid.textContent.includes('Resets in'))
+  } finally {
+    invalidDash.cleanup()
+  }
+
+  // 2. Valid resetsAt renders '<pct>% · <countdown>' with data-live-*, while tickLiveTimes never writes dangling prefixes for invalid data-live-iso nodes
+  const validDash = mountUiHarness('dashboard', (method) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          usage: {
+            device: 'dev-workstation',
+            readAt: new Date().toISOString(),
+            fiveHour: { percent: 15, resetsAt: validFuture5h },
+            sevenDay: { percent: 64, resetsAt: validFuture7d }
+          }
+        }
+      })
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const teleStrip = validDash.doc.root.querySelector('.tele-strip')
+    assert.ok(teleStrip, 'expected Dashboard Telemetry Strip for valid resetsAt')
+    const teleItems = teleStrip.querySelectorAll('.tele-item')
+    const fhValue = teleItems[0].querySelector('.mono')
+    const sdValue = teleItems[1].querySelector('.mono')
+    assert.ok(fhValue && sdValue)
+
+    assert.match(fhValue.textContent, /^15% · \d+[smhd]/, 'valid 5h resetsAt should render "<pct>% · <countdown>"')
+    assert.equal(fhValue.getAttribute('data-live-kind'), 'countdown')
+    assert.equal(fhValue.getAttribute('data-live-iso'), validFuture5h)
+    assert.equal(fhValue.getAttribute('data-live-prefix'), '15% · ')
+
+    assert.match(sdValue.textContent, /^64% · \d+[smhd]/, 'valid 7d resetsAt should render "<pct>% · <countdown>"')
+    assert.equal(sdValue.getAttribute('data-live-kind'), 'countdown')
+    assert.equal(sdValue.getAttribute('data-live-iso'), validFuture7d)
+    assert.equal(sdValue.getAttribute('data-live-prefix'), '64% · ')
+
+    // Inject synthetic DOM nodes with invalid data-live-iso and non-empty data-live-prefix to directly verify tickLiveTimes guard
+    const badCountdown = validDash.doc.createElement('span')
+    badCountdown.setAttribute('data-live-kind', 'countdown')
+    badCountdown.setAttribute('data-live-iso', 'not-a-date')
+    badCountdown.setAttribute('data-live-prefix', '42% · ')
+    badCountdown.textContent = 'stale'
+    validDash.doc.root.appendChild(badCountdown)
+
+    const badAgo = validDash.doc.createElement('span')
+    badAgo.setAttribute('data-live-kind', 'ago')
+    badAgo.setAttribute('data-live-iso', 'invalid-iso')
+    badAgo.setAttribute('data-live-prefix', 'Updated ')
+    badAgo.textContent = 'stale'
+    validDash.doc.root.appendChild(badAgo)
+
+    // Clear fhValue text so we also verify tickLiveTimes actually executed on valid nodes
+    fhValue.textContent = ''
+    validDash.doc.hidden = false
+    validDash.doc.dispatchEvent('visibilitychange')
+
+    assert.match(fhValue.textContent, /^15% · \d+[smhd]/, 'tickLiveTimes should update valid countdown node')
+    assert.equal(
+      badCountdown.textContent,
+      '',
+      'tickLiveTimes must write "" instead of dangling prefix when countdown formatLiveTime returns ""'
+    )
+    assert.equal(
+      badAgo.textContent,
+      '',
+      'tickLiveTimes must write "" instead of dangling prefix when ago formatLiveTime returns ""'
+    )
+  } finally {
+    validDash.cleanup()
+  }
+})
