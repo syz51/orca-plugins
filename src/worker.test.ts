@@ -16020,6 +16020,303 @@ test('onDocumentKeyDown ignores IME-composing Escape, /, and Ctrl+Space while pr
   }
 })
 
+test('parseTasks and parseTaskDetail enforce http(s) scheme on pr_url and fall back to valid PR evidence', () => {
+  const tasks = parseTasks([
+    { id: 't-https', board: 'orca-plugins', title: 'Valid HTTPS', pr_url: '  https://github.com/syz51/orca-plugins/pull/56  ' },
+    { id: 't-http', board: 'orca-plugins', title: 'Valid HTTP', pr_url: 'HTTP://localhost:3000/pr/12' },
+    { id: 't-file', board: 'orca-plugins', title: 'File scheme', pr_url: 'file:///etc/passwd' },
+    { id: 't-js', board: 'orca-plugins', title: 'JS scheme', pr_url: 'javascript:alert(1)' },
+    { id: 't-ssh', board: 'orca-plugins', title: 'SSH scheme', pr_url: 'ssh://git@github.com/syz51/orca-plugins' },
+    { id: 't-bare', board: 'orca-plugins', title: 'Bare ref', pr_url: '#42' },
+    { id: 't-ws', board: 'orca-plugins', title: 'Whitespace', pr_url: '   ' }
+  ])
+
+  assert.equal(tasks[0].prUrl, 'https://github.com/syz51/orca-plugins/pull/56')
+  assert.equal(tasks[1].prUrl, 'HTTP://localhost:3000/pr/12')
+  assert.equal(tasks[2].prUrl, null)
+  assert.equal(tasks[3].prUrl, null)
+  assert.equal(tasks[4].prUrl, null)
+  assert.equal(tasks[5].prUrl, null)
+  assert.equal(tasks[6].prUrl, null)
+
+  // Non-http(s) t.pr_url falls back to the first valid http(s) PR evidence entry
+  const fallbackDetail = parseTaskDetail({
+    task: {
+      id: 'orca-plugins-56',
+      board: 'orca-plugins',
+      title: 'Fallback test',
+      pr_url: 'javascript:alert(1)'
+    },
+    evidence: [
+      { kind: 'pr', value: 'file:///etc/passwd', exit_code: null, at: '2027-01-01T00:00:00Z', agent: 'a:1' },
+      { kind: 'pr', value: '  https://github.com/syz51/orca-plugins/pull/56  ', exit_code: null, at: '2027-01-01T00:01:00Z', agent: 'a:1' }
+    ]
+  })
+  assert.equal(fallbackDetail?.prUrl, 'https://github.com/syz51/orca-plugins/pull/56')
+
+  // Non-http(s) t.pr_url with no valid PR evidence yields null
+  const rejectedDetail = parseTaskDetail({
+    task: {
+      id: 'orca-plugins-57',
+      board: 'orca-plugins',
+      title: 'Rejected test',
+      pr_url: '#42'
+    },
+    evidence: [
+      { kind: 'pr', value: 'ssh://git@github.com/syz51/orca-plugins', exit_code: null, at: '2027-01-01T00:00:00Z', agent: 'a:1' }
+    ]
+  })
+  assert.equal(rejectedDetail?.prUrl, null)
+
+  // Valid http(s) t.pr_url is preserved (trimmed) ahead of PR evidence
+  const validDetail = parseTaskDetail({
+    task: {
+      id: 'orca-plugins-58',
+      board: 'orca-plugins',
+      title: 'Valid test',
+      pr_url: ' https://github.com/syz51/orca-plugins/pull/58 '
+    },
+    evidence: [
+      { kind: 'pr', value: 'https://github.com/syz51/orca-plugins/pull/1', exit_code: null, at: '2027-01-01T00:00:00Z', agent: 'a:1' }
+    ]
+  })
+  assert.equal(validDetail?.prUrl, 'https://github.com/syz51/orca-plugins/pull/58')
+})
+
+test('openExternal refuses non-http(s) URLs with an error toast and opens valid http(s) PR, web, and secret links', async () => {
+  const openedExternal: string[] = []
+
+  // 1. Unsafe URLs (file://, javascript:, ssh://, bare ref, unsafe webUrl) are blocked with an error toast
+  const unsafeRun = {
+    id: 'run-unsafe-pr-1',
+    board: 'agent-board',
+    taskId: 'agent-board-901',
+    title: 'work agent-board-901 Unsafe live PR',
+    kind: 'worker',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'dev-workstation',
+    state: 'running',
+    startedAt: '2027-01-01T00:00:00Z',
+    updatedAt: '2027-01-01T00:01:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  }
+
+  const unsafeDash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({
+        webUrl: 'file:///etc/passwd',
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          runs: [unsafeRun],
+          activeTasks: [
+            { ...makeUiTask('agent-board-901', 'Unsafe live PR'), status: 'doing', prUrl: 'javascript:alert(1)' },
+            { ...makeUiTask('agent-board-902', 'Unsafe waiting PR'), status: 'review', prUrl: 'file:///etc/passwd' }
+          ]
+        }
+      })
+    }
+    if (method === 'fleet.taskDetail') {
+      const id = String(input.taskId)
+      const base = makeUiTaskDetail(id, `Detail for ${id}`)
+      return {
+        ...base,
+        detail: {
+          ...base.detail!,
+          prUrl: id === 'agent-board-901' ? 'ssh://git@example.com/repo' : '#42'
+        }
+      }
+    }
+    return {}
+  })
+  ;(globalThis as { orca: { shell?: { openExternal: (u: string) => Promise<void> } } }).orca.shell = {
+    openExternal: async (url: string) => {
+      openedExternal.push(url)
+    }
+  }
+
+  try {
+    await flushMicrotasks()
+
+    // Click PR button on Live Work Card (javascript:) and Waiting Card (file://)
+    const prButtons = unsafeDash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .filter((el) => el.textContent.trim() === 'PR ↗')
+    assert.equal(prButtons.length, 2, 'expected PR buttons on live and waiting cards')
+
+    for (const btn of prButtons) {
+      btn.click()
+      await flushMicrotasks()
+      const errBanner = unsafeDash.doc.root.querySelector('.banner-err')
+      assert.ok(errBanner, 'expected error toast banner when blocking non-http(s) URL')
+      assert.ok(errBanner.textContent.includes('only http(s) links are allowed'))
+      const dismissBtn = errBanner.querySelector('.banner-dismiss')
+      assert.ok(dismissBtn)
+      dismissBtn.click()
+      await flushMicrotasks()
+    }
+
+    // Open Task Detail Drawer for agent-board-901 (prUrl: ssh://, webUrl: file://)
+    const liveCard = unsafeDash.doc.root
+      .findAll((el) => el.tagName === 'DIV' && el.className.includes('card-clickable'))
+      .find((el) => el.textContent.includes('Unsafe live PR'))
+    assert.ok(liveCard, 'expected live work card')
+    liveCard.click()
+    await flushMicrotasks()
+
+    const drawer = unsafeDash.doc.root.querySelector('.detail-overlay')
+    assert.ok(drawer, 'expected task detail drawer')
+
+    const drawerPrBtn = drawer
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'PR ↗')
+    assert.ok(drawerPrBtn, 'expected PR button in task detail drawer')
+    drawerPrBtn.click()
+    await flushMicrotasks()
+    assert.ok(unsafeDash.doc.root.querySelector('.banner-err')?.textContent.includes('only http(s) links are allowed'))
+
+    unsafeDash.doc.root.querySelector('.banner-dismiss')?.click()
+    await flushMicrotasks()
+
+    const drawerWebBtn = drawer
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Open in Web ↗')
+    assert.ok(drawerWebBtn, 'expected Open in Web button in task detail drawer')
+    drawerWebBtn.click()
+    await flushMicrotasks()
+    assert.ok(unsafeDash.doc.root.querySelector('.banner-err')?.textContent.includes('only http(s) links are allowed'))
+
+    unsafeDash.doc.root.querySelector('.banner-dismiss')?.click()
+    unsafeDash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 27 })
+    await flushMicrotasks()
+
+    // Open Task Detail Drawer for agent-board-902 (bare prUrl: '#42')
+    const waitingCardUnsafe = unsafeDash.doc.root
+      .findAll((el) => el.tagName === 'DIV' && el.className.includes('card-clickable'))
+      .find((el) => el.textContent.includes('Unsafe waiting PR'))
+    assert.ok(waitingCardUnsafe, 'expected unsafe waiting card')
+    waitingCardUnsafe.click()
+    await flushMicrotasks()
+
+    const drawer2 = unsafeDash.doc.root.querySelector('.detail-overlay')
+    assert.ok(drawer2, 'expected task detail drawer for agent-board-902')
+    const drawer2PrBtn = drawer2
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'PR ↗')
+    assert.ok(drawer2PrBtn, 'expected bare PR button in task detail drawer')
+    drawer2PrBtn.click()
+    await flushMicrotasks()
+    assert.ok(unsafeDash.doc.root.querySelector('.banner-err')?.textContent.includes('only http(s) links are allowed'))
+
+    assert.deepEqual(openedExternal, [], 'orca.shell.openExternal must never be called for non-http(s) URLs')
+  } finally {
+    unsafeDash.cleanup()
+  }
+
+  // 2. Valid http(s) PR, web, and secret links continue to open unchanged (trimmed)
+  const validOpenedExternal: string[] = []
+  const validDash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({
+        webUrl: 'https://board.example.test',
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          secrets: [
+            {
+              requestId: 'sec-valid-1',
+              device: 'dev-workstation',
+              agent: 'antigravity:1',
+              label: 'Deploy token',
+              reason: 'Verify valid secret link',
+              fields: [{ name: 'token', label: 'Token', optional: false }],
+              url: null,
+              sudoScope: null,
+              ttlSecs: 900,
+              status: 'pending',
+              createdAt: '2027-01-01T00:00:00Z',
+              expiresAt: '2027-01-01T00:15:00Z',
+              webUrl: 'https://board.example.test/secrets/sec-valid-1'
+            }
+          ],
+          activeTasks: [
+            {
+              ...makeUiTask('agent-board-903', 'Valid waiting PR'),
+              status: 'review',
+              prUrl: '  https://github.com/syz51/orca-plugins/pull/56  '
+            }
+          ]
+        }
+      })
+    }
+    if (method === 'fleet.taskDetail') {
+      const id = String(input.taskId)
+      const base = makeUiTaskDetail(id, `Detail for ${id}`)
+      return {
+        ...base,
+        detail: {
+          ...base.detail!,
+          prUrl: 'http://localhost:8080/pull/56'
+        }
+      }
+    }
+    return {}
+  })
+  ;(globalThis as { orca: { shell?: { openExternal: (u: string) => Promise<void> } } }).orca.shell = {
+    openExternal: async (url: string) => {
+      validOpenedExternal.push(url)
+    }
+  }
+
+  try {
+    await flushMicrotasks()
+
+    const secretBtn = validDash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('Open Secure Form'))
+    assert.ok(secretBtn, 'expected Open Secure Form button')
+    secretBtn.click()
+
+    const cardPrBtn = validDash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('#56 ↗'))
+    assert.ok(cardPrBtn, 'expected PR #56 button on waiting card')
+    cardPrBtn.click()
+
+    const waitingCard = validDash.doc.root
+      .findAll((el) => el.tagName === 'DIV' && el.className.includes('card-clickable'))
+      .find((el) => el.textContent.includes('Valid waiting PR'))
+    assert.ok(waitingCard, 'expected waiting card')
+    waitingCard.click()
+    await flushMicrotasks()
+
+    const drawer = validDash.doc.root.querySelector('.detail-overlay')!
+    const drawerPrBtn = drawer
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.includes('#56 ↗'))
+    assert.ok(drawerPrBtn, 'expected HTTP PR button in drawer')
+    drawerPrBtn.click()
+
+    const drawerWebBtn = drawer
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === 'Open in Web ↗')
+    assert.ok(drawerWebBtn, 'expected Open in Web button in drawer')
+    drawerWebBtn.click()
+    await flushMicrotasks()
+
+    assert.equal(validDash.doc.root.querySelector('.banner-err'), null, 'valid http(s) links must not show an error toast')
+    assert.deepEqual(validOpenedExternal, [
+      'https://board.example.test/secrets/sec-valid-1',
+      'https://github.com/syz51/orca-plugins/pull/56',
+      'http://localhost:8080/pull/56',
+      'https://board.example.test/tasks/agent-board-903'
+    ])
+  } finally {
+    validDash.cleanup()
+  }
+})
+
 test('onDocumentKeyDown ignores / shortcut while Task Detail or Run Log drawer is open and focuses/selects #af-global-search when closed', async () => {
   const liveRun = {
     id: 'run-slash-drawer-1',
