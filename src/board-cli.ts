@@ -1113,20 +1113,26 @@ export function parseTaskDetail(raw: unknown): FleetTaskDetail | null {
 
 export function parseUsage(raw: unknown): FleetUsage | null {
   const o = asObj(raw)
-  if (!o.five_hour && !o.seven_day) return null
   const fh = asObj(o.five_hour)
   const sd = asObj(o.seven_day)
+  const fiveHour =
+    typeof fh.percent === 'number' &&
+    Number.isFinite(fh.percent) &&
+    typeof fh.resets_at === 'string'
+      ? { percent: fh.percent, resetsAt: fh.resets_at }
+      : null
+  const sevenDay =
+    typeof sd.percent === 'number' &&
+    Number.isFinite(sd.percent) &&
+    typeof sd.resets_at === 'string'
+      ? { percent: sd.percent, resetsAt: sd.resets_at }
+      : null
+  if (!fiveHour && !sevenDay) return null
   return {
     device: asOptStr(o.device),
     readAt: asOptStr(o.read_at),
-    fiveHour:
-      typeof fh.percent === 'number' && typeof fh.resets_at === 'string'
-        ? { percent: fh.percent, resetsAt: fh.resets_at }
-        : null,
-    sevenDay:
-      typeof sd.percent === 'number' && typeof sd.resets_at === 'string'
-        ? { percent: sd.percent, resetsAt: sd.resets_at }
-        : null
+    fiveHour,
+    sevenDay
   }
 }
 
@@ -1298,13 +1304,17 @@ export function computeStatusBar(
   else if (primaryPct >= 75) quotaTone = 'warning'
 
   const quotaText = `${primaryPct}% ${primaryLabel}${primaryReset ? ` · ${primaryReset}` : ''}`
+  const formatWindowTooltip = (
+    label: string,
+    win: { percent: number; resetsAt: string } | null
+  ): string | null => {
+    if (!win) return null
+    const reset = formatCountdown(win.resetsAt, nowMs)
+    return `${label}: ${Math.round(win.percent)}%${reset ? ` (resets ${reset})` : ''}`
+  }
   const baseQuotaTooltip = [
-    u.fiveHour
-      ? `5h: ${Math.round(u.fiveHour.percent)}% (resets ${formatCountdown(u.fiveHour.resetsAt, nowMs)})`
-      : null,
-    u.sevenDay
-      ? `7d: ${Math.round(u.sevenDay.percent)}% (resets ${formatCountdown(u.sevenDay.resetsAt, nowMs)})`
-      : null
+    formatWindowTooltip('5h', u.fiveHour),
+    formatWindowTooltip('7d', u.sevenDay)
   ]
     .filter(Boolean)
     .join(' · ')
