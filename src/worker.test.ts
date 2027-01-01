@@ -17088,3 +17088,413 @@ test('computeStatusBar omits empty reset parenthetical in quota tooltip while pr
   assert.equal(staleInvalid.quota.text, '25% 5h')
   assert.equal(staleInvalid.quota.tooltip, '5h: 25% · stale')
 })
+
+test('unknown or removed board scopes fall back to All Fleet without polling boardDetail while transient errors preserve scope', async () => {
+  const dotfilesBoard = {
+    ...makeUiSnapshot().snapshot.boards[0],
+    slug: 'dotfiles',
+    title: 'dotfiles',
+    repos: ['github.com/syz51/dotfiles']
+  }
+  const openAsk = {
+    id: 901,
+    board: 'agent-board',
+    task: 'agent-board-1',
+    kind: 'action',
+    status: 'open',
+    question: 'Approve deployment?',
+    options: ['Approve'],
+    agent: 'antigravity:test',
+    createdAt: '2026-12-30T10:00:00Z',
+    answer: null,
+    answeredAt: null,
+    answeredVia: null
+  }
+  const findNavButton = (doc: MockDocument, label: string) =>
+    doc.root
+      .querySelectorAll('.nav-item')
+      .find((btn) => btn.textContent.includes(label))
+  const isActiveNav = (btn: MockElement | undefined) =>
+    Boolean(btn && btn.className.split(/\s+/).includes('active'))
+
+  // 1. Nonexistent board slug in .fleet boot falls back to All Fleet and never polls boardDetail
+  {
+    const boardDetailCalls: string[] = []
+    const answerCalls: unknown[] = []
+    let snapUpdatedAt = 1000
+    const makeHealthySnap = (updatedAt: number): FleetStatePayload =>
+      makeUiSnapshot({
+        updatedAt,
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          asks: [openAsk]
+        }
+      })
+
+    const dash = mountUiHarness(
+      'dashboard',
+      (method, input) => {
+        if (method === 'fleet.snapshot') return makeHealthySnap(snapUpdatedAt)
+        if (method === 'fleet.refresh') {
+          snapUpdatedAt += 1000
+          return makeHealthySnap(snapUpdatedAt)
+        }
+        if (method === 'fleet.boardDetail') {
+          boardDetailCalls.push(String(input.board))
+          return {
+            board: String(input.board),
+            tasks: [],
+            iceboxTasks: [],
+            recentDone: [],
+            recentDropped: [],
+            error: `Board ${String(input.board)} not found`
+          } satisfies BoardDetailPayload
+        }
+        if (method === 'fleet.answerAsk') {
+          answerCalls.push(input)
+          return { ok: true, message: 'Answered ask' } satisfies ActionResult
+        }
+        return {}
+      },
+      {
+        documentGet: async () => ({
+          content: { kind: 'text', text: JSON.stringify({ scope: 'deleted-board' }) }
+        })
+      }
+    )
+
+    try {
+      await flushMicrotasks()
+
+      const allFleetBtn = findNavButton(dash.doc, 'All Fleet')
+      assert.ok(allFleetBtn, 'expected All Fleet nav button in Dashboard rail')
+      assert.equal(
+        isActiveNav(allFleetBtn),
+        true,
+        '.fleet boot with nonexistent board must highlight All Fleet in left rail'
+      )
+      assert.equal(dash.doc.root.querySelector('.scope-heading')?.textContent, 'All Fleet')
+      assert.deepEqual(
+        boardDetailCalls,
+        [],
+        '.fleet boot with nonexistent board must not issue fleet.boardDetail'
+      )
+
+      // Subsequent healthy poll, manual refresh, and runAction must not issue fleet.boardDetail
+      snapUpdatedAt += 1000
+      dash.emit('fleet.updated', makeHealthySnap(snapUpdatedAt))
+      await flushMicrotasks()
+
+      const refreshBtn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.getAttribute('title') === 'Refresh now')
+      assert.ok(refreshBtn, 'expected manual refresh button')
+      refreshBtn.click()
+      await flushMicrotasks()
+
+      const sendOptionBtn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent === 'Send Option')
+      assert.ok(sendOptionBtn, 'expected Send Option button to exercise runAction')
+      sendOptionBtn.click()
+      await flushMicrotasks()
+
+      assert.equal(answerCalls.length, 1, 'expected runAction to invoke fleet.answerAsk')
+      assert.deepEqual(
+        boardDetailCalls,
+        [],
+        'polls, manual refresh, and runAction after unknown .fleet fallback must not fetch boardDetail'
+      )
+      assert.equal(isActiveNav(findNavButton(dash.doc, 'All Fleet')), true)
+    } finally {
+      dash.cleanup()
+    }
+  }
+
+  // 2. Zoomed board removed from a subsequent healthy snapshot resets to All Fleet and stops polling boardDetail
+  {
+    const boardDetailCalls: string[] = []
+    const answerCalls: unknown[] = []
+    let snapUpdatedAt = 1000
+    const twoBoardsSnap = (updatedAt: number): FleetStatePayload =>
+      makeUiSnapshot({
+        updatedAt,
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          boards: [...makeUiSnapshot().snapshot.boards, dotfilesBoard],
+          asks: [openAsk]
+        }
+      })
+    const oneBoardSnap = (updatedAt: number): FleetStatePayload =>
+      makeUiSnapshot({
+        updatedAt,
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          asks: [openAsk]
+        }
+      })
+
+    const dash = mountUiHarness('dashboard', (method, input) => {
+      if (method === 'fleet.snapshot') return twoBoardsSnap(snapUpdatedAt)
+      if (method === 'fleet.refresh') {
+        snapUpdatedAt += 1000
+        return oneBoardSnap(snapUpdatedAt)
+      }
+      if (method === 'fleet.boardDetail') {
+        boardDetailCalls.push(String(input.board))
+        return {
+          board: String(input.board),
+          tasks: [makeUiTask('dotfiles-1', 'Dotfiles task', 'dotfiles')],
+          iceboxTasks: [],
+          recentDone: [],
+          recentDropped: [],
+          error: null
+        } satisfies BoardDetailPayload
+      }
+      if (method === 'fleet.answerAsk') {
+        answerCalls.push(input)
+        return { ok: true, message: 'Answered ask' } satisfies ActionResult
+      }
+      return {}
+    })
+
+    try {
+      await flushMicrotasks()
+
+      // Zoom into dotfiles
+      const dotfilesNav = findNavButton(dash.doc, 'dotfiles')
+      assert.ok(dotfilesNav, 'expected dotfiles nav button')
+      dotfilesNav.click()
+      await flushMicrotasks()
+
+      assert.equal(isActiveNav(findNavButton(dash.doc, 'dotfiles')), true)
+      assert.equal(dash.doc.root.querySelector('.scope-heading')?.textContent, 'dotfiles')
+      assert.deepEqual(boardDetailCalls, ['dotfiles'])
+
+      // Next healthy snapshot omits dotfiles
+      snapUpdatedAt += 1000
+      dash.emit('fleet.updated', oneBoardSnap(snapUpdatedAt))
+      await flushMicrotasks()
+
+      assert.equal(
+        isActiveNav(findNavButton(dash.doc, 'All Fleet')),
+        true,
+        'removing zoomed board in healthy snapshot must highlight All Fleet in left rail'
+      )
+      assert.equal(dash.doc.root.querySelector('.scope-heading')?.textContent, 'All Fleet')
+      assert.deepEqual(
+        boardDetailCalls,
+        ['dotfiles'],
+        'removing zoomed board in healthy snapshot must not poll boardDetail for the removed slug'
+      )
+
+      // Another poll, manual refresh, and runAction must not poll boardDetail for dotfiles
+      snapUpdatedAt += 1000
+      dash.emit('fleet.updated', oneBoardSnap(snapUpdatedAt))
+      await flushMicrotasks()
+
+      const refreshBtn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.getAttribute('title') === 'Refresh now')
+      assert.ok(refreshBtn)
+      refreshBtn.click()
+      await flushMicrotasks()
+
+      const sendOptionBtn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent === 'Send Option')
+      assert.ok(sendOptionBtn)
+      sendOptionBtn.click()
+      await flushMicrotasks()
+
+      assert.equal(answerCalls.length, 1, 'expected runAction to invoke fleet.answerAsk')
+      assert.deepEqual(
+        boardDetailCalls,
+        ['dotfiles'],
+        'subsequent polls, refresh, and actions must not fetch boardDetail for removed board'
+      )
+    } finally {
+      dash.cleanup()
+    }
+  }
+
+  // 3. Transient error snapshots (with empty boards) preserve board scope both during zoom and during .fleet boot
+  {
+    const boardDetailCalls: string[] = []
+    const twoBoardsSnap = (updatedAt: number): FleetStatePayload =>
+      makeUiSnapshot({
+        updatedAt,
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          boards: [...makeUiSnapshot().snapshot.boards, dotfilesBoard]
+        }
+      })
+    const transientErrorSnap = (updatedAt: number): FleetStatePayload =>
+      makeUiSnapshot({
+        updatedAt,
+        error: 'Board server unreachable (transient)',
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          boards: []
+        }
+      })
+
+    // 3a. Zoomed board survives transient error snapshot with empty boards
+    const dash = mountUiHarness('dashboard', (method, input) => {
+      if (method === 'fleet.snapshot') return twoBoardsSnap(1000)
+      if (method === 'fleet.boardDetail') {
+        boardDetailCalls.push(String(input.board))
+        return {
+          board: String(input.board),
+          tasks: [makeUiTask('dotfiles-2', 'Survives transient error', 'dotfiles')],
+          iceboxTasks: [],
+          recentDone: [],
+          recentDropped: [],
+          error: null
+        } satisfies BoardDetailPayload
+      }
+      return {}
+    })
+
+    try {
+      await flushMicrotasks()
+
+      const dotfilesNav = findNavButton(dash.doc, 'dotfiles')
+      assert.ok(dotfilesNav)
+      dotfilesNav.click()
+      await flushMicrotasks()
+      assert.deepEqual(boardDetailCalls, ['dotfiles'])
+
+      // Transient poll error arrives with empty boards
+      dash.emit('fleet.updated', transientErrorSnap(2000))
+      await flushMicrotasks()
+      assert.ok(
+        dash.doc.root.textContent.includes('Board server unreachable (transient)'),
+        'expected error banner during transient snapshot error'
+      )
+
+      // Healthy snapshot returns with dotfiles — scope was preserved, so dotfiles is active again
+      dash.emit('fleet.updated', twoBoardsSnap(3000))
+      await flushMicrotasks()
+
+      assert.equal(
+        isActiveNav(findNavButton(dash.doc, 'dotfiles')),
+        true,
+        'transient error snapshot must preserve zoomed board scope once healthy snapshot recovers'
+      )
+      assert.equal(dash.doc.root.querySelector('.scope-heading')?.textContent, 'dotfiles')
+      assert.equal(
+        isActiveNav(findNavButton(dash.doc, 'All Fleet')),
+        false,
+        'All Fleet must not steal active state after transient error recovery'
+      )
+    } finally {
+      dash.cleanup()
+    }
+
+    // 3b. .fleet boot preserves board scope across initial transient error until healthy snapshot loads
+    const bootDetailCalls: string[] = []
+    const bootDash = mountUiHarness(
+      'dashboard',
+      (method, input) => {
+        if (method === 'fleet.snapshot') return transientErrorSnap(1000)
+        if (method === 'fleet.boardDetail') {
+          bootDetailCalls.push(String(input.board))
+          return {
+            board: String(input.board),
+            tasks: [makeUiTask('dotfiles-3', 'Recovered after error boot', 'dotfiles')],
+            iceboxTasks: [],
+            recentDone: [],
+            recentDropped: [],
+            error: null
+          } satisfies BoardDetailPayload
+        }
+        return {}
+      },
+      {
+        documentGet: async () => ({
+          content: { kind: 'text', text: JSON.stringify({ scope: 'dotfiles' }) }
+        })
+      }
+    )
+
+    try {
+      await flushMicrotasks()
+      assert.ok(bootDash.doc.root.textContent.includes('Board server unreachable (transient)'))
+
+      bootDash.emit('fleet.updated', twoBoardsSnap(2000))
+      await flushMicrotasks()
+
+      assert.equal(
+        isActiveNav(findNavButton(bootDash.doc, 'dotfiles')),
+        true,
+        '.fleet boot scope must survive initial transient error and zoom to dotfiles when healthy snapshot loads'
+      )
+      assert.equal(bootDash.doc.root.querySelector('.scope-heading')?.textContent, 'dotfiles')
+      assert.ok(bootDetailCalls.includes('dotfiles'))
+    } finally {
+      bootDash.cleanup()
+    }
+  }
+
+  // 4. Deferred render during .fleet boot with unknown board avoids phantom boardDetail fetch and falls back on flush
+  {
+    const deferredDetailCalls: string[] = []
+    let resolveSnap!: (payload: FleetStatePayload) => void
+    const snapPromise = new Promise<FleetStatePayload>((resolve) => {
+      resolveSnap = resolve
+    })
+
+    const dash = mountUiHarness(
+      'dashboard',
+      (method, input) => {
+        if (method === 'fleet.snapshot') return snapPromise
+        if (method === 'fleet.boardDetail') {
+          deferredDetailCalls.push(String(input.board))
+          return {
+            board: String(input.board),
+            tasks: [],
+            iceboxTasks: [],
+            recentDone: [],
+            recentDropped: [],
+            error: 'not found'
+          } satisfies BoardDetailPayload
+        }
+        return {}
+      },
+      {
+        documentGet: async () => ({
+          content: { kind: 'text', text: JSON.stringify({ scope: 'ghost-board' }) }
+        })
+      }
+    )
+
+    try {
+      await flushMicrotasks()
+      // Focus the search input so render is deferred when initial snapshot resolves
+      const searchInput = dash.doc.getElementById('af-global-search')
+      assert.ok(searchInput, 'expected #af-global-search mounted before snapshot loads')
+      searchInput.focus()
+
+      resolveSnap(makeUiSnapshot({ updatedAt: 1000 }))
+      await flushMicrotasks()
+
+      assert.deepEqual(
+        deferredDetailCalls,
+        [],
+        'deferred .fleet boot with nonexistent board must not issue fleet.boardDetail'
+      )
+
+      // Blur input to flush deferred snapshot (focusout debounces 50ms)
+      dash.doc.activeElement = null
+      dash.doc.dispatchEvent('focusout')
+      await new Promise((resolve) => setTimeout(resolve, 70))
+      await flushMicrotasks()
+
+      assert.equal(isActiveNav(findNavButton(dash.doc, 'All Fleet')), true)
+      assert.deepEqual(deferredDetailCalls, [])
+    } finally {
+      dash.cleanup()
+    }
+  }
+})
