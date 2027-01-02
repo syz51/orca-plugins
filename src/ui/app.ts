@@ -691,7 +691,8 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       !state.activeTaskId &&
       !isTypingInField()
     ) {
-      const input = document.getElementById('af-global-search') as HTMLInputElement | null
+      const input = (document.getElementById('af-global-search') ??
+        document.getElementById('af-search-page-input')) as HTMLInputElement | null
       if (input) {
         ev.preventDefault()
         input.focus()
