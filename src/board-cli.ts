@@ -649,15 +649,36 @@ async function runBounded<T>(
   return results
 }
 
-export function detectBoardWebUrl(home = homedir()): string | null {
-  for (const cfg of boardConfigCandidates(home)) {
+function normalizeBoardWebUrl(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim()
+  if (!trimmed || /\s/.test(trimmed) || !/^https?:\/\//i.test(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+      return null
+    }
+  } catch {
+    return null
+  }
+  return trimmed.replace(/\/+$/, '')
+}
+
+export function detectBoardWebUrl(home = homedir(), env?: NodeJS.ProcessEnv): string | null {
+  const effectiveEnv = env ?? (home === homedir() ? process.env : {})
+  const envServer = normalizeBoardWebUrl(effectiveEnv.BOARD_SERVER)
+  if (envServer) return envServer
+
+  const explicitHome = effectiveEnv.BOARD_HOME?.trim()
+  const candidates = explicitHome
+    ? [join(expandHome(explicitHome, home), 'config.toml')]
+    : boardConfigCandidates(home)
+
+  for (const cfg of candidates) {
     if (!existsSync(cfg)) continue
     try {
       const raw = readFileSync(cfg, 'utf8')
-      const value = readTopLevelTomlString(raw, 'server')
-      if (value && /^https?:\/\//i.test(value)) {
-        return value.replace(/\/+$/, '')
-      }
+      const value = normalizeBoardWebUrl(readTopLevelTomlString(raw, 'server'))
+      if (value) return value
     } catch {
       // Ignore unreadable config file; user can set boardWebUrl override.
     }
