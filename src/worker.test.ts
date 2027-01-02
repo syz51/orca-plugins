@@ -18478,3 +18478,210 @@ test('Sidebar tab switches sync state.scope after fleet.focusScope for prevScope
     ui.cleanup()
   }
 })
+
+test('onDocumentKeyDown focuses and selects #af-search-page-input on Search All view while respecting guards', async () => {
+  const liveRun = {
+    id: 'run-search-slash-1',
+    board: 'agent-board',
+    taskId: 'agent-board-206',
+    title: 'work agent-board-206 Search slash shortcut task',
+    kind: 'worker',
+    origin: 'managed',
+    runner: 'acp',
+    device: 'dev-workstation',
+    state: 'running',
+    startedAt: '2026-12-30T10:00:00Z',
+    updatedAt: '2026-12-30T10:01:00Z',
+    cwd: null,
+    attachHint: null,
+    locks: []
+  }
+
+  const searchTask = {
+    ...makeUiTask('agent-board-206', 'Search slash shortcut task', 'agent-board'),
+    status: 'doing' as const
+  }
+
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({
+        snapshot: {
+          ...makeUiSnapshot().snapshot,
+          runs: [liveRun],
+          activeTasks: [searchTask]
+        }
+      })
+    }
+    if (method === 'fleet.search') {
+      return {
+        query: String(input.query ?? ''),
+        board: input.board ? String(input.board) : null,
+        tasks: [searchTask],
+        error: null
+      } satisfies SearchResultPayload
+    }
+    if (method === 'fleet.taskDetail') {
+      return makeUiTaskDetail(String(input.taskId), `Detail for ${String(input.taskId)}`)
+    }
+    if (method === 'fleet.runs') {
+      return { runs: [liveRun], error: null } satisfies RunsListPayload
+    }
+    if (method === 'fleet.runLogs') {
+      const runId = String(input.runId)
+      return {
+        runId,
+        events: [
+          {
+            seq: 1,
+            runId,
+            kind: 'phase',
+            at: '2026-12-30T10:01:00Z',
+            summary: `Log event for ${runId}`,
+            meta: {}
+          }
+        ],
+        error: null
+      } satisfies RunLogsPayload
+    }
+    return {}
+  })
+
+  try {
+    await flushMicrotasks()
+
+    const searchNav = dash.doc.root
+      .querySelectorAll('.nav-item')
+      .find((btn) => btn.textContent.includes('Search All'))
+    assert.ok(searchNav, 'expected Search All nav item')
+    searchNav.click()
+
+    assert.equal(dash.doc.getElementById('af-global-search'), null, 'topbar #af-global-search should be hidden on Search All')
+    const initialInput = dash.doc.getElementById('af-search-page-input')
+    assert.ok(initialInput, 'expected #af-search-page-input on Search All view')
+
+    // Populate search results so a Task Detail Drawer can be opened from Search All
+    initialInput.value = 'slash'
+    initialInput.dispatchEvent('input')
+    initialInput.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+
+    const dispatchSlash = (overrides: Record<string, unknown> = {}) => {
+      const input = dash.doc.getElementById('af-search-page-input')
+      assert.ok(input, 'expected #af-search-page-input mounted on Search All view')
+      let selected = false
+      const origSelect = input.select.bind(input)
+      input.select = () => {
+        selected = true
+        origSelect()
+      }
+      let prevented = false
+      try {
+        dash.doc.dispatchEvent('keydown', {
+          key: '/',
+          isComposing: false,
+          keyCode: 191,
+          preventDefault: () => {
+            prevented = true
+          },
+          ...overrides
+        })
+      } finally {
+        input.select = origSelect
+      }
+      return { input, prevented, selected }
+    }
+
+    // 1. No drawer open & not typing in a field (e.g. after clicking a tier filter pill): focuses & selects #af-search-page-input
+    const findTierPill = (label: string) =>
+      dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON' && el.className.split(/\s+/).includes('filter-pill'))
+        .find((el) => el.textContent.trim() === label)
+    const activePill = findTierPill('Doing / Review / Blocked')
+    assert.ok(activePill, 'expected tier filter pill button on Search All view')
+    activePill.click()
+    findTierPill('Doing / Review / Blocked')!.focus()
+
+    const plain = dispatchSlash()
+    assert.equal(plain.prevented, true, '/ on Search All should call preventDefault()')
+    assert.equal(dash.doc.activeElement, plain.input, '/ on Search All should focus #af-search-page-input')
+    assert.equal(plain.selected, true, '/ on Search All should select #af-search-page-input')
+
+    // 2. Typing in #af-search-page-input or board <select>: isTypingInField() blocks /
+    const whileInInput = dispatchSlash()
+    assert.equal(whileInInput.prevented, false, '/ while focused in #af-search-page-input must not call preventDefault()')
+    assert.equal(whileInInput.selected, false, '/ while focused in #af-search-page-input must not call select()')
+
+    const boardSelect = dash.doc.root.findAll((el) => el.tagName === 'SELECT')[0]
+    assert.ok(boardSelect, 'expected board dropdown <select> on Search All view')
+    boardSelect.focus()
+    const whileInSelect = dispatchSlash()
+    assert.equal(whileInSelect.prevented, false, '/ while focused in board <select> must not call preventDefault()')
+    assert.equal(dash.doc.activeElement, boardSelect, '/ while focused in board <select> must preserve focus')
+    assert.equal(whileInSelect.selected, false)
+
+    // 3. Modifier keys and IME composition remain guarded on Search All view
+    for (const guard of [
+      { label: 'metaKey', event: { metaKey: true } },
+      { label: 'ctrlKey', event: { ctrlKey: true } },
+      { label: 'altKey', event: { altKey: true } },
+      { label: 'IME isComposing', event: { isComposing: true } },
+      { label: 'IME keyCode 229', event: { keyCode: 229 } }
+    ]) {
+      dash.doc.activeElement = null
+      const res = dispatchSlash(guard.event)
+      assert.equal(res.prevented, false, `/ with ${guard.label} must not call preventDefault()`)
+      assert.equal(dash.doc.activeElement, null, `/ with ${guard.label} must not focus #af-search-page-input`)
+      assert.equal(res.selected, false, `/ with ${guard.label} must not select #af-search-page-input`)
+    }
+
+    // 4. Open Task Detail Drawer on Search All view: / is blocked
+    const resultRow = dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.split(/\s+/).includes('compact-row'))
+      .find((el) => el.textContent.includes('agent-board-206'))
+    assert.ok(resultRow, 'expected search result row for agent-board-206')
+    resultRow.click()
+    await flushMicrotasks()
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Detail for agent-board-206'),
+      'expected Task Detail Drawer open on Search All view'
+    )
+
+    dash.doc.activeElement = null
+    const withTaskDrawer = dispatchSlash()
+    assert.equal(withTaskDrawer.prevented, false, '/ while Task Detail Drawer is open must not call preventDefault()')
+    assert.equal(dash.doc.activeElement, null, '/ while Task Detail Drawer is open must not focus #af-search-page-input')
+    assert.equal(withTaskDrawer.selected, false)
+
+    // 5. Open stacked Run Log Drawer on Search All view: / is blocked
+    const drawerRunRow = dash.doc.root
+      .querySelector('.detail-overlay')!
+      .findAll((el) => el.tagName === 'DIV' && el.className.includes('compact-row'))
+      .find((el) => el.textContent.includes('Search slash shortcut task'))
+    assert.ok(drawerRunRow, 'expected run row inside Task Detail Drawer')
+    drawerRunRow.click()
+    await flushMicrotasks()
+    assert.ok(
+      dash.doc.root.querySelector('.detail-overlay')!.textContent.includes('Log event for run-search-slash-1'),
+      'expected Run Log Drawer open on top of Task Detail Drawer'
+    )
+
+    dash.doc.activeElement = null
+    const withRunLogDrawer = dispatchSlash()
+    assert.equal(withRunLogDrawer.prevented, false, '/ while Run Log Drawer is open must not call preventDefault()')
+    assert.equal(dash.doc.activeElement, null, '/ while Run Log Drawer is open must not focus #af-search-page-input')
+    assert.equal(withRunLogDrawer.selected, false)
+
+    // 6. Close drawers via Escape: / focuses and selects #af-search-page-input again
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 27 })
+    dash.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 27 })
+    assert.equal(dash.doc.root.querySelector('.detail-overlay'), null)
+
+    dash.doc.activeElement = null
+    const afterClose = dispatchSlash()
+    assert.equal(afterClose.prevented, true, '/ after closing drawers on Search All should call preventDefault()')
+    assert.equal(dash.doc.activeElement, afterClose.input, '/ after closing drawers should focus #af-search-page-input')
+    assert.equal(afterClose.selected, true, '/ after closing drawers should select #af-search-page-input')
+  } finally {
+    dash.cleanup()
+  }
+})
