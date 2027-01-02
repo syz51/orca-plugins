@@ -342,8 +342,15 @@ test('computeStatusBar formats active runs, asks warning, and quota countdown', 
   assert.equal(bar.quota.tone, 'warning')
 })
 
-test('detectBoardWebUrl reads server from local config.toml', () => {
+test('detectBoardWebUrl reads server from local config.toml and honors BOARD_SERVER and BOARD_HOME', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'af-home-'))
+  const emptyHome = join(tmp, 'empty-home')
+  const customBoardHome = join(tmp, 'custom-board-home')
+  const missingBoardHome = join(tmp, 'missing-board-home')
+  const tildeBoardHome = join(tmp, 'tilde-board-home')
+  const prevBoardServer = process.env.BOARD_SERVER
+  const prevBoardHome = process.env.BOARD_HOME
+
   try {
     mkdirSync(join(tmp, '.local', 'share', 'agent-board'), { recursive: true })
     writeFileSync(
@@ -351,8 +358,85 @@ test('detectBoardWebUrl reads server from local config.toml', () => {
       'server = "https://board.example.test/"\n',
       'utf8'
     )
+    mkdirSync(customBoardHome, { recursive: true })
+    writeFileSync(
+      join(customBoardHome, 'config.toml'),
+      'server = "https://custom-home.example.test///"\n',
+      'utf8'
+    )
+    mkdirSync(tildeBoardHome, { recursive: true })
+    writeFileSync(
+      join(tildeBoardHome, 'config.toml'),
+      'server = "http://127.0.0.1:4321/"\n',
+      'utf8'
+    )
+    mkdirSync(emptyHome, { recursive: true })
+
+    // Default config lookup
     assert.equal(detectBoardWebUrl(tmp), 'https://board.example.test')
+
+    // BOARD_SERVER takes precedence over BOARD_HOME and default config, trimming whitespace and trailing slashes
+    assert.equal(
+      detectBoardWebUrl(tmp, {
+        BOARD_SERVER: '  https://env-server.example.test///  ',
+        BOARD_HOME: customBoardHome
+      }),
+      'https://env-server.example.test'
+    )
+    assert.equal(
+      detectBoardWebUrl(emptyHome, { BOARD_SERVER: 'http://localhost:8080/' }),
+      'http://localhost:8080'
+    )
+
+    // Invalid or non-http(s) BOARD_SERVER values are ignored (returning null without config, or falling back to config)
+    for (const invalidUrl of [
+      '',
+      '   ',
+      'ftp://board.example.test',
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      'board.example.test',
+      'https://',
+      'http://[invalid',
+      'https://board.example.test/with space'
+    ]) {
+      assert.equal(detectBoardWebUrl(emptyHome, { BOARD_SERVER: invalidUrl }), null)
+      assert.equal(
+        detectBoardWebUrl(tmp, { BOARD_SERVER: invalidUrl }),
+        'https://board.example.test'
+      )
+      assert.equal(
+        detectBoardWebUrl(tmp, { BOARD_SERVER: invalidUrl, BOARD_HOME: customBoardHome }),
+        'https://custom-home.example.test'
+      )
+    }
+
+    // BOARD_HOME reads <BOARD_HOME>/config.toml instead of default home config paths
+    assert.equal(
+      detectBoardWebUrl(tmp, { BOARD_HOME: customBoardHome }),
+      'https://custom-home.example.test'
+    )
+    assert.equal(
+      detectBoardWebUrl(tmp, { BOARD_HOME: '~/tilde-board-home' }),
+      'http://127.0.0.1:4321'
+    )
+    // Missing config under explicit BOARD_HOME does not fall back to default home config
+    assert.equal(detectBoardWebUrl(tmp, { BOARD_HOME: missingBoardHome }), null)
+
+    // Custom home without explicit env stays isolated from process.env; default homedir() reads process.env
+    process.env.BOARD_SERVER = 'https://ambient-env.example.test/'
+    process.env.BOARD_HOME = customBoardHome
+    assert.equal(detectBoardWebUrl(tmp), 'https://board.example.test')
+    assert.equal(detectBoardWebUrl(), 'https://ambient-env.example.test')
+
+    delete process.env.BOARD_SERVER
+    assert.equal(detectBoardWebUrl(tmp), 'https://board.example.test')
+    assert.equal(detectBoardWebUrl(), 'https://custom-home.example.test')
   } finally {
+    if (prevBoardServer === undefined) delete process.env.BOARD_SERVER
+    else process.env.BOARD_SERVER = prevBoardServer
+    if (prevBoardHome === undefined) delete process.env.BOARD_HOME
+    else process.env.BOARD_HOME = prevBoardHome
     rmSync(tmp, { recursive: true, force: true })
   }
 })
