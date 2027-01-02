@@ -51,6 +51,7 @@ interface UiState {
   surface: SurfaceMode
   scope: string // 'all' | 'asks' | 'runs' | 'fleet' | 'search' | <board-slug>
   prevScopeBeforeSearch: string
+  prevSidebarTabBeforeSearch: SidebarTab
   sidebarTab: SidebarTab
   data: FleetStatePayload | null
   pendingData: FleetStatePayload | null
@@ -270,6 +271,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     surface,
     scope: 'all',
     prevScopeBeforeSearch: 'all',
+    prevSidebarTabBeforeSearch: 'now',
     sidebarTab: 'now',
     data: null,
     pendingData: null,
@@ -678,7 +680,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         return
       }
       if (state.scope === 'search' && !isTypingInField()) {
-        selectScope(state.prevScopeBeforeSearch || 'all')
+        exitSearchScope()
         return
       }
     }
@@ -965,9 +967,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       clearOpenDrawers()
       if (state.scope !== 'search') {
         scopeSeq += 1
-        state.prevScopeBeforeSearch = isUnknownBoardInLoadedSnapshot(state.scope)
-          ? 'all'
-          : state.scope
+        recordScopeBeforeSearch()
         state.scope = 'search'
       }
     }
@@ -1448,12 +1448,38 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     state.taskHistory = []
   }
 
-  function selectScope(nextScope: string): void {
+  function recordScopeBeforeSearch(): void {
+    if (isUnknownBoardInLoadedSnapshot(state.scope)) {
+      state.prevScopeBeforeSearch = 'all'
+      state.prevSidebarTabBeforeSearch = 'now'
+      return
+    }
+    state.prevScopeBeforeSearch = state.scope
+    if (state.scope === 'all') {
+      state.prevSidebarTabBeforeSearch = state.sidebarTab === 'boards' ? 'boards' : 'now'
+    } else if (state.scope === 'asks') {
+      state.prevSidebarTabBeforeSearch = 'asks'
+    } else if (state.scope === 'fleet') {
+      state.prevSidebarTabBeforeSearch = 'fleet'
+    } else {
+      state.prevSidebarTabBeforeSearch = 'now'
+    }
+  }
+
+  function exitSearchScope(): void {
+    const targetScope = state.prevScopeBeforeSearch || 'all'
+    selectScope(targetScope, {
+      sidebarTab: targetScope === 'all' ? state.prevSidebarTabBeforeSearch : undefined
+    })
+  }
+
+  function selectScope(nextScope: string, opts: { sidebarTab?: SidebarTab } = {}): void {
     if (disposed) return
-    const resolvedScope = isUnknownBoardInLoadedSnapshot(nextScope) ? 'all' : nextScope
+    const unknownBoard = isUnknownBoardInLoadedSnapshot(nextScope)
+    const resolvedScope = unknownBoard ? 'all' : nextScope
     scopeSeq += 1
     if (resolvedScope === 'search' && state.scope !== 'search') {
-      state.prevScopeBeforeSearch = isUnknownBoardInLoadedSnapshot(state.scope) ? 'all' : state.scope
+      recordScopeBeforeSearch()
     }
     state.scope = resolvedScope
     state.queueFilter = ''
@@ -1462,7 +1488,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     if (state.surface === 'sidebar') {
       if (resolvedScope === 'asks') state.sidebarTab = 'asks'
       else if (resolvedScope === 'fleet') state.sidebarTab = 'fleet'
-      else if (resolvedScope === 'all') state.sidebarTab = 'now'
+      else if (resolvedScope === 'all') {
+        state.sidebarTab = !unknownBoard && opts.sidebarTab === 'boards' ? 'boards' : 'now'
+      }
     }
     if (resolvedScope === 'runs') {
       void loadRuns({ silent: Boolean(state.runsList && !state.runsList.error) })
@@ -4249,7 +4277,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       topLeft.appendChild(el('span', { className: 'scope-heading' }, 'Runs & Logs'))
     } else if (state.scope === 'search') {
       topLeft.appendChild(
-        el('button', { className: 'btn btn-ghost', type: 'button', onClick: () => selectScope(state.prevScopeBeforeSearch || 'all') }, '← Back')
+        el('button', { className: 'btn btn-ghost', type: 'button', onClick: () => exitSearchScope() }, '← Back')
       )
       topLeft.appendChild(el('span', { className: 'scope-heading' }, 'Search Fleet'))
     } else if (state.scope === 'fleet') {
@@ -4602,7 +4630,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
                 {
                   className: 'btn',
                   type: 'button',
-                  onClick: () => selectScope(state.prevScopeBeforeSearch || 'all')
+                  onClick: () => exitSearchScope()
                 },
                 '← Back'
               )
@@ -5054,6 +5082,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     }
     if (isUnknownBoardInLoadedSnapshot(state.prevScopeBeforeSearch)) {
       state.prevScopeBeforeSearch = 'all'
+      state.prevSidebarTabBeforeSearch = 'now'
     }
     if (state.searchBoard && isUnknownBoardInLoadedSnapshot(state.searchBoard)) {
       state.searchBoard = ''

@@ -18400,17 +18400,18 @@ test('Sidebar tab switches sync state.scope after fleet.focusScope for prevScope
     await flushMicrotasks()
     assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Search')
 
-    // Escape exits search to prevScopeBeforeSearch ('all' -> Now tab), not stale 'asks'
+    // Escape exits search to prevScopeBeforeSearch ('all' + Boards tab), not stale 'asks'
     ui.doc.activeElement = null
     ui.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 27 })
     await flushMicrotasks()
     assert.equal(
-      isActiveTab(findTab('Now')),
+      isActiveTab(findTab('Boards')),
       true,
-      'Boards tab must sync state.scope to all so search does not record stale asks'
+      'Boards tab must sync state.scope to all and restore Boards tab on Escape instead of stale asks'
     )
+    assert.ok(ui.doc.getElementById('af-global-search'), 'returned Boards tab should render #af-global-search')
 
-    // 2. fleet.focusScope('fleet') -> click Boards tab -> runGlobalSearch -> ← Back must not return to stale 'fleet'
+    // 2. fleet.focusScope('fleet') -> click Boards tab -> runGlobalSearch -> ← Back restores Boards tab, not stale 'fleet'
     ui.emit('fleet.focusScope', { scope: 'fleet', surface: 'sidebar' })
     assert.equal(isActiveTab(findTab('Fleet')), true)
     findTab('Boards')!.click()
@@ -18425,10 +18426,11 @@ test('Sidebar tab switches sync state.scope after fleet.focusScope for prevScope
     findButton('← Back')!.click()
     await flushMicrotasks()
     assert.equal(
-      isActiveTab(findTab('Now')),
+      isActiveTab(findTab('Boards')),
       true,
-      'Boards tab must sync state.scope to all so ← Back does not return to stale fleet'
+      'Boards tab must sync state.scope to all and restore Boards tab on ← Back instead of stale fleet'
     )
+    assert.ok(ui.doc.getElementById('af-global-search'), 'returned Boards tab should render #af-global-search')
 
     // 3. autoFollowWorkspace stays off on Asks/Fleet tabs and works after switching back to Now or Boards
     ui.emit('fleet.focusScope', { scope: 'asks', surface: 'sidebar' })
@@ -18683,5 +18685,198 @@ test('onDocumentKeyDown focuses and selects #af-search-page-input on Search All 
     assert.equal(afterClose.selected, true, '/ after closing drawers should select #af-search-page-input')
   } finally {
     dash.cleanup()
+  }
+})
+
+test('Sidebar Search preserves originating Boards/Now/Asks/Fleet tab on Back/Escape while Board Zoom ← All and focusScope(all) land on Now', async () => {
+  let updatedAt = 1000
+  const basePayload = makeUiSnapshot({
+    updatedAt,
+    autoFollowWorkspace: false,
+    focusedBoard: 'agent-board'
+  })
+  const ui = mountUiHarness('sidebar', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({
+        updatedAt,
+        autoFollowWorkspace: false,
+        focusedBoard: 'agent-board'
+      })
+    }
+    if (method === 'fleet.boardDetail') {
+      return {
+        board: String(input.board),
+        tasks: [makeUiTask('agent-board-7', 'Sidebar Search Tab Preservation Task')],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    if (method === 'fleet.search') {
+      return {
+        query: String(input.query ?? ''),
+        board: input.board ? String(input.board) : null,
+        tasks: [makeUiTask('agent-board-7', 'Sidebar Search Tab Preservation Task')],
+        error: null
+      } satisfies SearchResultPayload
+    }
+    return {}
+  })
+
+  const findButton = (label: string) =>
+    ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === label || el.textContent.includes(label))
+  const findTab = (label: string) =>
+    ui.doc.root.querySelectorAll('.sb-tab').find((el) => el.textContent.includes(label))
+  const isActiveTab = (btn: MockElement | undefined) =>
+    Boolean(btn && btn.className.split(/\s+/).includes('active'))
+  const pressEscape = () => {
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 27 })
+  }
+
+  try {
+    await flushMicrotasks()
+
+    // 1. Sidebar Boards tab -> #af-global-search -> re-search -> ← Back returns to Boards tab
+    findTab('Boards')!.click()
+    assert.equal(isActiveTab(findTab('Boards')), true)
+    const sbSearch1 = ui.doc.getElementById('af-global-search')
+    assert.ok(sbSearch1, 'expected #af-global-search on Boards tab')
+    sbSearch1.value = 'first'
+    sbSearch1.dispatchEvent('input')
+    sbSearch1.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Search')
+
+    // Re-searching while already in Search must preserve prevSidebarTabBeforeSearch ('boards')
+    const pageSearch = ui.doc.getElementById('af-search-page-input')
+    assert.ok(pageSearch, 'expected #af-search-page-input in Sidebar Search')
+    pageSearch.value = 'second'
+    pageSearch.dispatchEvent('input')
+    pageSearch.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+    ui.emit('fleet.focusScope', { scope: 'search', surface: 'sidebar' })
+
+    findButton('← Back')!.click()
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Agent Fleet')
+    assert.equal(isActiveTab(findTab('Boards')), true, '← Back from Sidebar Search should return to Boards tab')
+    assert.ok(ui.doc.getElementById('af-global-search'), 'Boards tab search input should be visible after ← Back')
+
+    // 2. Sidebar Boards tab -> #af-global-search -> Escape returns to Boards tab
+    const sbSearch2 = ui.doc.getElementById('af-global-search')!
+    sbSearch2.value = 'third'
+    sbSearch2.dispatchEvent('input')
+    sbSearch2.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Search')
+
+    pressEscape()
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Agent Fleet')
+    assert.equal(isActiveTab(findTab('Boards')), true, 'Escape from Sidebar Search should return to Boards tab')
+    assert.ok(ui.doc.getElementById('af-global-search'), 'Boards tab search input should be visible after Escape')
+
+    // 3. Sidebar Boards tab -> focusScope('search') -> ← Back returns to Boards tab
+    ui.emit('fleet.focusScope', { scope: 'search', surface: 'sidebar' })
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Search')
+    findButton('← Back')!.click()
+    await flushMicrotasks()
+    assert.equal(isActiveTab(findTab('Boards')), true, 'focusScope(search) from Boards tab should return to Boards tab')
+
+    // 4. External fleet.focusScope({ scope: 'all' }) from Search still lands on Now tab
+    ui.emit('fleet.focusScope', { scope: 'search', surface: 'sidebar' })
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Search')
+    ui.emit('fleet.focusScope', { scope: 'all', surface: 'sidebar' })
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Agent Fleet')
+    assert.equal(isActiveTab(findTab('Now')), true, 'external fleet.focusScope(all) should still land on Now tab')
+
+    // 5. Now / Asks / Fleet tabs -> focusScope('search') -> Escape returns to originating tab
+    for (const tabName of ['Now', 'Asks', 'Fleet'] as const) {
+      findTab(tabName)!.click()
+      await flushMicrotasks()
+      assert.equal(isActiveTab(findTab(tabName)), true)
+      ui.emit('fleet.focusScope', { scope: 'search', surface: 'sidebar' })
+      assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Search')
+      pressEscape()
+      await flushMicrotasks()
+      assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Agent Fleet')
+      assert.equal(
+        isActiveTab(findTab(tabName)),
+        true,
+        `Escape from Sidebar Search entered from ${tabName} should return to ${tabName} tab`
+      )
+    }
+
+    // 6. Boards tab -> Board Zoom -> Search -> ← Back/Escape returns to Board Zoom, and ← All lands on Now
+    findTab('Boards')!.click()
+    assert.equal(isActiveTab(findTab('Boards')), true)
+    const boardRow = ui.doc.root.querySelector('[data-board-slug="agent-board"]')
+    assert.ok(boardRow, 'expected agent-board row on Boards tab')
+    boardRow.click()
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'agent-board')
+
+    const queueFilter = ui.doc.getElementById('af-queue-filter')
+    assert.ok(queueFilter, 'expected #af-queue-filter in Sidebar Board Zoom')
+    queueFilter.value = 'agent-board-7'
+    queueFilter.dispatchEvent('input')
+    queueFilter.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Search')
+
+    pressEscape()
+    await flushMicrotasks()
+    assert.equal(
+      ui.doc.root.querySelector('.nav-name')?.textContent,
+      'agent-board',
+      'Escape from Sidebar Search entered from Board Zoom should return to Board Zoom'
+    )
+
+    findButton('← All')!.click()
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Agent Fleet')
+    assert.equal(isActiveTab(findTab('Now')), true, '← All from Board Zoom should still land on Now tab')
+
+    // 7. Boards tab -> Board Zoom -> Search -> zoomed board removed from snapshot -> ← Back defaults to Now (not Boards)
+    findTab('Boards')!.click()
+    ui.doc.root.querySelector('[data-board-slug="agent-board"]')!.click()
+    await flushMicrotasks()
+    const queueFilter2 = ui.doc.getElementById('af-queue-filter')!
+    queueFilter2.value = 'removed'
+    queueFilter2.dispatchEvent('input')
+    queueFilter2.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Search')
+
+    updatedAt += 1000
+    ui.emit(
+      'fleet.updated',
+      makeUiSnapshot({
+        updatedAt,
+        autoFollowWorkspace: false,
+        focusedBoard: null,
+        snapshot: {
+          ...basePayload.snapshot!,
+          boards: []
+        }
+      })
+    )
+    await flushMicrotasks()
+
+    findButton('← Back')!.click()
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Agent Fleet')
+    assert.equal(
+      isActiveTab(findTab('Now')),
+      true,
+      '← Back after reconciled unknown board should default to Now tab, not stale Boards tab'
+    )
+  } finally {
+    ui.cleanup()
   }
 })
