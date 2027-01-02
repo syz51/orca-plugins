@@ -957,11 +957,16 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     const trimmed = query.trim()
     state.searchQuery = query
     if (opts.board !== undefined) state.searchBoard = opts.board
+    if (state.searchBoard && isUnknownBoardInLoadedSnapshot(state.searchBoard)) {
+      state.searchBoard = ''
+    }
     if (opts.switchScope !== false) {
       clearOpenDrawers()
       if (state.scope !== 'search') {
         scopeSeq += 1
-        state.prevScopeBeforeSearch = state.scope
+        state.prevScopeBeforeSearch = isUnknownBoardInLoadedSnapshot(state.scope)
+          ? 'all'
+          : state.scope
         state.scope = 'search'
       }
     }
@@ -3676,7 +3681,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
         case 'proposals':
           return t.status === 'open' && !t.cooledAt && (t.isProposal || !t.auto)
         case 'icebox':
-          return Boolean(t.cooledAt)
+          return t.status === 'open' && Boolean(t.cooledAt)
         case 'closed':
           return t.status === 'done' || t.status === 'dropped'
         default:
@@ -5034,6 +5039,9 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
     }
     if (isUnknownBoardInLoadedSnapshot(state.prevScopeBeforeSearch)) {
       state.prevScopeBeforeSearch = 'all'
+    }
+    if (state.searchBoard && isUnknownBoardInLoadedSnapshot(state.searchBoard)) {
+      state.searchBoard = ''
     }
     if (autoFollowed) {
       const cached = state.boardDetail[state.scope]
