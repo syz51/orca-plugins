@@ -17902,3 +17902,332 @@ test('selectScope records prevScopeBeforeSearch when entering Search All and pre
     dash.cleanup()
   }
 })
+
+test('applyIncomingData reconciles removed searchBoard on healthy snapshot while preserving it on transient errors, and runGlobalSearch clears unknown board', async () => {
+  const dotfilesBoard = {
+    ...makeUiSnapshot().snapshot.boards[0],
+    slug: 'dotfiles',
+    title: 'dotfiles',
+    repos: ['github.com/syz51/dotfiles']
+  }
+  const twoBoardsSnap = (updatedAt: number): FleetStatePayload =>
+    makeUiSnapshot({
+      updatedAt,
+      snapshot: {
+        ...makeUiSnapshot().snapshot,
+        boards: [...makeUiSnapshot().snapshot.boards, dotfilesBoard]
+      }
+    })
+  const oneBoardSnap = (updatedAt: number): FleetStatePayload =>
+    makeUiSnapshot({
+      updatedAt,
+      snapshot: {
+        ...makeUiSnapshot().snapshot
+      }
+    })
+  const transientErrorSnap = (updatedAt: number): FleetStatePayload =>
+    makeUiSnapshot({
+      updatedAt,
+      error: 'Board server unreachable (transient)',
+      snapshot: {
+        ...makeUiSnapshot().snapshot,
+        boards: []
+      }
+    })
+
+  // 1. Transient snapshot errors preserve searchBoard; healthy snapshot omitting the board clears it
+  {
+    const searchCalls: { query: string; board: unknown; includeIcebox: unknown }[] = []
+    const dash = mountUiHarness('dashboard', (method, input) => {
+      if (method === 'fleet.snapshot') return twoBoardsSnap(1000)
+      if (method === 'fleet.boardDetail') {
+        return {
+          board: String(input.board),
+          tasks: [makeUiTask('dotfiles-1', 'Dotfiles match', 'dotfiles')],
+          iceboxTasks: [],
+          recentDone: [],
+          recentDropped: [],
+          error: null
+        } satisfies BoardDetailPayload
+      }
+      if (method === 'fleet.search') {
+        searchCalls.push({
+          query: String(input.query ?? ''),
+          board: input.board,
+          includeIcebox: input.includeIcebox
+        })
+        return {
+          query: String(input.query ?? ''),
+          board: input.board ? String(input.board) : null,
+          tasks: [makeUiTask('dotfiles-1', 'Dotfiles match', 'dotfiles')],
+          error: null
+        } satisfies SearchResultPayload
+      }
+      return {}
+    })
+
+    const findNavButton = (label: string) =>
+      dash.doc.root.querySelectorAll('.nav-item').find((btn) => btn.textContent.includes(label))
+    const findButton = (label: string) =>
+      dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.trim() === label)
+    const findBoardSelect = () =>
+      dash.doc.root.findAll((el) => el.tagName === 'SELECT')[0]
+
+    try {
+      await flushMicrotasks()
+
+      // Zoom into dotfiles, then enter Search All and scope search to dotfiles
+      findNavButton('dotfiles')!.click()
+      await flushMicrotasks()
+      findNavButton('Search All')!.click()
+
+      const select1 = findBoardSelect()
+      assert.ok(select1, 'expected board <select> in Search All')
+      select1.value = 'dotfiles'
+      select1.dispatchEvent('change')
+
+      const searchInput = dash.doc.getElementById('af-search-page-input')
+      assert.ok(searchInput, 'expected #af-search-page-input')
+      searchInput.value = 'match'
+      searchInput.dispatchEvent('input')
+      searchInput.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+      await flushMicrotasks()
+
+      assert.equal(searchCalls.length, 1)
+      assert.equal(searchCalls[0].board, 'dotfiles')
+      assert.ok(
+        !dash.doc.root.textContent.includes('dotfiles · dotfiles-1'),
+        'board prefix should be hidden when searchBoard filters to a single board'
+      )
+
+      // Transient snapshot error arrives with empty boards -> searchBoard must be preserved
+      dash.emit('fleet.updated', transientErrorSnap(2000))
+      await flushMicrotasks()
+      assert.ok(dash.doc.root.textContent.includes('Board server unreachable (transient)'))
+
+      findButton('Search')!.click()
+      await flushMicrotasks()
+      assert.equal(searchCalls.length, 2)
+      assert.equal(
+        searchCalls[1].board,
+        'dotfiles',
+        'transient snapshot error must preserve state.searchBoard on subsequent searches'
+      )
+
+      // Healthy snapshot recovers with dotfiles -> dotfiles option remains selected
+      dash.emit('fleet.updated', twoBoardsSnap(3000))
+      await flushMicrotasks()
+      const recoveredSelect = findBoardSelect()
+      const dotfilesOpt = recoveredSelect?.children.find(
+        (c): c is MockElement => c instanceof MockElement && c.getAttribute('value') === 'dotfiles'
+      )
+      assert.ok(dotfilesOpt, 'expected dotfiles option after recovery')
+      assert.equal(
+        (dotfilesOpt as MockElement & { selected?: boolean }).selected,
+        true,
+        'dotfiles option should stay selected after transient error recovery'
+      )
+
+      // Healthy snapshot omits dotfiles -> searchBoard must be cleared to ''
+      dash.emit('fleet.updated', oneBoardSnap(4000))
+      await flushMicrotasks()
+
+      assert.ok(
+        dash.doc.root.textContent.includes('dotfiles · dotfiles-1'),
+        'clearing removed searchBoard must restore board prefixes on rendered search results'
+      )
+
+      // Toggling Include Icebox and re-submitting Search must query all boards (board: undefined)
+      findButton('Include Icebox')!.click()
+      await flushMicrotasks()
+      assert.equal(searchCalls.length, 3)
+      assert.equal(
+        searchCalls[2].board,
+        undefined,
+        'toggling Include Icebox after board removal must not filter by removed searchBoard'
+      )
+
+      findButton('Search')!.click()
+      await flushMicrotasks()
+      assert.equal(searchCalls.length, 4)
+      assert.equal(
+        searchCalls[3].board,
+        undefined,
+        'submitting Search after board removal must not filter by removed searchBoard'
+      )
+
+      // ← Back returns to All Fleet because prevScopeBeforeSearch was also reconciled
+      const backBtn = dash.doc.root
+        .findAll((el) => el.tagName === 'BUTTON')
+        .find((el) => el.textContent.includes('← Back'))
+      assert.ok(backBtn)
+      backBtn.click()
+      await flushMicrotasks()
+      assert.equal(dash.doc.root.querySelector('.scope-heading')?.textContent, 'All Fleet')
+    } finally {
+      dash.cleanup()
+    }
+  }
+
+  // 2. runGlobalSearch clears an unknown opts.board against the loaded healthy snapshot
+  {
+    const searchCalls: { query: string; board: unknown }[] = []
+    const dash = mountUiHarness('dashboard', (method, input) => {
+      if (method === 'fleet.snapshot') return twoBoardsSnap(1000)
+      if (method === 'fleet.boardDetail') {
+        return {
+          board: String(input.board),
+          tasks: [],
+          iceboxTasks: [],
+          recentDone: [],
+          recentDropped: [],
+          error: null
+        } satisfies BoardDetailPayload
+      }
+      if (method === 'fleet.search') {
+        searchCalls.push({ query: String(input.query ?? ''), board: input.board })
+        return {
+          query: String(input.query ?? ''),
+          board: input.board ? String(input.board) : null,
+          tasks: [],
+          error: null
+        } satisfies SearchResultPayload
+      }
+      return {}
+    })
+
+    try {
+      await flushMicrotasks()
+      const dotfilesNav = dash.doc.root
+        .querySelectorAll('.nav-item')
+        .find((btn) => btn.textContent.includes('dotfiles'))
+      assert.ok(dotfilesNav)
+      dotfilesNav.click()
+      await flushMicrotasks()
+
+      // Capture Board Zoom's queue filter input (whose Enter handler passes { board: 'dotfiles' })
+      const staleQueueSearch = dash.doc.getElementById('af-queue-filter')
+      assert.ok(staleQueueSearch, 'expected #af-queue-filter in Board Zoom')
+      staleQueueSearch.value = 'stale-query'
+
+      // Healthy snapshot removes dotfiles before the stale handler triggers runGlobalSearch
+      dash.emit('fleet.updated', oneBoardSnap(2000))
+      await flushMicrotasks()
+
+      staleQueueSearch.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+      await flushMicrotasks()
+
+      assert.equal(searchCalls.length, 1)
+      assert.equal(
+        searchCalls[0].board,
+        undefined,
+        'runGlobalSearch must clear opts.board when it is unknown in the loaded healthy snapshot'
+      )
+    } finally {
+      dash.cleanup()
+    }
+  }
+})
+
+test('Search All Icebox tier filter only includes open cooled tasks and excludes closed or active cooled tasks', async () => {
+  const searchTasks = [
+    {
+      ...makeUiTask('agent-board-201', 'True Icebox Task', 'agent-board'),
+      status: 'open' as const,
+      cooledAt: '2026-12-28T00:00:00Z'
+    },
+    {
+      ...makeUiTask('agent-board-202', 'Cooled Done Task', 'agent-board'),
+      status: 'done' as const,
+      cooledAt: '2026-12-27T00:00:00Z'
+    },
+    {
+      ...makeUiTask('agent-board-203', 'Cooled Dropped Task', 'agent-board'),
+      status: 'dropped' as const,
+      cooledAt: '2026-12-26T00:00:00Z'
+    },
+    {
+      ...makeUiTask('agent-board-204', 'Cooled Active Task', 'agent-board'),
+      status: 'doing' as const,
+      cooledAt: '2026-12-25T00:00:00Z'
+    },
+    {
+      ...makeUiTask('agent-board-205', 'Open Active Queue Task', 'agent-board'),
+      status: 'open' as const,
+      auto: true,
+      cooledAt: null
+    }
+  ]
+
+  const dash = mountUiHarness('dashboard', (method, input) => {
+    if (method === 'fleet.snapshot') return makeUiSnapshot()
+    if (method === 'fleet.search') {
+      return {
+        query: String(input.query ?? ''),
+        board: input.board ? String(input.board) : null,
+        tasks: searchTasks,
+        error: null
+      } satisfies SearchResultPayload
+    }
+    return {}
+  })
+
+  const findPill = (label: string) =>
+    dash.doc.root
+      .findAll((el) => el.tagName === 'BUTTON' && el.className.split(/\s+/).includes('filter-pill'))
+      .find((el) => el.textContent.trim() === label)
+
+  try {
+    await flushMicrotasks()
+
+    const searchNav = dash.doc.root
+      .querySelectorAll('.nav-item')
+      .find((btn) => btn.textContent.includes('Search All'))
+    assert.ok(searchNav)
+    searchNav.click()
+
+    const searchInput = dash.doc.getElementById('af-search-page-input')
+    assert.ok(searchInput)
+    searchInput.value = 'Task'
+    searchInput.dispatchEvent('input')
+    searchInput.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+
+    assert.ok(dash.doc.root.textContent.includes('5 of 5'), 'expected all 5 results initially')
+
+    // Click Icebox tier filter pill
+    const iceboxPill = findPill('Icebox')
+    assert.ok(iceboxPill, 'expected Icebox tier filter pill')
+    iceboxPill.click()
+
+    const iceboxText = dash.doc.root.textContent
+    assert.ok(iceboxText.includes('1 of 5'), `expected 1 of 5 under Icebox filter, got: ${iceboxText}`)
+    assert.ok(iceboxText.includes('True Icebox Task'), 'expected open cooled task under Icebox')
+    assert.ok(!iceboxText.includes('Cooled Done Task'), 'done task with cooledAt must not appear under Icebox')
+    assert.ok(!iceboxText.includes('Cooled Dropped Task'), 'dropped task with cooledAt must not appear under Icebox')
+    assert.ok(!iceboxText.includes('Cooled Active Task'), 'doing task with cooledAt must not appear under Icebox')
+    assert.ok(!iceboxText.includes('Open Active Queue Task'), 'uncooled open task must not appear under Icebox')
+
+    // Done / Dropped filter still contains both closed cooled tasks
+    const closedPill = findPill('Done / Dropped')
+    assert.ok(closedPill, 'expected Done / Dropped tier filter pill')
+    closedPill.click()
+    const closedText = dash.doc.root.textContent
+    assert.ok(closedText.includes('2 of 5'), 'expected 2 of 5 under Done / Dropped filter')
+    assert.ok(closedText.includes('Cooled Done Task'))
+    assert.ok(closedText.includes('Cooled Dropped Task'))
+    assert.ok(!closedText.includes('True Icebox Task'))
+
+    // Doing / Review / Blocked filter still contains the active cooled task
+    const activePill = findPill('Doing / Review / Blocked')
+    assert.ok(activePill, 'expected Doing / Review / Blocked tier filter pill')
+    activePill.click()
+    const activeText = dash.doc.root.textContent
+    assert.ok(activeText.includes('1 of 5'), 'expected 1 of 5 under Doing / Review / Blocked filter')
+    assert.ok(activeText.includes('Cooled Active Task'))
+  } finally {
+    dash.cleanup()
+  }
+})
