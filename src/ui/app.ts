@@ -5078,6 +5078,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       state.scope = 'all'
       state.queueFilter = ''
       state.queuePriority = ''
+      if (state.surface === 'sidebar') state.sidebarTab = 'now'
       autoFollowed = false
     }
     if (isUnknownBoardInLoadedSnapshot(state.prevScopeBeforeSearch)) {

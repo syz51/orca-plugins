@@ -18964,3 +18964,186 @@ test('Sidebar Search preserves originating Boards/Now/Asks/Fleet tab on Back/Esc
     ui.cleanup()
   }
 })
+
+test('Sidebar applyIncomingData resets sidebarTab to now when reconciling a removed zoomed board from Asks, Fleet, or Boards', async () => {
+  let updatedAt = 1000
+  const openDashboardScopes: string[] = []
+  const basePayload = makeUiSnapshot({
+    updatedAt,
+    autoFollowWorkspace: false,
+    focusedBoard: 'agent-board'
+  })
+
+  const initialBoards = basePayload.snapshot!.boards
+  const makeHealthySnapshot = (
+    boards: typeof initialBoards,
+    focusedBoard: string | null = boards[0]?.slug ?? null,
+    autoFollowWorkspace = false
+  ) => {
+    updatedAt += 1000
+    return makeUiSnapshot({
+      updatedAt,
+      autoFollowWorkspace,
+      focusedBoard,
+      snapshot: {
+        ...basePayload.snapshot!,
+        boards
+      }
+    })
+  }
+
+  const otherBoard = {
+    ...initialBoards[0],
+    slug: 'other-board',
+    title: 'Other Board'
+  }
+
+  const ui = mountUiHarness('sidebar', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({
+        updatedAt,
+        autoFollowWorkspace: false,
+        focusedBoard: 'agent-board'
+      })
+    }
+    if (method === 'fleet.boardDetail') {
+      const board = String(input.board)
+      return {
+        board,
+        tasks: [makeUiTask(`${board}-1`, `Task on ${board}`, board)],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    if (method === 'fleet.openDashboard') {
+      openDashboardScopes.push(String(input.scope ?? ''))
+      return { ok: true }
+    }
+    return {}
+  })
+
+  const findButton = (label: string) =>
+    ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === label || el.textContent.includes(label))
+  const findTab = (label: string) =>
+    ui.doc.root.querySelectorAll('.sb-tab').find((el) => el.textContent.includes(label))
+  const isActiveTab = (btn: MockElement | undefined) =>
+    Boolean(btn && btn.className.split(/\s+/).includes('active'))
+
+  try {
+    await flushMicrotasks()
+
+    const cases: Array<{
+      tab: 'Asks' | 'Fleet' | 'Boards'
+      enterZoom: () => void
+    }> = [
+      {
+        tab: 'Asks',
+        enterZoom: () => {
+          const thisRepoBtn = findButton('This repo')
+          assert.ok(thisRepoBtn, 'expected This repo button on Asks tab')
+          thisRepoBtn.click()
+        }
+      },
+      {
+        tab: 'Fleet',
+        enterZoom: () => {
+          ui.emit('fleet.focusScope', { scope: 'agent-board', surface: 'sidebar' })
+        }
+      },
+      {
+        tab: 'Boards',
+        enterZoom: () => {
+          const boardRow = ui.doc.root.querySelector('[data-board-slug="agent-board"]')
+          assert.ok(boardRow, 'expected agent-board row on Boards tab')
+          boardRow.click()
+        }
+      }
+    ]
+
+    for (const c of cases) {
+      // Ensure agent-board is present in the loaded snapshot before zooming
+      ui.emit('fleet.updated', makeHealthySnapshot([...basePayload.snapshot!.boards, otherBoard], 'agent-board'))
+      await flushMicrotasks()
+
+      findTab(c.tab)!.click()
+      await flushMicrotasks()
+      assert.equal(isActiveTab(findTab(c.tab)), true, `expected ${c.tab} tab to be active before zoom`)
+
+      c.enterZoom()
+      await flushMicrotasks()
+      assert.equal(
+        ui.doc.root.querySelector('.nav-name')?.textContent,
+        'agent-board',
+        `expected Sidebar to zoom into agent-board from ${c.tab} tab`
+      )
+
+      // Healthy snapshot removes agent-board while leaving other-board
+      ui.emit('fleet.updated', makeHealthySnapshot([otherBoard], 'other-board'))
+      await flushMicrotasks()
+
+      assert.equal(
+        ui.doc.root.querySelector('.nav-name')?.textContent,
+        'Agent Fleet',
+        `expected removed board from ${c.tab} tab to reconcile header back to Agent Fleet`
+      )
+      assert.equal(
+        isActiveTab(findTab('Now')),
+        true,
+        `expected removed board from ${c.tab} tab to reset sidebarTab to Now`
+      )
+      assert.equal(
+        isActiveTab(findTab(c.tab)),
+        false,
+        `expected ${c.tab} tab not to remain active after reconciling removed board`
+      )
+      if (c.tab === 'Boards') {
+        assert.equal(
+          ui.doc.getElementById('af-global-search'),
+          null,
+          'Now tab after Boards reconciliation should not render Boards #af-global-search'
+        )
+      }
+
+      // Verify state.scope === 'all' and state.sidebarTab === 'now' are synchronized:
+      // 1) Opening Full dashboard uses scope 'all' (not stale 'asks'/'fleet')
+      openDashboardScopes.length = 0
+      findButton('⤢ Full')!.click()
+      await flushMicrotasks()
+      assert.deepEqual(
+        openDashboardScopes,
+        ['all'],
+        `⤢ Full after ${c.tab} removed-board reconciliation must open scope 'all'`
+      )
+
+      // 2) Entering Search and clicking ← Back returns to Now tab (not stale Asks/Fleet/Boards)
+      ui.emit('fleet.focusScope', { scope: 'search', surface: 'sidebar' })
+      assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Search')
+      findButton('← Back')!.click()
+      await flushMicrotasks()
+      assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Agent Fleet')
+      assert.equal(
+        isActiveTab(findTab('Now')),
+        true,
+        `← Back from Search after ${c.tab} removed-board reconciliation must land on Now tab`
+      )
+
+      // 3) Auto-follow from the reconciled Now tab follows other-board cleanly without hijacking Asks/Fleet
+      ui.emit('fleet.updated', makeHealthySnapshot([otherBoard], 'other-board', true))
+      await flushMicrotasks()
+      assert.equal(
+        ui.doc.root.querySelector('.nav-name')?.textContent,
+        'other-board',
+        `autoFollowWorkspace after ${c.tab} removed-board reconciliation should follow from Now tab`
+      )
+      findButton('← All')!.click()
+      await flushMicrotasks()
+      assert.equal(isActiveTab(findTab('Now')), true)
+    }
+  } finally {
+    ui.cleanup()
+  }
+})
