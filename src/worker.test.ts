@@ -4385,7 +4385,7 @@ test('sidebar Full button passes active tab, zoomed board, or all from Now/Board
     assert.deepEqual(openCalls.at(-1), { scope: 'all' })
 
     // 6. Zoomed board -> zoomed board slug
-    findButton('← All').click()
+    findButton('← Back').click()
     await flushMicrotasks()
     findButton('This repo').click()
     await flushMicrotasks()
@@ -18229,5 +18229,252 @@ test('Search All Icebox tier filter only includes open cooled tasks and excludes
     assert.ok(activeText.includes('Cooled Active Task'))
   } finally {
     dash.cleanup()
+  }
+})
+
+test('Sidebar Search header ← Back button returns to prevScopeBeforeSearch while Board Zoom keeps ← All', async () => {
+  const ui = mountUiHarness('sidebar', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({ autoFollowWorkspace: false, focusedBoard: 'agent-board' })
+    }
+    if (method === 'fleet.boardDetail') {
+      return {
+        board: String(input.board),
+        tasks: [makeUiTask('agent-board-1', 'Zoomed Sidebar Task')],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    if (method === 'fleet.search') {
+      return {
+        query: String(input.query ?? ''),
+        board: input.board ? String(input.board) : null,
+        tasks: [makeUiTask('agent-board-1', 'Zoomed Sidebar Task')],
+        error: null
+      } satisfies SearchResultPayload
+    }
+    return {}
+  })
+
+  const findButton = (label: string) =>
+    ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === label || el.textContent.includes(label))
+  const findTab = (label: string) =>
+    ui.doc.root.querySelectorAll('.sb-tab').find((el) => el.textContent.includes(label))
+  const isActiveTab = (btn: MockElement | undefined) =>
+    Boolean(btn && btn.className.split(/\s+/).includes('active'))
+
+  try {
+    await flushMicrotasks()
+
+    // 1. Zoom into agent-board -> launch deep search from #af-queue-filter -> ← Back returns to zoomed board
+    const thisRepoBtn = findButton('This repo')
+    assert.ok(thisRepoBtn, 'expected This repo button in Sidebar header')
+    thisRepoBtn.click()
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'agent-board')
+    assert.ok(findButton('← All'), 'expected ← All button in Sidebar Board Zoom header')
+    assert.equal(findButton('← Back'), undefined, 'Board Zoom should render ← All, not ← Back')
+
+    const queueFilter = ui.doc.getElementById('af-queue-filter')
+    assert.ok(queueFilter, 'expected #af-queue-filter in Sidebar Board Zoom')
+    queueFilter.value = 'agent-board-1'
+    queueFilter.dispatchEvent('input')
+    queueFilter.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Search')
+    const backBtn = findButton('← Back')
+    assert.ok(backBtn, 'expected ← Back button in Sidebar Search header')
+    assert.equal(findButton('← All'), undefined, 'Sidebar Search should render ← Back, not ← All')
+
+    backBtn.click()
+    await flushMicrotasks()
+    assert.equal(
+      ui.doc.root.querySelector('.nav-name')?.textContent,
+      'agent-board',
+      '← Back from Sidebar Search should return to the prior zoomed board'
+    )
+    assert.ok(findButton('← All'), 'returned Board Zoom should still render ← All')
+
+    // 2. Clicking ← All from Board Zoom still returns to All (Now tab)
+    findButton('← All')!.click()
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Agent Fleet')
+    assert.equal(isActiveTab(findTab('Now')), true)
+
+    // 3. Asks tab -> Search via focusScope -> ← Back returns to Asks tab
+    findTab('Asks')!.click()
+    await flushMicrotasks()
+    assert.equal(isActiveTab(findTab('Asks')), true)
+    ui.emit('fleet.focusScope', { scope: 'search', surface: 'sidebar' })
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Search')
+    findButton('← Back')!.click()
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Agent Fleet')
+    assert.equal(isActiveTab(findTab('Asks')), true)
+
+    // 4. Fleet tab -> Search via focusScope -> ← Back returns to Fleet tab
+    findTab('Fleet')!.click()
+    await flushMicrotasks()
+    assert.equal(isActiveTab(findTab('Fleet')), true)
+    ui.emit('fleet.focusScope', { scope: 'search', surface: 'sidebar' })
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Search')
+    findButton('← Back')!.click()
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Agent Fleet')
+    assert.equal(isActiveTab(findTab('Fleet')), true)
+  } finally {
+    ui.cleanup()
+  }
+})
+
+test('Sidebar tab switches sync state.scope after fleet.focusScope for prevScopeBeforeSearch and autoFollowWorkspace', async () => {
+  let updatedAt = 1000
+  const ui = mountUiHarness('sidebar', (method, input) => {
+    if (method === 'fleet.snapshot') {
+      return makeUiSnapshot({
+        updatedAt,
+        autoFollowWorkspace: false,
+        focusedBoard: 'agent-board'
+      })
+    }
+    if (method === 'fleet.boardDetail') {
+      return {
+        board: String(input.board),
+        tasks: [makeUiTask('agent-board-9', 'AutoFollow Synced Task')],
+        iceboxTasks: [],
+        recentDone: [],
+        recentDropped: [],
+        error: null
+      } satisfies BoardDetailPayload
+    }
+    if (method === 'fleet.search') {
+      return {
+        query: String(input.query ?? ''),
+        board: input.board ? String(input.board) : null,
+        tasks: [makeUiTask('agent-board-9', 'AutoFollow Synced Task')],
+        error: null
+      } satisfies SearchResultPayload
+    }
+    return {}
+  })
+
+  const findButton = (label: string) =>
+    ui.doc.root
+      .findAll((el) => el.tagName === 'BUTTON')
+      .find((el) => el.textContent.trim() === label || el.textContent.includes(label))
+  const findTab = (label: string) =>
+    ui.doc.root.querySelectorAll('.sb-tab').find((el) => el.textContent.includes(label))
+  const isActiveTab = (btn: MockElement | undefined) =>
+    Boolean(btn && btn.className.split(/\s+/).includes('active'))
+  const emitAutoFollowUpdate = () => {
+    updatedAt += 1000
+    ui.emit(
+      'fleet.updated',
+      makeUiSnapshot({
+        updatedAt,
+        autoFollowWorkspace: true,
+        focusedBoard: 'agent-board'
+      })
+    )
+  }
+
+  try {
+    await flushMicrotasks()
+
+    // 1. fleet.focusScope('asks') -> click Boards tab -> runGlobalSearch must record 'all', not stale 'asks'
+    ui.emit('fleet.focusScope', { scope: 'asks', surface: 'sidebar' })
+    assert.equal(isActiveTab(findTab('Asks')), true)
+    findTab('Boards')!.click()
+    assert.equal(isActiveTab(findTab('Boards')), true)
+
+    const sbSearch1 = ui.doc.getElementById('af-global-search')
+    assert.ok(sbSearch1, 'expected #af-global-search on Boards tab')
+    sbSearch1.value = 'needle'
+    sbSearch1.dispatchEvent('input')
+    sbSearch1.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Search')
+
+    // Escape exits search to prevScopeBeforeSearch ('all' -> Now tab), not stale 'asks'
+    ui.doc.activeElement = null
+    ui.doc.dispatchEvent('keydown', { key: 'Escape', isComposing: false, keyCode: 27 })
+    await flushMicrotasks()
+    assert.equal(
+      isActiveTab(findTab('Now')),
+      true,
+      'Boards tab must sync state.scope to all so search does not record stale asks'
+    )
+
+    // 2. fleet.focusScope('fleet') -> click Boards tab -> runGlobalSearch -> ← Back must not return to stale 'fleet'
+    ui.emit('fleet.focusScope', { scope: 'fleet', surface: 'sidebar' })
+    assert.equal(isActiveTab(findTab('Fleet')), true)
+    findTab('Boards')!.click()
+    assert.equal(isActiveTab(findTab('Boards')), true)
+
+    const sbSearch2 = ui.doc.getElementById('af-global-search')
+    assert.ok(sbSearch2, 'expected #af-global-search on Boards tab')
+    sbSearch2.value = 'needle2'
+    sbSearch2.dispatchEvent('input')
+    sbSearch2.dispatchEvent('keydown', { key: 'Enter', isComposing: false, keyCode: 13 })
+    await flushMicrotasks()
+    findButton('← Back')!.click()
+    await flushMicrotasks()
+    assert.equal(
+      isActiveTab(findTab('Now')),
+      true,
+      'Boards tab must sync state.scope to all so ← Back does not return to stale fleet'
+    )
+
+    // 3. autoFollowWorkspace stays off on Asks/Fleet tabs and works after switching back to Now or Boards
+    ui.emit('fleet.focusScope', { scope: 'asks', surface: 'sidebar' })
+    emitAutoFollowUpdate()
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Agent Fleet')
+    assert.equal(isActiveTab(findTab('Asks')), true)
+
+    findTab('Now')!.click()
+    assert.equal(isActiveTab(findTab('Now')), true)
+    emitAutoFollowUpdate()
+    await flushMicrotasks()
+    assert.equal(
+      ui.doc.root.querySelector('.nav-name')?.textContent,
+      'agent-board',
+      'Now tab must sync state.scope to all so autoFollowWorkspace resumes'
+    )
+
+    // Exit zoom -> switch directly to Fleet tab (syncs state.scope = 'fleet') -> autoFollow must not hijack
+    findButton('← All')!.click()
+    await flushMicrotasks()
+    findTab('Fleet')!.click()
+    emitAutoFollowUpdate()
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Agent Fleet')
+    assert.equal(isActiveTab(findTab('Fleet')), true)
+
+    // Switch to Boards tab (syncs state.scope = 'all') -> autoFollow resumes
+    findTab('Boards')!.click()
+    emitAutoFollowUpdate()
+    await flushMicrotasks()
+    assert.equal(
+      ui.doc.root.querySelector('.nav-name')?.textContent,
+      'agent-board',
+      'Boards tab must sync state.scope to all so autoFollowWorkspace resumes'
+    )
+
+    // Exit zoom -> switch directly to Asks tab (syncs state.scope = 'asks') -> autoFollow must not hijack
+    findButton('← All')!.click()
+    await flushMicrotasks()
+    findTab('Asks')!.click()
+    emitAutoFollowUpdate()
+    await flushMicrotasks()
+    assert.equal(ui.doc.root.querySelector('.nav-name')?.textContent, 'Agent Fleet')
+    assert.equal(isActiveTab(findTab('Asks')), true)
+  } finally {
+    ui.cleanup()
   }
 })

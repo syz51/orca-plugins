@@ -4593,11 +4593,21 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
       el(
         'div',
         { className: 'btn-group' },
-        zoomedBoard || state.scope === 'search'
+        zoomedBoard
           ? el('button', { className: 'btn', type: 'button', onClick: () => selectScope('all') }, '← All')
-          : state.data?.focusedBoard
-            ? el('button', { className: 'btn', type: 'button', onClick: () => selectScope(state.data!.focusedBoard!) }, 'This repo')
-            : null,
+          : state.scope === 'search'
+            ? el(
+                'button',
+                {
+                  className: 'btn',
+                  type: 'button',
+                  onClick: () => selectScope(state.prevScopeBeforeSearch || 'all')
+                },
+                '← Back'
+              )
+            : state.data?.focusedBoard
+              ? el('button', { className: 'btn', type: 'button', onClick: () => selectScope(state.data!.focusedBoard!) }, 'This repo')
+              : null,
         el(
           'button',
           {
@@ -4635,6 +4645,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
                 type: 'button',
                 onClick: () => {
                   state.sidebarTab = 'now'
+                  state.scope = 'all'
                   render()
                 }
               },
@@ -4648,6 +4659,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
                 type: 'button',
                 onClick: () => {
                   state.sidebarTab = 'asks'
+                  state.scope = 'asks'
                   if (state.asksFilter !== 'open') {
                     const cached = state.asksCache[state.asksFilter]
                     void loadAsks(state.asksFilter, {
@@ -4673,6 +4685,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
                 type: 'button',
                 onClick: () => {
                   state.sidebarTab = 'boards'
+                  state.scope = 'all'
                   render()
                 }
               },
@@ -4685,6 +4698,7 @@ export function bootFleetApp(surface: SurfaceMode): () => void {
                 type: 'button',
                 onClick: () => {
                   state.sidebarTab = 'fleet'
+                  state.scope = 'fleet'
                   render()
                 }
               },
